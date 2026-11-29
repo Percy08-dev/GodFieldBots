@@ -1,6 +1,6 @@
 # Model5 CUDA 入力先行配置の検証
 
-[設計と判断](../adr/0092-model5-cuda-input-lookahead.md) · [以前の CPU 引き渡し](full-batch-inference-prefetch.md)
+[設計と判断](../adr/0092-model5-cuda-input-lookahead.md) · [以前の CPU 引き渡し](full-batch-inference-prefetch.md) · [カード特徴のGPU融合と512試合の比較](model5-card-feature-fusion.md)
 
 ## 実機での入力準備
 
