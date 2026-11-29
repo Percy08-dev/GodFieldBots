@@ -143,6 +143,9 @@ class Service:
                 assert self.dispatcher.cancelled.wait(3.0)
         return [index], index
 
+    def stage_gpu_prefetch(self, batch: dict) -> None:
+        pass
+
     def accept_sequence(self, pending: int, mask: list[bool]) -> None:
         assert mask == [pending == 1]
         self.dispatcher.events.append(("accept", threading.get_ident()))

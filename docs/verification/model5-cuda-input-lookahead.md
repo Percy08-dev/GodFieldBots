@@ -1,0 +1,72 @@
+# Model5 CUDA 入力先行配置の検証
+
+[設計と判断](../adr/0092-model5-cuda-input-lookahead.md) · [以前の CPU 引き渡し](full-batch-inference-prefetch.md)
+
+## 実機での入力準備
+
+RTX 5070 Ti、WSL2、Python 3.14.10、PyTorch 2.14.1+cu132、単一共有 TestServer 1ワーカー。Simulator `2e8435ee912bd0bf0587c33e16fb1172ce4737a7`、Model5 W8/G0、seed 17、同時256試合、Native 幅32、形成待ち1 ms。Native wheel は [ADR0091 の計測](full-batch-inference-prefetch.md) と同じ SHA-256 `6917cc6d5d33a355099877a115b79d882a368c7fc6961f68beac8c485b1b0461`。H2D の実装は CPU 側の既存スレッドと PyTorch の CUDA API を使う。
+
+最初に CUDA 追加入力バンクだけを有効にした採取試行では、3,938判断、424 Native バッチを処理した。37件の満バッチの先頭実行グループを GPU へ先行配置した。全37件で採点開始時点にイベントが完了し、**22件は前の Native バッチの結果返却が始まる時点ですでに完了**していた。この採取試行は最終型検査の2箇所の修正前の Python スナップショットで実行した。有効経路の転送動作は同じである。全256試合が自然終了し、既存 Source 監査を通過した。[イベント照合結果](/mnt/gf_data/gfb-cuda-stage-256-Jm9gDS/transfer-mechanism-256.json) · [Source 監査](/mnt/gf_data/gfb-cuda-stage-256-Jm9gDS/trace-transfer/runs/live-1-baseline-256-1/verify.json)
+
+別の CUPTI 試行では、先頭60 Native バッチの診断区間に pinned H2D が専用ストリーム13で132回、CUDA カーネルが演算ストリーム7で37,019回あった。132回中6回で H2D と演算カーネルの区間が交差し、交差の合計は7.615 µs。この診断区間では転送と GPU カーネルの実デバイス上の重なりを確認できた。CUPTI の有効な計時を通常速度へ混ぜない。[実機 CUPTI trace](/mnt/gf_data/gfb-cuda-stage-256-Jm9gDS/profile-transfer/runs/live-1-baseline-256-1/gpu-stage-profile.json) · [プロファイル試行の完了照合](/mnt/gf_data/gfb-cuda-stage-256-Jm9gDS/profile-mechanism-256.json)
+
+バンクの元の dtype と C/E 枠を保ち、B32/C64/E16 の場合、1組771,520 Bを2組確保した。GPU と pinned CPU はそれぞれ1,543,040 B（約1.47 MiB）を収集中確保する。1組は採点中、もう1組は先行用。より大きな形状や既存のスカラー経路は通常の転送を使う。実機の焦点試験では、3バンクの内容を通常の同期転送と完全一致で照合した。
+
+## 前の Rust 返却と次の採点
+
+最終コードの別の CUPTI 付き256試合では、3,938判断、388 Native バッチを処理し、46件の CUDA 先行グループがすべて採点の入口で準備完了していた。**29件では次の `evaluate_sequence` を呼んだ時点で前の Rust `submit_rows` がまだ完了していなかった。** 別試合の条件と容量を満たす場合のホスト側の重複を示す。すべて自然終了し Source 監査に通過した。[返却・採点の照合](/mnt/gf_data/gfb-cuda-stage-256-Jm9gDS/reply-mechanism-256.json)
+
+計時フックは完了イベントに加え、`evaluate_sequence` の入口と `submit_rows` の入口・出口を同じホスト時計で記録した。29件すべてで両ホスト区間が交差した。先頭60バッチの CUPTI 診断をホスト時刻に合わせ、CUDA launch の correlation ID で次のバッチのカーネルを結び付けると、**1バッチで後続の実カーネルと前バッチの Rust 返却が重なった**。73のカーネル区間で交差し、合計は約116.7 µs。通常の Native の受理マスクは採点側で適用してから次の Rust 返却を送る。返却関数単体の p95 は診断試行で H2D のみ0.278 ms、返却重複0.370 ms。グループ数も変動しているため、差の原因の分離や退役単独の時間比較は行っていない。[CUDA とホストの照合](/mnt/gf_data/gfb-cuda-stage-256-Jm9gDS/reply-cuda-detail.json) · [計時集計コード](/mnt/gf_data/gfb-cuda-stage-256-Jm9gDS/analyze_cuda_stage_trace.py)
+
+## 通常の256試合の速度比較
+
+同じ Python ソースと Native wheel を使用。A→B→C、C→B→A、B→A→C の順で各3回を計測した。全9試行で先頭重み、試合・席・抽選シード、3,938判断、5,088受理行動、256自然終了、Adam 168ステップ、PPO 1更新、公開、標準 Source 監査の一致を確認した。
+
+| 指標 | A CPU 先行引き渡し | B CUDA H2D 先行 | C H2D 先行＋返却と採点の重複 |
+| --- | ---: | ---: | ---: |
+| 判断/秒、中央値［範囲］ | 445.9［436.4–477.8］ | 469.3［408.3–481.9］ | 451.5［431.6–475.6］ |
+| 収集秒、中央値 | 8.832 | 8.391 | 8.722 |
+| 収集開始〜公開秒、中央値 | 21.069 | 21.273 | 21.323 |
+| 推論中の PyTorch alloc／reserved peak、中央値 | 83.7／132 MiB | 86.2／134 MiB | 85.9／134 MiB |
+| GPU 入力先行件数、範囲 | 0 | 31–36 | 37–41 |
+
+三条件で判断/秒の試行範囲は重なる。この計測では安定した高速化を確認できなかった。元の退役レポートでは全C試行で Python サービススレッド3本（取得、採点、返却）、全A・B試行で2本（取得、採点）を確認した。容量と履歴が許す条件で、入力を実 GPU メモリで待機させ、前の Rust 返却中に次の GPU 採点を実行できるという動作を確認した。[全9試行の照合結果](/mnt/gf_data/gfb-cuda-stage-256-Jm9gDS/matched-256.json)
+
+独立の設計、実装適合性、正当性レビューを完了した。変更に関連する Python の回帰試験135件が合格、77件はスキップ。実 CUDA で別に実行した2件が合格した。実際の Model5 の log-prob、value、抽選と次 RNG、受理マスクによる履歴更新を同期転送と照合した。Ruff と変更6モジュールの mypy が合格した。
+
+## 再現手順
+
+リポジトリルートから Bash で実行する。新規 venv に同じ Native wheel を入れ、共通ライブラリを既存の隔離ランタイムから読む。監督下の host だけに適用する起動フックは、A の CPU 先行引き渡し、B の H2D 先行、C の H2D 先行と CPU 返却重複を選択する。通常計時は CUPTI を使わない。
+
+```bash
+set -e
+base=/mnt/gf_data/model5-single-testserver-20261129
+wheel=/mnt/gf_data/gfb-full-batch-256-otJJSb/wheels
+evidence=/mnt/gf_data/gfb-cuda-stage-256-Jm9gDS
+scratch=$(mktemp -d /tmp/gfb-cuda-stage-XXXXXX)
+live=$(mktemp -d /mnt/gf_data/gfb-cuda-stage-256-XXXXXX)
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
+
+"$base/runtime/bin/python" -E -B -m venv --without-pip "$scratch/runtime"
+py="$scratch/runtime/bin/python"
+cp "$evidence/sitecustomize.py" "$scratch/"
+cp "$evidence/check_cuda_stage.py" "$evidence/summarize_live.py" "$live/"
+printf '%s\n' "$scratch" "$PWD/src" "$PWD" "$base/runtime/lib/python3.14/site-packages" \
+    > "$scratch/runtime/lib/python3.14/site-packages/gfb-cuda-stage.pth"
+UV_CACHE_DIR="$scratch/uv-cache" uv pip install --no-deps --offline --python "$py" "$wheel"/*.whl
+for mode in control transfer enabled trace-transfer profile-transfer profile-enabled; do
+    mkdir -p "$live/$mode/runs"
+    cp "$base/run_live.py" "$live/$mode/"
+done
+
+"$py" -E -B -m pytest -n 0 -q tests/test_rust_player_gpu_prefetch.py -k actual_cuda
+for trial in control:1 transfer:1 enabled:1 enabled:2 transfer:2 control:2 transfer:3 control:3 enabled:3; do
+    IFS=: read -r mode rep <<< "$trial"
+    GFB_CUDA_STAGE_MODE="$mode" timeout -k 30s 360s \
+        "$py" -E -B "$live/$mode/run_live.py" baseline 256 "$rep" --workers 1
+    python3 -B "$live/check_cuda_stage.py" "$live" --mode "$mode" --repetition "$rep"
+done
+python3 -B "$live/check_cuda_stage.py" "$live" > "$live/matched-256.json"
+```
+
+診断は `GFB_CUDA_STAGE_MODE` に `trace-transfer`、`profile-transfer`、`profile-enabled` のいずれかを指定し、同名のディレクトリから `run_live.py baseline 256 1 --workers 1` を実行する。イベントは `check_cuda_stage.py --mode <診断名>`、デバイス時系列は `python3 -B "$evidence/analyze_cuda_stage_trace.py" "$live/profile-enabled/runs/live-1-baseline-256-1"` で集計できる。転送だけの CUPTI 試行の集計では `profile-enabled` を `profile-transfer` に置き換える。

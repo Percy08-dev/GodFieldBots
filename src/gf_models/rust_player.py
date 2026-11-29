@@ -24,6 +24,13 @@ from gf_common.rust_player import (
     BATCHED_TORCH_SEQUENCE_INFERENCE,
     RUST_BATCHED_TORCH_GRAPH_RECIPE,
 )
+from gf_models._rust_player_prefetch import (
+    CudaInputLookahead,
+    SequencePlans,
+    StagedInputs,
+    prefetched_bank_sizes,
+    two_bank_bytes,
+)
 from gf_models.rust_player_batch import BatchEstimate, BatchGeometry, BatchInputs, BatchShape
 from gf_models.rust_player_sequence import (
     GameKey,
@@ -164,6 +171,9 @@ class RustPlayerInference:
         self.inference_recipe = inference_recipe
         self._sequence = SequenceState() if self.sequence_enabled else None
         self._sequence_inference_mode = False
+        self._gpu_prefetch_route = False
+        self._gpu_input_lookahead: CudaInputLookahead | None = None
+        self.gpu_reply_overlap_enabled = False
         self._collection: dict[str, tuple[BatchGeometry, dict[BatchShape, BatchEstimate | None]]] = {}
         self._sequence_groups: dict[str, tuple[BatchGeometry, dict[BatchShape, tuple[BatchEstimate, int]]]] = {}
         self._collection_graph: CollectionCudaGraph | None = None
@@ -253,7 +263,8 @@ class RustPlayerInference:
         with serialized_torch():
             account = getattr(self, 'device_account', None)
             hold = account._active if account is not None else None
-            retire_collection = self.collection_graph_active or joined_sequence
+            retire_collection = (self.collection_graph_active or joined_sequence
+                                 or getattr(self, "_gpu_input_lookahead", None) is not None)
             if retire_collection and (dispatcher is None or dispatcher.checkpoint_references()
                     or not joined_sequence and any(self.references.values())):
                 raise ContractError('actual collection graph consumers must retire before device cleanup')
@@ -336,6 +347,13 @@ class RustPlayerInference:
     def collection_graph_active(self) -> bool:
         return getattr(self, "_collection_graph", None) is not None
 
+    def enable_gpu_prefetch(self) -> None:
+        """Only the original Native lookahead owner enables the transfer route."""
+        self._gpu_prefetch_route = True
+
+    def _use_gpu_prefetch(self) -> bool:
+        return getattr(self, "_gpu_prefetch_route", False)
+
     def bind_collection(self, checkpoints: tuple[str, ...], *, game_concurrency: int,
                         max_batch_size: int, learner_checkpoint: str | None = None,
                         scheduled_sequence_seats: int | None = None) -> None:
@@ -407,13 +425,19 @@ class RustPlayerInference:
             rows = min(game_concurrency, max_batch_size)
             seats = min(2 * game_concurrency, scheduled_sequence_seats)
             retained = seats * max((cache_bytes(p.model) for p in profiles.values()), default=0)
-            pending = min(rows, seats) * max((pending_step_bytes(p.model) for p in profiles.values()), default=0)
+            pending_seats = min(rows, seats)
+            per_pending = max((pending_step_bytes(p.model) for p in profiles.values()), default=0)
+            pending = pending_seats * per_pending
             available = (account.serving_tensor_allowance() - retained - pending
                          if account is not None else 2**63 - 1)
             if available < 0:
                 raise ContractError("CUDA collection sequence cache exceeds allowance")
             finite_recipe = self.inference_recipe == BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE
-            plans = {}
+            w8 = (self.device == "cuda:0" and finite_recipe and bool(profiles)
+                  and all(temporal_window_size(profile.model) == 8 for profile in profiles.values()))
+            lookahead = w8 and game_concurrency > max_batch_size and self._use_gpu_prefetch()
+            spare_bytes = available
+            plans: SequencePlans = {}
             for checkpoint, profile in profiles.items():
                 model, binding = profile.model, profile.binding
                 logical = min(model.resources.max_owned_bytes, binding.managed_budget_bytes)
@@ -428,7 +452,8 @@ class RustPlayerInference:
                                              input_leaf_bytes=scalar_bytes)
                 temporal, temporal_tensor = temporal_scratch(model, rows=1, position=limit_position, grouped=False)
                 cache_tensor = cache_bytes(model) // (2 if model.model_id == "transformer" else 1)
-                if frame.peak_bytes + temporal > allowance or max(cache_tensor, temporal_tensor) > tensor_limit:
+                baseline_peak = frame.peak_bytes + temporal
+                if baseline_peak > allowance or max(cache_tensor, temporal_tensor) > tensor_limit:
                     raise ContractError("sequence collection cannot admit its configured scalar serving envelope")
 
                 # The Model5 profiles use the public minimums from the
@@ -455,14 +480,74 @@ class RustPlayerInference:
                     allowed = bisect_right(range(limit_position + 1), allowance, key=required) - 1
                     if allowed >= 0:
                         shapes[shape] = estimate, allowed
+                        if lookahead:
+                            baseline_peak = max(baseline_peak, int(required(allowed)))
+                if lookahead:
+                    spare_bytes = min(spare_bytes, allowance - baseline_peak)
                 plans[checkpoint] = geometry, shapes
+            bank_sizes = prefetched_bank_sizes(plans, spare_bytes) if lookahead else None
+            transfer_bytes = two_bank_bytes(bank_sizes) if bank_sizes is not None else 0
+            # A deferred batch and its disjoint successor can retain projected
+            # history at the same time, but they share the one scoring envelope.
+            extra_pending = max(0, min(2 * rows, game_concurrency, seats) - pending_seats) * per_pending
+            overlap = bank_sizes is not None and transfer_bytes + extra_pending <= spare_bytes
             if account is not None:
-                account.reserve_sequence_collection(cache_bytes=retained, pending_bytes=pending)
+                account.reserve_sequence_collection(cache_bytes=retained,
+                    pending_bytes=pending + (extra_pending if overlap else 0), transfer_bytes=transfer_bytes)
             self._sequence_groups = plans
-            self._sequence_inference_mode = (
-                self.device == "cuda:0" and finite_recipe and bool(profiles)
-                and all(temporal_window_size(profile.model) == 8 for profile in profiles.values())
-            )
+            self._sequence_inference_mode = w8
+            if bank_sizes is not None:
+                import torch
+
+                assert account is not None
+                transfer = CudaInputLookahead(bank_sizes, device=self.device)
+                self._gpu_input_lookahead = transfer
+                hold = account.begin_batch(0, owner=self)
+                hold.references = transfer
+                try:
+                    transfer.allocate(torch)
+                    hold.references = None
+                    hold.complete()
+                    self.gpu_reply_overlap_enabled = overlap
+                except BaseException as error:
+                    hold.fail(error, references=transfer)
+                    raise
+
+    def stage_gpu_prefetch(self, batch: dict[str, Any]) -> None:
+        """The original exporter prepares only the first group's immutable native inputs."""
+        lookahead = self._gpu_input_lookahead
+        if lookahead is None:
+            return
+        rows = batch.get("rows")
+        if not rows:
+            return
+        first_group = None
+        first_estimate = None
+        first_rows = []
+        for row in rows:
+            checkpoint = json.loads(row["identity"])["checkpoint"]
+            plan = self._sequence_groups.get(checkpoint)
+            if plan is None:
+                return
+            geometry, shapes = plan
+            if len(rows) != geometry.rows:
+                return
+            shape = geometry.shape(row["candidate_count"], row["event_length"])
+            admission = shapes.get(shape)
+            if admission is None:
+                # Every scalar row runs before the grouped forwards.
+                return
+            group = checkpoint, shape
+            if first_group is None:
+                first_group, first_estimate = group, admission[0]
+                if not lookahead.compatible(first_estimate.inputs):
+                    return
+            if group == first_group:
+                first_rows.append(row)
+        assert first_group is not None and first_estimate is not None
+        import torch
+
+        batch["_staged_inputs"] = lookahead.stage(torch, first_group, first_estimate, first_rows)
 
     def _prepare_collection_graph(self, checkpoint: str, available: int) -> None:
         import torch
@@ -582,6 +667,8 @@ class RustPlayerInference:
         if self._sequence is not None:
             self._sequence.seats.clear()
             self._sequence_groups.clear()
+            self._gpu_input_lookahead = None
+            self.gpu_reply_overlap_enabled = False
             if self.device != "cpu":
                 self.device_account.clear_sequence_collection()
         if graph is not None:
@@ -690,6 +777,7 @@ class RustPlayerInference:
             steps: list[PendingStep | None] = []
             groups: dict[tuple[str, BatchShape, int], list[int]] = {}
             rows = batch["rows"]
+            staged: StagedInputs | None = batch.get("_staged_inputs")
             for i, row in enumerate(rows):
                 self.timings["assembly"] += row["assembly_seconds"]
                 identity = json.loads(row["identity"])
@@ -712,14 +800,24 @@ class RustPlayerInference:
                         groups.setdefault((checkpoint, shape, position), []).append(i)
                         answers.append({})
                         continue
+                if staged is not None:
+                    raise ContractError("prepared Native inputs cannot precede scalar scoring")
                 answers.append(self._evaluate_row(row, checkpoint, step))
             for (checkpoint, shape, position), indices in groups.items():
                 estimate = self._sequence_groups[checkpoint][1][shape][0]
                 temporal, _ = temporal_scratch(self.registry.networks[checkpoint].config,
                     rows=shape.rows, position=position, grouped=True)
                 group_steps = [step for i in indices if (step := steps[i]) is not None]
-                scored = self._evaluate_group([rows[i] for i in indices], checkpoint, estimate,
-                    steps=group_steps or None, temporal_bytes=temporal)
+                scoring_rows = [rows[i] for i in indices]
+                if staged is None:
+                    scored = self._evaluate_group(scoring_rows, checkpoint, estimate,
+                        steps=group_steps or None, temporal_bytes=temporal)
+                else:
+                    if staged.group != (checkpoint, shape) or staged.estimate is not estimate:
+                        raise ContractError("prepared Native inputs differ from the first scoring group")
+                    scored = self._evaluate_group(scoring_rows, checkpoint, estimate,
+                        steps=group_steps or None, temporal_bytes=temporal, staged=staged)
+                    staged = None
                 for i, answer in zip(indices, scored, strict=True):
                     answers[i] = answer
             return answers, steps
@@ -834,7 +932,7 @@ class RustPlayerInference:
 
     def _evaluate_group(self, rows: list[dict[str, Any]], checkpoint: str,
                         estimate: BatchEstimate, *, steps: list[PendingStep] | None = None,
-                        temporal_bytes: int = 0) -> list[dict[str, Any]]:
+                        temporal_bytes: int = 0, staged: StagedInputs | None = None) -> list[dict[str, Any]]:
         import torch
 
         from gf_models.rust_player_batch import (
@@ -860,24 +958,33 @@ class RustPlayerInference:
                                          actor_operands=actor_operands)
             return score_batch_heads(network, inputs, grouped_step(network, encoded, steps), cards)
 
-        at = time.perf_counter()
-        packed = pack_native_rows(rows, estimate.inputs, pooling=uses_padded_event_lengths(network.config))
-        self.timings["cpu_share"] += time.perf_counter() - at
+        packed = None
+        if staged is None:
+            at = time.perf_counter()
+            packed = pack_native_rows(rows, estimate.inputs, pooling=uses_padded_event_lengths(network.config))
+            self.timings["cpu_share"] += time.perf_counter() - at
         graph = self._collection_graph
         if graph is not None and (graph.checkpoint != checkpoint or graph.estimate is not estimate):
             graph = None
         account = self.device_account if self.device != "cpu" else None
         hold = (account.begin_batch(estimate.peak_bytes + temporal_bytes if graph is None
-                                    else graph.replay_peak_bytes, owner=self) if account is not None else None)
+                                    else graph.replay_peak_bytes, owner=self,
+                                    resident_input_bytes=estimate.input_bytes if staged is not None else 0)
+                if account is not None else None)
         roots: dict[np.dtype[Any], Any] = {}
+        inputs_owner = staged if staged is not None else roots if graph is None else graph
         if hold is not None:
-            hold.references = roots if graph is None else graph
+            hold.references = inputs_owner
         try:
             at = time.perf_counter()
             try:
-                if graph is None:
+                if staged is not None:
+                    inputs = staged.wait_inputs(torch, device=self.device)
+                elif graph is None:
+                    assert packed is not None
                     inputs = packed.transfer(device=self.device, roots=roots)
                 else:
+                    assert packed is not None
                     graph.transfer(torch, packed)
             finally:
                 self.timings["h2d"] += time.perf_counter() - at
@@ -907,7 +1014,7 @@ class RustPlayerInference:
                 hold.complete()
         except BaseException as error:
             if hold is not None:
-                hold.fail(error, references=roots if graph is None else graph)
+                hold.fail(error, references=inputs_owner)
             raise
 
         answers = []

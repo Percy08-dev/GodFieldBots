@@ -304,6 +304,7 @@ class RustPlayerDeviceAccount:
         self._learner_bytes = self._cache_bytes = 0
         self._collection_graph_bytes = 0
         self._sequence_cache_bytes = self._sequence_pending_bytes = 0
+        self._sequence_transfer_bytes = 0
         self._active: DeviceOperation | None = None
         self._poisoned = False
 
@@ -318,7 +319,7 @@ class RustPlayerDeviceAccount:
         if self._collection_graph_bytes and not allow_collection_graph:
             raise ContractError('collection CUDA Graph must retire before this device phase')
 
-        if self._sequence_cache_bytes and not allow_sequence:
+        if (self._sequence_cache_bytes or self._sequence_transfer_bytes) and not allow_sequence:
             raise ContractError('sequence caches must retire before this device phase')
 
     @property
@@ -470,22 +471,29 @@ class RustPlayerDeviceAccount:
         self._idle(allow_collection_graph=True, allow_sequence=True)
         return (self.global_bytes - self.host_fixed_bytes - self.learner_tensor_bytes
                 - self.retained_cache_tensor_bytes - self._collection_graph_bytes
-                - self._sequence_cache_bytes - self._sequence_pending_bytes)
+                - self._sequence_cache_bytes - self._sequence_pending_bytes - self._sequence_transfer_bytes)
 
-    def reserve_sequence_collection(self, *, cache_bytes: int, pending_bytes: int) -> None:
+    def reserve_sequence_collection(self, *, cache_bytes: int, pending_bytes: int,
+                                    transfer_bytes: int = 0) -> None:
         with serialized_torch():
             self._idle()
-            if cache_bytes + pending_bytes > self._serving_tensor_allowance():
+            if cache_bytes + pending_bytes + transfer_bytes > self._serving_tensor_allowance():
                 raise ContractError("CUDA collection sequence cache exceeds allowance")
             self._sequence_cache_bytes, self._sequence_pending_bytes = cache_bytes, pending_bytes
+            self._sequence_transfer_bytes = transfer_bytes
 
     def clear_sequence_collection(self) -> None:
         # Called only by the service owner after fencing the device and dropping caches.
         with serialized_torch():
             self._sequence_cache_bytes = self._sequence_pending_bytes = 0
+            self._sequence_transfer_bytes = 0
 
-    def begin_batch(self, peak_bytes: int, *, owner: Any) -> DeviceOperation:
+    def begin_batch(self, peak_bytes: int, *, owner: Any, resident_input_bytes: int = 0) -> DeviceOperation:
         with serialized_torch():
+            if resident_input_bytes:
+                if not 0 < resident_input_bytes <= min(peak_bytes, self._sequence_transfer_bytes // 2):
+                    raise ContractError('batch input discount exceeds one resident transfer bank')
+                peak_bytes -= resident_input_bytes
             if peak_bytes > self._serving_tensor_allowance():
                 raise ContractError('CUDA residency changed after batch geometry admission')
             self._active = DeviceOperation(self, 'batch', owner=owner, storage_bytes=peak_bytes)

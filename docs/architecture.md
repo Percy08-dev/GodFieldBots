@@ -1819,6 +1819,13 @@ the scorer works. The scorer alone commits results, advances history, and
 acknowledges retirement. Partial batches retain the existing formation deadline
 when the scorer is waiting. The exporter joins before the existing device fence.
 
+[ADR0092](adr/0092-model5-cuda-input-lookahead.md) extends that handoff to the
+first compatible W8 CUDA group using two bounded pinned and device input banks.
+Copy completion precedes the group's reads on the scorer stream. With capacity
+for both provisional histories, a ready next batch from disjoint games can score
+while a CPU worker returns the previous answer. The scorer still applies Native
+acceptance, releases routes, and acknowledges retirements in order.
+
 Sequence HPO6 uses `canonical-python` Numeric6 from the sealed Journal6 and
 the existing sequence PPO learner. The run saves at update boundaries and
 new collection games start with empty sequence caches. The effective

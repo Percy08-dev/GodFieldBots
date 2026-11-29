@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 import gf_native
 
@@ -15,8 +15,24 @@ from gf_common.rust_player import (
     LEARNED_POLICY_KINDS,
     SEQUENCE_MODEL_KINDS,
 )
+from gf_simulator_client._rust_player_replies import InferenceReplyWorker
 
 _INFERENCE_WAIT_DEADLINE = 10_000_000_000.0
+_GameRoute = tuple[str, str, str]
+
+
+def _batch_routes(batch: dict[str, Any]) -> list[_GameRoute]:
+    routes = []
+    for row in batch["rows"]:
+        identity = json.loads(row["identity"])
+        routes.append((identity["run"], identity["trial"], identity["game"]))
+    return routes
+
+
+class _DeferredReply(NamedTuple):
+    pending: Any
+    routes: list[_GameRoute]
+    rows: int
 
 
 class _InferencePrefetch:
@@ -46,6 +62,7 @@ class _InferencePrefetch:
                 # already owns it, even before publishing the Python object.
                 self._runtime.service.calls["next_batch"] += 1
                 work = self._dispatcher.next_prefetch_work(_INFERENCE_WAIT_DEADLINE)
+                self._runtime.service.stage_gpu_prefetch(work)
                 with self._changed:
                     if self._stopping:
                         return
@@ -77,6 +94,23 @@ class _InferencePrefetch:
             self._changed.notify_all()
             return work
 
+    def try_take_gpu_ready(
+        self, excluding: list[_GameRoute]
+    ) -> tuple[dict[str, Any], list[_GameRoute]] | None:
+        with self._changed:
+            work = self._slot
+            if self._done or work is None or "retirement" in work:
+                return None
+            staged = work.get("_staged_inputs")
+            if staged is None or not staged.ready():
+                return None
+            routes = _batch_routes(work)
+            if not set(excluding).isdisjoint(routes):
+                return None
+            self._slot = None
+            self._changed.notify_all()
+            return work, routes
+
     def join(self) -> None:
         with self._changed:
             self._stopping = True
@@ -93,6 +127,8 @@ class RustPlayerRuntime:
     actual last use. storage_ack transfers that same reservation; it only lets
     the actor progress. No writer or archive-success substitute is installed.
     """
+
+    _reply_worker_started = False
 
     def __init__(self, config: dict[str, Any], *, service: Any = None) -> None:
         from gf_simulator_client.performance_diagnostics import host_diagnostics
@@ -141,6 +177,8 @@ class RustPlayerRuntime:
         self._join_error: str | None = None
         self._lock = threading.RLock()
         self._join_done = threading.Condition(self._lock)
+        if self._use_prefetch():
+            self.service.enable_gpu_prefetch()
         if self.diagnostics is not None:
             self.measurement_begin(self.diagnostics.current_scope or self.diagnostics.scope(phase='startup'))
 
@@ -234,6 +272,9 @@ class RustPlayerRuntime:
         supported = getattr(self.dispatcher, "prefetch_supported", None)
         return supported is not None and bool(supported())
 
+    def _use_reply_overlap(self) -> bool:
+        return bool(getattr(self.service, "gpu_reply_overlap_enabled", False))
+
     def _fail_inference(self, exc: BaseException) -> None:
         # Keep traceback ownership with the original thread and mark the
         # failure before any waiter can release a checkpoint on route zero.
@@ -248,35 +289,74 @@ class RustPlayerRuntime:
             self.dispatcher.cancel("native inference service failed")
             self._native.cancel("inference service failed")
 
+    def _next_inference_work(self, prefetch: _InferencePrefetch | None) -> dict[str, Any] | None:
+        at = time.perf_counter()
+        if self.diagnostics is not None:
+            with self._settled:
+                self._performance_wait_started = at
+        try:
+            if prefetch is not None:
+                return prefetch.take()
+            self.service.calls["next_batch"] += 1
+            return (self.dispatcher.next_work(_INFERENCE_WAIT_DEADLINE) if self._sequence
+                    else self.dispatcher.next_batch(_INFERENCE_WAIT_DEADLINE))
+        finally:
+            if self.diagnostics is None:
+                self.service.timings["native_wait"] += time.perf_counter() - at
+            else:
+                with self._settled:
+                    self.service.timings["native_wait"] += time.perf_counter() - at
+                    self._performance_wait_started = None
+
+    def _release_inference_routes(self, routes: list[_GameRoute]) -> None:
+        with self._settled:
+            for route in routes:
+                count = self._active_routes[route] - 1
+                if count:
+                    self._active_routes[route] = count
+                else:
+                    del self._active_routes[route]
+            self._settled.notify_all()
+
+    def _record_inference_results(self, delivered: int, rows: int) -> None:
+        self.service.calls["accepted"] += delivered
+        self.service.calls["expired"] += rows - delivered
+
     def _serve(self) -> None:
         in_batch = False
         prefetch = None
+        reply = None
+        deferred: _DeferredReply | None = None
+        carried: tuple[dict[str, Any], list[_GameRoute]] | None = None
+
+        def accept_deferred() -> None:
+            nonlocal deferred
+            assert reply is not None and deferred is not None
+            accepted, elapsed = reply.take_reply()
+            at = time.perf_counter()
+            try:
+                self.service.accept_sequence(deferred.pending, accepted)
+                self._record_inference_results(sum(accepted), deferred.rows)
+            finally:
+                self.service.timings["native_submit"] += elapsed + (time.perf_counter() - at)
+            routes = deferred.routes
+            deferred = None
+            self._release_inference_routes(routes)
+
         try:
             if self._use_prefetch():
                 prefetch = _InferencePrefetch(self)
                 prefetch.start()
                 self._prefetch_worker_started = True
             while True:
-                at = time.perf_counter()
-                if self.diagnostics is not None:
-                    with self._settled:
-                        self._performance_wait_started = at
-                try:
-                    if prefetch is not None:
-                        batch = prefetch.take()
-                        if batch is None:
-                            return
-                    else:
-                        self.service.calls["next_batch"] += 1
-                        batch = (self.dispatcher.next_work(_INFERENCE_WAIT_DEADLINE) if self._sequence
-                                 else self.dispatcher.next_batch(_INFERENCE_WAIT_DEADLINE))
-                finally:
-                    if self.diagnostics is None:
-                        self.service.timings["native_wait"] += time.perf_counter() - at
-                    else:
-                        with self._settled:
-                            self.service.timings["native_wait"] += time.perf_counter() - at
-                            self._performance_wait_started = None
+                if carried is None:
+                    batch = self._next_inference_work(prefetch)
+                    if batch is None:
+                        return
+                    routes = None
+                else:
+                    batch, routes = carried
+                    carried = None
                 in_batch = True
                 if self._sequence and "retirement" in batch:
                     ticket, key = batch["retirement"]
@@ -284,20 +364,35 @@ class RustPlayerRuntime:
                     self.dispatcher.ack_retirement(ticket)
                     in_batch = False
                     continue
-                routes = []
-                for row in batch["rows"]:
-                    identity = json.loads(row["identity"])
-                    routes.append((identity["run"], identity["trial"], identity["game"]))
-                del row
+                if routes is None:
+                    routes = _batch_routes(batch)
                 with self._settled:
                     for route in routes:
                         self._active_routes[route] = self._active_routes.get(route, 0) + 1
                 answers = pending = None
+                deferred_current = False
                 try:
+                    if deferred is not None and reply is not None and reply.ready:
+                        accept_deferred()
                     if self._sequence:
                         answers, pending = self.service.evaluate_sequence(batch)
                     else:
                         answers = self.service.evaluate(batch)
+                    if deferred is not None:
+                        accept_deferred()
+
+                    if prefetch is not None and self._use_reply_overlap():
+                        carried = prefetch.try_take_gpu_ready(routes)
+                    if carried is not None:
+                        if reply is None:
+                            reply = InferenceReplyWorker(self.dispatcher.submit_rows, self._fail_inference)
+                        self.service.calls["submit_results"] += 1
+                        reply.start_reply(batch["batch_id"], answers)
+                        deferred = _DeferredReply(pending, routes, len(answers))
+                        deferred_current = True
+                        in_batch = False
+                        continue
+
                     at = time.perf_counter()
                     try:
                         self.service.calls["submit_results"] += 1
@@ -307,8 +402,7 @@ class RustPlayerRuntime:
                             delivered = sum(accepted)
                         else:
                             delivered = self.dispatcher.submit_results(batch["batch_id"], answers)
-                        self.service.calls["accepted"] += delivered
-                        self.service.calls["expired"] += len(answers) - delivered
+                        self._record_inference_results(delivered, len(answers))
                     finally:
                         self.service.timings["native_submit"] += time.perf_counter() - at
                 except BaseException as exc:
@@ -323,21 +417,24 @@ class RustPlayerRuntime:
                     # original local owners here. Failure is already marked and
                     # route retirement never claims physical Tensor settlement.
                     del batch, answers, pending
-                    with self._settled:
-                        for route in routes:
-                            count = self._active_routes[route] - 1
-                            if count:
-                                self._active_routes[route] = count
-                            else:
-                                del self._active_routes[route]
-                        self._settled.notify_all()
+                    if not deferred_current:
+                        self._release_inference_routes(routes)
                 in_batch = False
         except BaseException as exc:  # noqa: BLE001 - every service exit must wake original actors.
             if prefetch is not None or in_batch or not self._closing.is_set():
                 self._fail_inference(exc)
         finally:
-            if prefetch is not None:
-                prefetch.join()
+            try:
+                if reply is not None:
+                    reply.join()
+                    self._reply_worker_started = reply.started
+                    if deferred is not None:
+                        routes = deferred.routes
+                        deferred = None
+                        self._release_inference_routes(routes)
+            finally:
+                if prefetch is not None:
+                    prefetch.join()
 
     def start(self, games: list[dict[str, Any]]) -> None:
         """Admit a precomputed wave under its original absolute deadlines.
@@ -564,7 +661,9 @@ class RustPlayerRuntime:
                 self._holds.clear()
             scorer_started = self._service_thread is not None
             exporter_started = self._prefetch_worker_started
-            report["python_service_threads"] = int(scorer_started) + int(exporter_started)
+            report["python_service_threads"] = (
+                int(scorer_started) + int(exporter_started) + int(self._reply_worker_started)
+            )
             if self.service is not None:
                 import torch
 

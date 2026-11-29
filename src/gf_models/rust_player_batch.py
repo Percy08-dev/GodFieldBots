@@ -83,6 +83,10 @@ class BatchInputs:
     def bank_bytes(self) -> tuple[int, ...]:
         return tuple(size * dtype.itemsize for dtype, size in self.sizes.items())
 
+    def views(self, roots: dict[np.dtype[Any], Any]) -> dict[str, Any]:
+        return {field.name: roots[field.dtype][field.start:field.stop].view(field.shape)
+                for field in self.fields}
+
     @classmethod
     def compile(cls, shape: BatchShape, *, positions: int, layout: StructuredLayout) -> BatchInputs:
         r, c, e = shape.rows, shape.candidates, shape.events
@@ -134,13 +138,17 @@ class PackedRows:
 
         for dtype, bank in self.banks.items():
             roots[dtype] = torch.from_numpy(bank).to(device, non_blocking=False)
-        return {field.name: roots[field.dtype][field.start:field.stop].view(field.shape)
-                for field in self.inputs.fields}
+        return self.inputs.views(roots)
 
 
-def pack_native_rows(rows: list[dict[str, Any]], inputs: BatchInputs, *, pooling: bool = False) -> PackedRows:
+def pack_native_rows(rows: list[dict[str, Any]], inputs: BatchInputs, *, pooling: bool = False,
+                     banks: dict[np.dtype[Any], np.ndarray] | None = None) -> PackedRows:
     """Directly copy native final-dtype operands into three contiguous banks."""
-    banks = {dtype: np.zeros(size, dtype=dtype) for dtype, size in inputs.sizes.items()}
+    if banks is None:
+        banks = {dtype: np.zeros(size, dtype=dtype) for dtype, size in inputs.sizes.items()}
+    else:
+        for bank in banks.values():
+            bank.fill(0)
     for field in inputs.fields:
         name = field.name
         out = banks[field.dtype][field.start:field.stop].reshape(field.shape)
