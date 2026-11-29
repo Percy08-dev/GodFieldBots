@@ -40,6 +40,13 @@ per-seat projections through its normal sequence owner and clears the mode
 selection during collection retirement. [Runtime design](design/model5-pytorch-runtime-experiments.md) ·
 [Verification](verification/model5-pytorch-runtime-experiments.md)
 
+The [TorchRL evaluation](verification/torchrl-model5-inference-evaluation.md)
+uses isolated replay to compare the existing Model5 W8 CUDA service with the
+official TorchRL service loop over the same Native FIFO and acceptance path.
+It also exercises the stock thread and process transports.
+The [evaluation design](design/torchrl-model5-inference-evaluation.md) records
+the batching, per-participant history, and fixed-slot boundaries.
+
 [ADR0081](adr/0081-hpo6-checkpoint-evaluation-concurrency.md) adds an opt-in
 HPO6 evaluation width. The checkpoint and final evaluation projections use
 the same selector and existing fresh-worker admission. The training scheduler
