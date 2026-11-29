@@ -24,6 +24,7 @@ def owner() -> RustPlayerRuntime:
     runtime._settled = threading.Condition()
     runtime._native = Mock()
     runtime._service_error = None
+    runtime._prefetch_worker_started = False
     runtime._active_routes = {}
     runtime._holds = {}
     runtime.service = Mock()

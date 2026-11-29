@@ -64,6 +64,7 @@ struct State {
     next_batch: u64,
     forming: bool,
     formation_deadline: Option<f64>,
+    prefetch_demand: bool,
     retirements: Option<Retirements>,
 }
 pub struct Dispatcher {
@@ -151,6 +152,7 @@ impl Dispatcher {
                 next_batch: 0,
                 forming: false,
                 formation_deadline: None,
+                prefetch_demand: false,
                 retirements: sequence.then(Retirements::default),
             }),
             wake: Condvar::new(),
@@ -335,16 +337,32 @@ impl Dispatcher {
     }
     pub fn next_batch(&self, deadline: f64) -> Result<Batch> {
         ensure(!self.sequence, "sequence dispatcher requires next_work")?;
-        match self.take_work(deadline)? {
+        match self.take_work(deadline, false)? {
             Work::Batch(batch) => Ok(batch),
             Work::Retirement(..) => unreachable!("legacy dispatcher has no retirement queue"),
         }
     }
     pub fn next_work(&self, deadline: f64) -> Result<Work> {
         ensure(self.sequence, "next_work requires sequence dispatcher")?;
-        self.take_work(deadline)
+        self.take_work(deadline, false)
     }
-    fn take_work(&self, deadline: f64) -> Result<Work> {
+    pub fn prefetch_supported(&self) -> bool {
+        self.sequence && self.capacity > self.max_batch
+    }
+    pub fn set_prefetch_demand(&self, demand: bool) -> Result<()> {
+        ensure(self.prefetch_supported(), "prefetch requires spare sequence capacity")?;
+        let mut s = self.state.lock().unwrap();
+        if s.prefetch_demand != demand {
+            s.prefetch_demand = demand;
+            self.wake.notify_all();
+        }
+        Ok(())
+    }
+    pub fn next_prefetch_work(&self, deadline: f64) -> Result<Work> {
+        ensure(self.prefetch_supported(), "prefetch requires spare sequence capacity")?;
+        self.take_work(deadline, true)
+    }
+    fn take_work(&self, deadline: f64, prefetch: bool) -> Result<Work> {
         wait_duration(deadline)?;
         let mut s = self.state.lock().unwrap();
         ensure(!s.forming, "one batch formation owner required")?;
@@ -354,6 +372,23 @@ impl Dispatcher {
                 break Err(e.clone());
             }
             let now = monotonic();
+            let demand = !prefetch || s.prefetch_demand;
+            // A busy scorer cannot use a partial. No need to scan pending on
+            // each admission wake when neither a full batch nor a retirement
+            // could be exported. The idle scorer will signal demand.
+            if !demand && s.queue.len() < self.max_batch
+                && s.retirements.as_ref().is_none_or(|pending| pending.queue.is_empty())
+            {
+                if now >= deadline {
+                    break Err(Error::Deadline);
+                }
+                let duration = match wait_duration(deadline) {
+                    Ok(duration) => duration,
+                    Err(error) => break Err(error),
+                };
+                s = self.wake.wait_timeout(s, duration).unwrap().0;
+                continue;
+            }
             Self::expire(&mut s, now);
             self.notify();
             if now >= deadline {
@@ -365,8 +400,9 @@ impl Dispatcher {
                 retirements.tickets.get_mut(&ticket).unwrap().1 = TicketState::Exported;
                 break Ok(Work::Retirement(ticket, key));
             }
-            let formation = s.formation_deadline;
-            if !s.queue.is_empty() && (s.queue.len() >= self.max_batch || now >= formation.unwrap())
+            let formation = if demand { s.formation_deadline } else { None };
+            if !s.queue.is_empty()
+                && (s.queue.len() >= self.max_batch || formation.is_some_and(|at| now >= at))
             {
                 let id = s.next_batch;
                 s.next_batch += 1;
@@ -703,6 +739,16 @@ impl PlayerInferenceDispatcher {
             handles: Mutex::new(HashMap::new()),
         }
     }
+    fn export_work(&self, py: Python<'_>, work: Work) -> PyResult<Py<PyDict>> {
+        match work {
+            Work::Batch(batch) => self.export_batch(py, batch),
+            Work::Retirement(ticket, key) => {
+                let out = PyDict::new(py);
+                out.set_item("retirement", (ticket, key))?;
+                Ok(out.unbind())
+            }
+        }
+    }
     fn export_batch(&self, py: Python<'_>, batch: Batch) -> PyResult<Py<PyDict>> {
         // Move each allocation exactly once into NumPy's owning capsule. No Rust reuse.
         let result = (|| {
@@ -870,14 +916,21 @@ impl PlayerInferenceDispatcher {
     }
     fn next_work(&self, py: Python<'_>, deadline: f64) -> PyResult<Py<PyDict>> {
         self.core.metrics.increment("pyo3_next_batch", 1);
-        match py.detach(|| self.core.next_work(deadline)).map_err(crate::python_error)? {
-            Work::Batch(batch) => self.export_batch(py, batch),
-            Work::Retirement(ticket, key) => {
-                let out = PyDict::new(py);
-                out.set_item("retirement", (ticket, key))?;
-                Ok(out.unbind())
-            }
-        }
+        let work = py.detach(|| self.core.next_work(deadline)).map_err(crate::python_error)?;
+        self.export_work(py, work)
+    }
+    fn prefetch_supported(&self) -> bool {
+        self.core.metrics.increment("pyo3_other", 1);
+        self.core.prefetch_supported()
+    }
+    fn set_prefetch_demand(&self, demand: bool) -> PyResult<()> {
+        self.core.metrics.increment("pyo3_other", 1);
+        self.core.set_prefetch_demand(demand).map_err(crate::python_error)
+    }
+    fn next_prefetch_work(&self, py: Python<'_>, deadline: f64) -> PyResult<Py<PyDict>> {
+        self.core.metrics.increment("pyo3_next_batch", 1);
+        let work = py.detach(|| self.core.next_prefetch_work(deadline)).map_err(crate::python_error)?;
+        self.export_work(py, work)
     }
     fn submit_results(
         &self,
@@ -1017,6 +1070,133 @@ mod tests {
             runtime: "test".into(),
         }
     }
+
+    #[test]
+    fn prefetch_exports_one_full_batch_alongside_unsubmitted_rows_within_capacity() {
+        let d = Dispatcher::new_sequence(4, 2, 0., "test".into()).unwrap();
+        let deadline = monotonic() + 2.;
+        for game in ["first", "second", "third", "fourth"] {
+            let (id, inputs) = row(game, deadline);
+            d.enqueue(id, inputs, 17).unwrap();
+        }
+        assert!(d.prefetch_supported());
+        let Work::Batch(first) = d.next_prefetch_work(deadline).unwrap() else {
+            panic!("expected the first full batch");
+        };
+        let Work::Batch(ahead) = d.next_prefetch_work(deadline).unwrap() else {
+            panic!("expected the next full batch before submission");
+        };
+        assert_eq!(ahead.id, first.id + 1);
+        assert_eq!(first.rows[0].identity.game, "first");
+        assert_eq!(ahead.rows[0].identity.game, "third");
+        assert_eq!(ahead.rows[1].identity.game, "fourth");
+        let mut state = d.state.lock().unwrap();
+        assert_eq!(state.pending.len(), 4);
+        let (id, inputs) = row("fifth", deadline);
+        assert!(d.admit(&mut state, &id, &mut Some(inputs), 17).unwrap().is_none());
+    }
+
+    #[test]
+    fn prefetch_waits_for_demand_before_returning_a_past_formation_partial() {
+        let d = Dispatcher::new_sequence(4, 2, 0., "test".into()).unwrap();
+        let expiry = monotonic() + 2.;
+        let (id, inputs) = row("only", expiry);
+        d.enqueue(id, inputs, 17).unwrap();
+        assert!(matches!(
+            d.next_prefetch_work(monotonic() + 0.01),
+            Err(Error::Deadline)
+        ));
+        let work = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| d.next_prefetch_work(expiry));
+            while !d.state.lock().unwrap().forming {
+                assert!(monotonic() < expiry);
+                std::thread::yield_now();
+            }
+            d.set_prefetch_demand(true).unwrap();
+            waiter.join().unwrap().unwrap()
+        });
+        let Work::Batch(partial) = work else {
+            panic!("expected the original partial batch");
+        };
+        assert_eq!(partial.rows.len(), 1);
+        assert_eq!(partial.rows[0].identity.game, "only");
+    }
+
+    #[test]
+    fn prefetch_rechecks_a_full_queue_after_expiry_and_clean_close_wakes_waiter() {
+        let d = Dispatcher::new_sequence(4, 2, 0., "test".into()).unwrap();
+        let expiry = monotonic() + 2.;
+        let (id, inputs) = row("expiring", expiry);
+        let (token, handle) = d.enqueue(id, inputs, 17).unwrap();
+        let (id, inputs) = row("remaining", expiry);
+        let (_, survivor) = d.enqueue(id, inputs, 17).unwrap();
+        d.state
+            .lock()
+            .unwrap()
+            .pending
+            .get_mut(&token)
+            .unwrap()
+            .identity
+            .deadline = 0.;
+        assert!(matches!(
+            d.next_prefetch_work(monotonic() + 0.01),
+            Err(Error::Deadline)
+        ));
+        assert!(matches!(handle.wait(expiry), Err(Error::Deadline)));
+
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| d.next_prefetch_work(expiry));
+            while !d.state.lock().unwrap().forming {
+                assert!(monotonic() < expiry);
+                std::thread::yield_now();
+            }
+            d.close(Error::Closed);
+            assert!(matches!(waiter.join().unwrap(), Err(Error::Closed)));
+        });
+        assert!(matches!(survivor.wait(expiry), Err(Error::Closed)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prefetch_prioritizes_retirement_even_when_busy_with_a_full_queue() {
+        let d = Dispatcher::new_sequence(4, 2, 0., "test".into()).unwrap();
+        let deadline = monotonic() + 2.;
+        for game in ["first", "second"] {
+            let (id, inputs) = row(game, deadline);
+            d.enqueue(id, inputs, 17).unwrap();
+        }
+        let (mut retiring, _) = row("retiring", deadline);
+        d.retire(&retiring).unwrap();
+        retiring.player = 2;
+        d.retire(&retiring).unwrap();
+        let core = d.clone();
+        let retire = tokio::spawn(async move {
+            core.release_game_sequence("r", "t", "retiring", deadline).await
+        });
+        while d.state.lock().unwrap().retirements.as_ref().unwrap().queue.is_empty() {
+            assert!(monotonic() < deadline);
+            tokio::task::yield_now().await;
+        }
+        let Work::Retirement(ticket, key) = d.next_prefetch_work(deadline).unwrap() else {
+            panic!("expected retirement before the full batch");
+        };
+        assert_eq!(key.2, "retiring");
+        assert!(!retire.is_finished());
+        d.ack_retirement(ticket).unwrap();
+        retire.await.unwrap().unwrap();
+        assert!(matches!(d.next_prefetch_work(deadline), Ok(Work::Batch(_))));
+    }
+
+    #[test]
+    fn prefetch_requires_sequence_with_room_beyond_one_batch() {
+        let legacy = Dispatcher::new(4, 2, 0., "test".into()).unwrap();
+        let small = Dispatcher::new_sequence(2, 2, 0., "test".into()).unwrap();
+        for d in [legacy, small] {
+            assert!(!d.prefetch_supported());
+            assert!(d.set_prefetch_demand(true).is_err());
+            assert!(d.next_prefetch_work(monotonic() + 1.).is_err());
+        }
+    }
+
     #[test]
     fn sequence_acceptance_settles_rows_in_original_order() {
         let d = Dispatcher::new_sequence(2, 2, 0., "test".into()).unwrap();

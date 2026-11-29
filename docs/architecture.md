@@ -1813,6 +1813,12 @@ up to the overlapping scheduled sequence seats and admits group scratch
 within the same device account. Failed retirement halts admission while
 the existing scheduler, writer and device owners settle.
 
+Model5 parallel-window CUDA can [hand off a full batch ahead of the scorer](adr/0091-full-batch-inference-prefetch.md).
+A dedicated host exporter moves one work item from the same Rust FIFO while
+the scorer works. The scorer alone commits results, advances history, and
+acknowledges retirement. Partial batches retain the existing formation deadline
+when the scorer is waiting. The exporter joins before the existing device fence.
+
 Sequence HPO6 uses `canonical-python` Numeric6 from the sealed Journal6 and
 the existing sequence PPO learner. The run saves at update boundaries and
 new collection games start with empty sequence caches. The effective

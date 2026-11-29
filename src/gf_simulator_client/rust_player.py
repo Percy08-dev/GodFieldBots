@@ -16,6 +16,75 @@ from gf_common.rust_player import (
     SEQUENCE_MODEL_KINDS,
 )
 
+_INFERENCE_WAIT_DEADLINE = 10_000_000_000.0
+
+
+class _InferencePrefetch:
+    """Transfer at most one Native export ahead of the single scorer."""
+
+    def __init__(self, runtime: RustPlayerRuntime) -> None:
+        self._runtime = runtime
+        self._dispatcher = runtime.dispatcher
+        self._changed = threading.Condition()
+        self._slot: dict[str, Any] | None = None
+        self._stopping = False
+        self._done = False
+        self._thread = threading.Thread(target=self._export, name="gf-player-inference-export")
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _export(self) -> None:
+        try:
+            while True:
+                with self._changed:
+                    while self._slot is not None and not self._stopping:
+                        self._changed.wait()
+                    if self._stopping:
+                        return
+                # Only this worker may fill the slot. An export in progress
+                # already owns it, even before publishing the Python object.
+                self._runtime.service.calls["next_batch"] += 1
+                work = self._dispatcher.next_prefetch_work(_INFERENCE_WAIT_DEADLINE)
+                with self._changed:
+                    if self._stopping:
+                        return
+                    self._slot = work
+                    del work
+                    self._changed.notify_all()
+        except BaseException as exc:  # noqa: BLE001 - Every unexpected worker exit cancels Native.
+            if not (self._runtime._closing.is_set() and isinstance(exc, RuntimeError)
+                    and str(exc) == "native preparation ownership is closed"):
+                self._runtime._fail_inference(exc)
+        finally:
+            with self._changed:
+                self._done = True
+                self._changed.notify_all()
+
+    def take(self) -> dict[str, Any] | None:
+        with self._changed:
+            demand = self._slot is None and not self._done
+            if demand:
+                self._dispatcher.set_prefetch_demand(True)
+                while self._slot is None and not self._done:
+                    self._changed.wait()
+            if self._done:
+                return None
+            # Stop partial eligibility before the exporter can reuse its slot.
+            if demand:
+                self._dispatcher.set_prefetch_demand(False)
+            work, self._slot = self._slot, None
+            self._changed.notify_all()
+            return work
+
+    def join(self) -> None:
+        with self._changed:
+            self._stopping = True
+            self._changed.notify_all()
+        if self._thread.ident is not None:
+            self._thread.join()
+        self._slot = None
+
 
 class RustPlayerRuntime:
     """Explicit online owner; storage acceptance is never a persistence receipt.
@@ -61,6 +130,7 @@ class RustPlayerRuntime:
         self._game_admission_attempts: set[tuple[str, str, str]] = set()
         self._settled = threading.Condition()
         self._service_thread: threading.Thread | None = None
+        self._prefetch_worker_started = False
         self._service_error: str | None = None
         self._closing = threading.Event()
         self._native_joined = False
@@ -155,18 +225,51 @@ class RustPlayerRuntime:
         finally:
             self._measurement_scope = self._measurement_stages = None
 
+    def _use_prefetch(self) -> bool:
+        if not self._parallel_window:
+            return False
+        device: str = self.service.device
+        if device != "cuda" and not device.startswith("cuda:"):
+            return False
+        supported = getattr(self.dispatcher, "prefetch_supported", None)
+        return supported is not None and bool(supported())
+
+    def _fail_inference(self, exc: BaseException) -> None:
+        # Keep traceback ownership with the original thread and mark the
+        # failure before any waiter can release a checkpoint on route zero.
+        with self._settled:
+            if self._service_error is not None:
+                return
+            self._service_error = f"{type(exc).__name__}: {exc}"
+            self.service.calls["failures"] += 1
+        if self._sequence:
+            self._native.cancel_inference("inference service failed")
+        else:
+            self.dispatcher.cancel("native inference service failed")
+            self._native.cancel("inference service failed")
+
     def _serve(self) -> None:
         in_batch = False
+        prefetch = None
         try:
+            if self._use_prefetch():
+                prefetch = _InferencePrefetch(self)
+                prefetch.start()
+                self._prefetch_worker_started = True
             while True:
                 at = time.perf_counter()
                 if self.diagnostics is not None:
                     with self._settled:
                         self._performance_wait_started = at
                 try:
-                    self.service.calls["next_batch"] += 1
-                    batch = (self.dispatcher.next_work(10_000_000_000.0) if self._sequence
-                             else self.dispatcher.next_batch(10_000_000_000.0))
+                    if prefetch is not None:
+                        batch = prefetch.take()
+                        if batch is None:
+                            return
+                    else:
+                        self.service.calls["next_batch"] += 1
+                        batch = (self.dispatcher.next_work(_INFERENCE_WAIT_DEADLINE) if self._sequence
+                                 else self.dispatcher.next_batch(_INFERENCE_WAIT_DEADLINE))
                 finally:
                     if self.diagnostics is None:
                         self.service.timings["native_wait"] += time.perf_counter() - at
@@ -213,8 +316,7 @@ class RustPlayerRuntime:
                     # after these local references are deleted. Publish failure
                     # under the SAME settlement lock before any route reaches
                     # zero; those holds can only release after original join.
-                    with self._settled:
-                        self._service_error = f"{type(exc).__name__}: {exc}"
+                    self._fail_inference(exc)
                     raise
                 finally:
                     # Success has synchronous CPU/device return and drops all
@@ -231,18 +333,11 @@ class RustPlayerRuntime:
                         self._settled.notify_all()
                 in_batch = False
         except BaseException as exc:  # noqa: BLE001 - every service exit must wake original actors.
-            if in_batch or not self._closing.is_set():
-                # Retaining exception tracebacks could itself retain private
-                # arrays. Only the management owner receives this text.
-                with self._settled:
-                    if self._service_error is None:
-                        self._service_error = f"{type(exc).__name__}: {exc}"
-                self.service.calls["failures"] += 1
-                if self._sequence:
-                    self._native.cancel_inference("inference service failed")
-                else:
-                    self.dispatcher.cancel("native inference service failed")
-                    self._native.cancel("inference service failed")
+            if prefetch is not None or in_batch or not self._closing.is_set():
+                self._fail_inference(exc)
+        finally:
+            if prefetch is not None:
+                prefetch.join()
 
     def start(self, games: list[dict[str, Any]]) -> None:
         """Admit a precomputed wave under its original absolute deadlines.
@@ -467,7 +562,9 @@ class RustPlayerRuntime:
                     for checkpoint in checkpoints:
                         self.service.release(checkpoint)
                 self._holds.clear()
-            report["python_service_threads"] = int(self._service_thread is not None)
+            scorer_started = self._service_thread is not None
+            exporter_started = self._prefetch_worker_started
+            report["python_service_threads"] = int(scorer_started) + int(exporter_started)
             if self.service is not None:
                 import torch
 
@@ -482,6 +579,7 @@ class RustPlayerRuntime:
             )
             report["io_executor_threads"] = report["player_threads"]
             report["batch_formation_owner"] = (
+                "dedicated Python export thread" if exporter_started else
                 "same Python service thread" if self.service is not None else None
             )
             if self._service_error is not None:
