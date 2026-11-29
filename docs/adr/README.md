@@ -14,6 +14,32 @@
 
 ## 一覧
 
+[0090](0090-single-shared-testserver.md) — Nativeの学習収集で単一共有TestServerを明示選択する。
+
+[0089](0089-inference-execution-group-settlement.md) — 推論グループの早期返却とCPU Packing先行を隔離検証した採否。
+
+[0088](0088-simulator-v3-startup-v2-adoption.md) — 新規HPOに保存設定付きの正式Simulator V3を固定する。
+
+[0087](0087-testserver-startup-v2.md) — TestServerの管理起動で保存設定付きの通知v2を検証する。
+
+[0086](0086-model5-parallel-base.md) — Model5 を共通 GPU 向け並列ベースに統合する。
+
+[0085](0085-joint-window-mlp.md) — 全判断時系列を最初の統合線形層で射影する Model5。
+
+[0084](0084-packed-feature-mlp.md) — 固定特徴と少数の射影を使う Packed Feature MLP。
+
+[0083](0083-model5-simplified-temporal-trunks.md) — Model5 の平坦化・時間圧縮主幹と入力再利用の比較。
+
+[0082](0082-model5-profiled-cuda-graphs.md) — 計測済み形状の Model5
+推論 Graph と B 学習 prefix の設計。
+
+[0081](0081-hpo6-checkpoint-evaluation-concurrency.md) — HPO6 の評価同時数を
+学習と分け、fresh worker の容量判定を保持する。
+
+[0080](0080-position-aware-temporal-mlp.md) — 区間イベント Pooling と有限窓
+Temporal MLP を独立に選ぶ Model5。承認済み原本から履歴窓を再構成する。
+[検証記録](../verification/position-aware-temporal-mlp.md)に通常採用の判断を記載する。
+
 [0079](0079-simulator-v3-direct-defense.md) — Simulator v3 の防御候補と霧の攻撃イベントを、版を固定した Action profile で取り込む。
 
 [0078](0078-model-documentation.md) — モデル構造の一覧と個別ページを管理し、

@@ -465,7 +465,7 @@ def _write_rollout(directory: Path, rollout: StructuredRollout, *, shard_bytes: 
                    _before_manifest: Callable[[], None] | None = None) -> Json:
     poll = check or (lambda: None)
     context = rollout._context
-    if (rollout.model.version == '4') != (_hpo is not None):
+    if (rollout.model.version in ('4', '5')) != (_hpo is not None):
         raise ContractError('numeric5 requires its explicit complete selection context')
     validate_config(rollout.model, layout=rollout.layout)
     for episode in rollout.episodes:

@@ -1478,3 +1478,19 @@ def test_failure_capture_rejects_actual_owner_back_edge_before_positive_retry(tm
         loan.close = refund
         loan.close()
         pool.close()
+
+
+def test_summary_source_scope_rejects_borrowed_eval_and_training_owner():
+    from gf_common.card_instance_collection import PPO_BATCH, hpo_evaluation_role
+    from gf_training.group_pack_game_source import PackedSourceOwner
+    from gf_training.structured_source import _inspect_component_collection
+
+    owner = PackedSourceOwner.__new__(PackedSourceOwner)
+    owner._owns_pool = False
+    with pytest.raises(ContractError, match="independent Eval6"):
+        _inspect_component_collection(owner, None, 'validation', _game=True,
+            _game_role=hpo_evaluation_role(2), _summary_only=True)
+    owner._owns_pool = True
+    with pytest.raises(ContractError, match="independent Eval6"):
+        _inspect_component_collection(owner, None, 'train', _game=True,
+            _game_role=PPO_BATCH, _summary_only=True)

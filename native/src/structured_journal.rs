@@ -17,8 +17,7 @@ pub(crate) mod card_instance;
 #[derive(Clone, Copy)]
 enum ColumnContext {
     Engineering,
-    Corrected,
-    DefenseV3,
+    Qualified(card_instance::WireProfile),
     CorrectedComponent,
 }
 
@@ -392,7 +391,7 @@ fn columns_context(
                 "candidate-columns-v1"
             }
         || descriptor.require("purpose")?.string()?
-            != if matches!(context, ColumnContext::Corrected | ColumnContext::DefenseV3) {
+            != if matches!(context, ColumnContext::Qualified(_)) {
                 "qualified_game"
             } else {
                 "component"
@@ -409,10 +408,9 @@ fn columns_context(
         if synthetic {
             return fail("codec2 diagnostic requires real18 references");
         }
-        let profile = if matches!(context, ColumnContext::DefenseV3) {
-            card_instance::WireProfile::DefenseV3
-        } else {
-            card_instance::WireProfile::V2
+        let profile = match context {
+            ColumnContext::Qualified(profile) => profile,
+            _ => card_instance::WireProfile::V2,
         };
         card_instance::column_binding(descriptor, budget, control, profile)?;
     } else {
@@ -591,7 +589,7 @@ fn columns_context(
         ),
         (
             "purpose",
-            json::text(if matches!(context, ColumnContext::Corrected | ColumnContext::DefenseV3) {
+            json::text(if matches!(context, ColumnContext::Qualified(_)) {
                 "qualified_game"
             } else {
                 "component"
@@ -1280,19 +1278,20 @@ impl<'a> OriginalHeader<'a> {
         }
         if let Some(model) = model {
             let tree = model.require("model_id")?.string()? == "lightgbm";
-            let hpo = !tree && model.require("version")?.string()? == "4";
+            let version = model.require("version")?.string()?;
+            let hpo = !tree && matches!(version, "4" | "5");
             let encoder = if tree {
                 crate::structured_controls::tree3::model(model)?;
                 model.require("encoder")?
             } else {
                 if hpo {
-                    crate::structured_controls::model4(model, b, c)?;
+                    crate::structured_controls::hpo_model(model, b, c)?;
                 } else {
                     crate::structured_controls::model3(model, b, c)?;
                 }
                 model.require("event")?
             };
-            if identity.require("model_version")?.string()? != if hpo { "4" } else { "3" }
+            if identity.require("model_version")?.string()? != if tree { "3" } else { version }
                 || identity.require("model_id")? != model.require("model_id")?
                 || window != n(encoder, "aggregate_window", 1, 65536)?
             {
@@ -2061,10 +2060,8 @@ impl Journal {
                         false,
                         &budget,
                         &control,
-                        if profile == card_instance::WireProfile::DefenseV3 {
-                            ColumnContext::DefenseV3
-                        } else if corrected {
-                            ColumnContext::Corrected
+                        if corrected {
+                            ColumnContext::Qualified(profile)
                         } else {
                             ColumnContext::Engineering
                         },
@@ -2104,7 +2101,7 @@ impl Journal {
                         if v.is_null() {
                             if (h.require("model_version")?.string()? == "2"
                                 || corrected
-                                    && ["3", "4"].contains(&h.require("model_version")?.string()?))
+                                    && ["3", "4", "5"].contains(&h.require("model_version")?.string()?))
                                 && h.require("model_id")?.string()? != "lightgbm"
                             {
                                 return fail(
@@ -2744,7 +2741,7 @@ impl ParsedJournal {
         s.control.check()?;
         let version = self.header_value().require("model_version")?.string()?;
         if (if self.corrected {
-            !["3", "4"].contains(&version)
+            !["3", "4", "5"].contains(&version)
         } else {
             version != "2"
         }) || self.header_value().require("model_id")?.string()? == "lightgbm"

@@ -62,6 +62,8 @@ pub struct RuntimeConfig {
     pub runtime_identity: String,
     #[serde(default)]
     pub sequence_inference: bool,
+    #[serde(default)]
+    pub parallel_window_inference: bool,
 }
 struct Completion {
     reports: Vec<GameReport>,
@@ -166,17 +168,59 @@ fn attach_pair_catalogs(games: &mut [GameSpec]) {
     }
 }
 
+fn attach_shared_catalog(games: &mut [GameSpec]) -> bool {
+    let Some(first) = games.first() else {
+        return false;
+    };
+    if first.server.get("shared").is_none() || games.iter().skip(1).any(|game| {
+        game.run != first.run
+            || game.trial != first.trial
+            || game.server.get("shared").is_none()
+            || game.server["base_url"] != first.server["base_url"]
+            || game.server["startup_info"] != first.server["startup_info"]
+            || game.server["shared"]["token_path"] != first.server["shared"]["token_path"]
+            || game.runtime_evidence != first.runtime_evidence
+            || game.actions["action_contract"] != first.actions["action_contract"]
+    }) {
+        return false;
+    }
+    // This cache contains only the public hash-verified catalog. Each actor
+    // still verifies the management instance and its own Create receipt.
+    let catalog = game::SharedCatalog::default();
+    for game in games {
+        game.shared_catalog = Some(catalog.clone());
+    }
+    true
+}
+
 impl PlayerRuntime {
     fn submit_inner(&self, mut games: Vec<GameSpec>) -> Result<()> {
         // Validate the entire accepted wave before any native game admission.
         let mut incoming = HashSet::new();
-        for game in &games {
-            game.validate()?;
-            ensure(
-                !game.has_sequence()
-                    || (self.config.sequence_inference && game.learner_viewer.is_none()),
-                "sequence policies require sequence dispatcher and canonical Python Source",
-            )?;
+        let mut credentials = http::SharedCredentials::new();
+        for game in &mut games {
+            game.validate(&mut credentials)?;
+            if self.config.parallel_window_inference {
+                ensure(
+                    !game.has_sequence()
+                        && game.learner_viewer.is_none_or(|viewer| {
+                            game.policies[usize::from(viewer - 1)]
+                                .model_version
+                                .as_deref()
+                                == Some("5")
+                        }),
+                    "parallel window dispatcher requires Model5 on the native learner seat",
+                )?;
+            } else {
+                ensure(
+                    !game.has_sequence() || self.config.sequence_inference,
+                    "sequence policies require sequence dispatcher and canonical Python Source",
+                )?;
+                ensure(
+                    !self.config.sequence_inference || game.learner_viewer.is_none(),
+                    "historical sequence dispatcher requires canonical Python Source",
+                )?;
+            }
             ensure(
                 incoming.insert((game.run.clone(), game.trial.clone(), game.episode.clone())),
                 "duplicate planned episode",
@@ -200,7 +244,9 @@ impl PlayerRuntime {
             }
             life.started = true;
         }
-        if self.storage.native_rollout_active() {
+        if (credentials.is_empty() || !attach_shared_catalog(&mut games))
+            && self.storage.native_rollout_active()
+        {
             attach_pair_catalogs(&mut games);
         }
         for game in games {
@@ -322,6 +368,11 @@ impl PlayerRuntime {
                 && config.game_concurrency > 0
                 && config.training_numeric_bytes != Some(0),
             "invalid native scheduler geometry",
+        )
+        .map_err(crate::python_error)?;
+        ensure(
+            !config.parallel_window_inference || config.sequence_inference,
+            "parallel window requires the sequence dispatcher",
         )
         .map_err(crate::python_error)?;
         let dispatcher = if config.sequence_inference {
@@ -565,6 +616,23 @@ mod tests {
             attach_pair_catalogs(&mut games);
             assert!(games.iter().all(|game| game.shared_catalog.is_none()));
         }
+    }
+
+    #[test]
+    fn shared_catalog_is_bound_to_one_attested_server_across_distinct_slots() {
+        let mut first = catalog_test_game();
+        first.server["shared"] = serde_json::json!({"slot_id":"first","token_path":"/private/token"});
+        let mut second = first.clone();
+        second.server["shared"]["slot_id"] = "second".into();
+        let mut games = [first.clone(), second.clone()];
+        assert!(attach_shared_catalog(&mut games));
+        assert!(Arc::ptr_eq(games[0].shared_catalog.as_ref().unwrap(),
+                           games[1].shared_catalog.as_ref().unwrap()));
+
+        second.server["startup_info"]["server_instance_id"] = "other".into();
+        let mut games = [first, second];
+        assert!(!attach_shared_catalog(&mut games));
+        assert!(games.iter().all(|game| game.shared_catalog.is_none()));
     }
 
     #[tokio::test(flavor = "current_thread")]

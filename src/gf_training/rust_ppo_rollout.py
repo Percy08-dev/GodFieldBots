@@ -21,8 +21,13 @@ from gf_models.sharded_arrays import (
     write_owned_json,
 )
 from gf_models.structured_artifacts import semantics_v3
-from gf_models.structured_config import recorded_architecture_identity, recorded_token_signature
+from gf_models.structured_config import (
+    recorded_architecture_identity,
+    recorded_token_signature,
+    temporal_window_size,
+)
 from gf_models.structured_learning import FrameStagingPlan, PackedLearningWindow, slab_plan
+from gf_training.hpo_update_planning import HistoryWindowPlan
 from gf_training.structured_rollout import _hpo_semantics, _RolloutContext
 
 
@@ -47,6 +52,8 @@ class _RustTrainingRollout:
         self._check = source._packing_deadline
         self._deadline = plan.execution_deadline
         self.model = learner.model
+        self._history_window = temporal_window_size(self.model)
+        self._hold_history_slabs = self._history_window is not None and learner.binding.device == 'cpu'
         self.training = learner.training if registry.hpo else None
         self.generation = source.parent.generation
         self._context = _RolloutContext(registry.config.actions, learner._context.rules)
@@ -178,7 +185,8 @@ class _RustTrainingRollout:
     def endpoint(self, index: int) -> tuple[tuple[Any, ...], Any]:
         episode, pos = self.locations[integer(index, 0, len(self) - 1)]
         frames, candidates = self._episodes[episode]
-        return frames[:pos + 1], candidates[pos]
+        start = max(0, pos - self._history_window + 1) if self._history_window is not None else 0
+        return frames[start:pos + 1], candidates[pos]
 
     def vector(self, index: int) -> tuple[int, float, float, float, float]:
         episode, pos = self.locations[integer(index, 0, len(self) - 1)]
@@ -186,31 +194,54 @@ class _RustTrainingRollout:
         return (int(data['selected'][pos]), float(data['old_logprob'][pos]), float(data['old_value'][pos]),
             float(data['advantage'][pos]), float(data['target'][pos]))
 
-    def pack_fits(self, indices: tuple[int, ...], staging: FrameStagingPlan | None = None) -> bool:
+    def pack_fits(self, indices: tuple[int, ...], staging: FrameStagingPlan | None = None, *,
+                  history: HistoryWindowPlan | None = None) -> bool:
         self.require_learning()
         assert self._native is not None
         locations = [self.locations[index] for index in indices]
-        if staging is None:
+        if history is not None:
+            assert staging is not None and self._history_window is not None
+            parts: list[tuple[Any, ...]] = [(locations, 'candidates')]
+            parts.extend((history.locations(locations, chunk), 'history-frames',
+                          locations, self._history_window) for chunk in staging.suffix_chunks)
+            if self._hold_history_slabs:
+                return self._native._pack_fits(parts, self._deadline, hold_frame_slabs=True)
+        elif staging is None:
             parts = [(locations, 'all')]
         else:
             parts = [(locations, 'candidates')]
             parts.extend(([locations[index] for index in chunk], 'frames') for chunk in staging.suffix_chunks)
         return self._native._pack_fits(parts, self._deadline)
 
-    def require_singleton_packing(self, index: int, staging: FrameStagingPlan | None = None) -> None:
-        if not self.pack_fits((index,), staging):
+    def require_singleton_packing(self, index: int, staging: FrameStagingPlan | None = None, *,
+                                  history: HistoryWindowPlan | None = None) -> None:
+        if not self.pack_fits((index,), staging, history=history):
             raise ContractError('native PPO singleton padding exceeds storage/numeric reservation')
 
     def pack(self, network: Any, indices: tuple[int, ...], part: str = 'all') -> PackedLearningWindow:
         self.require_learning()
         assert self._native is not None
-        slabs, layouts, lengths = self._native.pack([self.locations[index] for index in indices], self._deadline, part)
+        packed = self._native.pack([self.locations[index] for index in indices], self._deadline, part)
+        return self._transfer_packed(network, packed, part=part)
+
+    def pack_history_frames(self, network: Any, indices: tuple[int, ...], history: HistoryWindowPlan,
+                            chunk: tuple[int, ...]) -> PackedLearningWindow:
+        self.require_learning()
+        assert self._native is not None and self._history_window is not None
+        locations = [self.locations[index] for index in indices]
+        packed = self._native.pack(history.locations(locations, chunk), self._deadline, 'history-frames',
+                                   history_endpoints=locations, history_window=self._history_window)
+        return self._transfer_packed(network, packed, part='history-frames')
+
+    def _transfer_packed(self, network: Any, packed: Any, *, part: str) -> PackedLearningWindow:
         import torch
+
+        slabs, layouts, lengths = packed
         shapes = {name: (tuple(shape), slabs[index].itemsize) for name, (index, _, shape) in
             sorted(layouts.items(), key=lambda pair: pair[1][:2])}
         segments = slab_plan(shapes, network.config.resources.max_tensor_bytes, split=part != 'all')
         cpu, device, operands = [], [], {}
-        retain_host = part != 'frames' or torch.device(network.device).type == 'cpu'
+        retain_host = part in ('all', 'candidates') or torch.device(network.device).type == 'cpu'
         for segment in segments:
             index, start, _ = layouts[segment[0]]
             size = sum(math.prod(shapes[name][0]) for name in segment)

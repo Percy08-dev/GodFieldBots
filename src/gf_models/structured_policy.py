@@ -216,7 +216,7 @@ def _initialize_policy_v3(self: Any, network: Any, model: ModelConfigV3 | ModelC
     visibility = validate_cuda_visibility(os.environ.get("CUDA_VISIBLE_DEVICES"))
     self.cuda_visible_devices = child_cuda_visibility(binding.device, visibility) if game else visibility
     if _model4:
-        if not game or type(model) is not ModelConfigV4:
+        if not game or not isinstance(model, ModelConfigV4):
             raise ContractError("model4 policy requires explicit game inference")
         self.version = policy_label_game_v4(model, binding, manifest_digest, action_contract=action_contract,
             rules=rules, action_config_hash=action_config_hash, cuda_visible_devices=self.cuda_visible_devices)
@@ -242,7 +242,7 @@ def _select_generated_v3(self: Any, frame: DecisionFrame, bank_view: EventBankVi
     else:
         check_input_binding_v3(self.input_binding, action_contract=self.action_contract, rules=self.rules,
             purpose=self.purpose, synthetic_capacity=self.synthetic_capacity)
-    binder = _bind_network_input_v4 if type(self.model) is ModelConfigV4 else _bind_network_input_v3
+    binder = _bind_network_input_v4 if isinstance(self.model, ModelConfigV4) else _bind_network_input_v3
     binder(self.network, action_contract=self.action_contract, rules=self.rules, purpose=self.purpose,
         synthetic_capacity=self.synthetic_capacity, action_config_hash=self.action_config_hash, _game=game)
     table, report = generated.table, generated.report

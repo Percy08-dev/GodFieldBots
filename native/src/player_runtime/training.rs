@@ -706,31 +706,54 @@ impl PlayerPpoBatch {
     }
 
     /// Check the actual host recording and numeric caps without building pads.
-    /// This checks one full group, or its retained candidates followed by
-    /// synchronously transferred frame chunks. Actual reservation still gates
-    /// every pack allocation.
-    fn _pack_fits(&self, parts: &Bound<'_, PyList>, deadline: f64) -> PyResult<bool> {
+    /// Check one full group, or retained candidates followed by frame chunks.
+    /// Model5 CPU callers keep all history slab backings. Actual reservation
+    /// still gates every pack allocation.
+    #[pyo3(signature = (parts, deadline, *, hold_frame_slabs=false))]
+    fn _pack_fits(
+        &self,
+        parts: &Bound<'_, PyList>,
+        deadline: f64,
+        hold_frame_slabs: bool,
+    ) -> PyResult<bool> {
         ensure(
             deadline.to_bits() == self.deadline.to_bits(),
             "PPO group deadline differs from collection",
         )
         .map_err(python_error)?;
         wait_duration(deadline).map_err(python_error)?;
-        let mut peak = packing::PackingPeak::default();
+        let mut peak = packing::PackingPeak::new(hold_frame_slabs);
         for item in parts.iter() {
             let pair = item.cast_into::<PyTuple>()?;
-            ensure(pair.len() == 2, "invalid PPO packing part").map_err(python_error)?;
+            ensure(matches!(pair.len(), 2 | 4), "invalid PPO packing part")
+                .map_err(python_error)?;
             let locations = pair.get_item(0)?.cast_into::<PyList>()?;
             let part = pair.get_item(1)?;
             let part = packing::Part::parse(part.extract::<&str>()?).map_err(python_error)?;
+            let history = if pair.len() == 4 {
+                packing::History::for_part(
+                    part,
+                    Some(pair.get_item(2)?.extract()?),
+                    Some(pair.get_item(3)?.extract()?),
+                )
+            } else {
+                packing::History::for_part(part, None, None)
+            }
+            .map_err(python_error)?;
             let locations_iter = locations.iter().map(|item| {
                 item.extract::<Location>()
                     .map_err(|_| error("invalid PPO group location"))
             });
             // The exact Python list also used by pack extracts to a Vec with
             // capacity equal to the input length on the configured allocator.
-            let plan = packing::GroupPlan::new(self, locations_iter, locations.len(), part)
-                .map_err(python_error)?;
+            let plan = packing::GroupPlan::new(
+                self,
+                locations_iter,
+                locations.len(),
+                part,
+                history.as_ref(),
+            )
+            .map_err(python_error)?;
             peak.include(&plan, part).map_err(python_error)?;
         }
         let required = peak.finish().map_err(python_error)?;
@@ -738,13 +761,15 @@ impl PlayerPpoBatch {
         Ok(self.episodes[0].account.training_fits(required))
     }
 
-    #[pyo3(signature = (locations, deadline, part="all"))]
+    #[pyo3(signature = (locations, deadline, part="all", *, history_endpoints=None, history_window=None))]
     fn pack<'py>(
         &self,
         py: Python<'py>,
         locations: Vec<Location>,
         deadline: f64,
         part: &str,
+        history_endpoints: Option<Vec<Location>>,
+        history_window: Option<usize>,
     ) -> PyResult<packing::Output<'py>> {
         ensure(
             deadline.to_bits() == self.deadline.to_bits(),
@@ -752,8 +777,10 @@ impl PlayerPpoBatch {
         )
         .map_err(python_error)?;
         let part = packing::Part::parse(part).map_err(python_error)?;
+        let history = packing::History::for_part(part, history_endpoints, history_window)
+            .map_err(python_error)?;
         let packed = py
-            .detach(|| packing::pack(self, locations, part))
+            .detach(|| packing::pack(self, locations, part, history.as_ref()))
             .map_err(python_error)?;
         wait_duration(deadline).map_err(python_error)?;
         packing::export(py, packed)

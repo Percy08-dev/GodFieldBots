@@ -198,3 +198,169 @@ changes followed the measured implementation commit.
 NOT RUN: whole suite, repeated old84-update/18-run experiment, formal HPO,
 learning-quality evaluation or final test. Extreme-setting capacity is not
 guaranteed. This acceptance covers the authorized normal-path adoption.
+
+## Native HPO6 MLP input preparation on the 256-game workload
+
+The CUDA tests start from `88a86f6` and use the Sacrifice Simulator at
+`6d50603dab3f6d2df34ea4e433bab7dca96f52c1`, seed 17, and the standard
+4-epoch, minibatch-64 configuration. Each fresh comparison uses 2,621
+learner decisions from 5,081 accepted decisions and takes 164 Adam steps.
+The native MLP planner admits the complete candidate-padding groups in
+sorted order. Capacity rejection uses the original ordered prefix and
+staging planner. The network takes direct views of complete packed MLP
+frame tensors while their existing owners retain them through backward.
+
+| Configuration | PPO update median, seconds | Collection start to save end median, seconds |
+| --- | ---: | ---: |
+| Baseline | 17.69 | 30.66 |
+| Complete-group planning | 15.99 | 29.30 |
+| Planning and full-window operand views | 15.61 | 28.59 |
+| CUDA Graph for heads, loss and backward | 17.80 | 30.75 |
+| Planning and CUDA Graph | 15.82 | 28.73 |
+| Planning and combined finite checks | 16.03 | 29.42 |
+
+Each row has two real runs. Native packing produced 927 groups, with 2,781
+blocking H2D copies totaling about 386 MiB and 0.30 seconds. Of 925 exact
+frame-and-candidate geometries, only two calls repeat a geometry. The Graph
+prototype uses the three most frequent exact head shapes and replays 166 of
+927 groups. After fixing critic gradient capture and ensuring independent
+gradient storage, its recorded loss metrics, saved optimizer tensors and
+weights match.
+Warmup and capture took 0.21–0.27 seconds. The process Torch allocated peak
+at update completion was about 384 MiB with Graph and 246 MiB with the
+baseline and adopted input paths. The Graph and combined-check experiments
+remain in the isolated benchmark. The adopted paths have no retained graph
+pool or extra input bank.
+
+Separate diagnostics compare all 10,484 endpoint losses and all 164
+gradients before and after clipping, with byte-identical results. The host
+timers in those paired diagnostic runs report 2.03 to 0.24 seconds for
+planning and 7.42 to 6.70 seconds for grouped input, forward and loss.
+The real matrix and gradient comparison are retained in
+`runs/rust-sequence-hpo/ppo-update-optimization/{matrix,gradient-parity}.json`.
+
+Two updates in one process measure 17.92 to 15.13 seconds for the first
+update and 17.38 to 14.67 seconds for the second. In the paired run the
+collection-start-to-save-end intervals are 31.11 to 28.36 seconds and
+31.23 to 28.18 seconds. Both generations match the reference PPO input
+arrays apart from opaque history cursors. The recorded loss and diagnostic
+metrics, weights, Adam tensors, and optimizer and shuffle metadata match.
+The relevant Python checks pass 104 cases, with two optional cases skipped.
+Independent architecture and correctness reviews cover the packed-plan
+capacity fallback and the full-window operand lifetime.
+
+## Additional native HPO6 MLP update optimization
+
+The comparison starts with the usual input-optimized path described above.
+The real HPO6 benchmark again uses 256 games, seed 17, and initial committed
+weights and Adam state. GPU and process traces are separate diagnostics.
+The timed runs use the ordinary operation through the original HDD and
+inference publication.
+
+The CUDA-only 36-group trace shows 79 ms of stream activity within a 684 ms
+window. The CPU/CUDA trace shows 73 ms within an 802 ms window. Kernels have
+a median duration of about 1 microsecond. The detailed trace has 1,236
+one-hot operations, 28,054 CUDA allocator allocation events and 78
+candidate recomputations during the 36 backward calls. The full-profile
+update takes 21.53 seconds. The observed activity percentages apply to these
+traced windows.
+
+The width-16 geometric plan matches the observed 927 groups. Width alone
+would require 656 groups across the 164 logical minibatches. The additional
+candidate padding rule explains the remaining subdivision. Candidate and
+event padding add 42.7% and 79.9% to their actual slots across four epochs.
+Width 32 has 786 groups and adds 44.8% and 84.9%. MLP batches use ragged event
+lengths within a group without separate event-length bins.
+
+| Configuration | Update median, seconds | Collection start to publication end median, seconds |
+| --- | ---: | ---: |
+| Optimized input baseline | 15.76 | 30.50 |
+| Direct Autograd for one candidate chunk | 15.24 | 28.73 |
+| Direct FP32 one-hot only | 15.75 | 29.55 |
+| Single candidate chunk and direct FP32 one-hot | 14.74 | 28.25 |
+| Width 32 numerical variant | 13.84 | 27.72 |
+
+Each row has two runs. The first rounded difference between the baseline and
+width 32 occurs before the first Adam step. The first logical minibatch has
+the same 64 endpoints and different group boundaries. Forty-two per-endpoint
+losses differ by at most 7.15e-7, and pre-clip gradients differ by at most
+2.53e-7. The saved weights differ by at most 0.02466 after 164 Adam steps.
+Width 32 remains a numerical experiment.
+
+The adopted implementation follows
+[ADR0076](../adr/0076-packed-hpo-mlp-training-operands.md). Separate diagnostics
+match the loss bits of all 10,484 evaluations and the gradient bits for all
+164 updates before and after clipping. Both normal consecutive updates
+match the saved weights, Adam tensors, RNG and recorded diagnostics.
+In that pair, the first update takes 16.37 to 14.67 seconds and the second
+takes 15.33 to 14.34 seconds. The collection-to-publication intervals go
+from 29.92 to 28.05 seconds and from 29.19 to 28.23 seconds. Process Torch
+peak allocated memory is about 246 MiB initially and 375 MiB by the second
+update for both configurations. The complete process-tree PSS peaks in this
+pair are 3.81 and 3.74 GiB.
+
+Ruff and the diff check pass. The final targeted Python suite passes 107
+cases with two skips and the existing read-only NumPy warning. Independent
+architecture and correctness reviews are READY. The traces, grouping
+analysis, comparisons and gradient evidence are retained in
+`runs/rust-sequence-hpo/ppo-update-additional/`.
+
+## Batched categorical expansion and the fixed HPO MLP frame prefix
+
+The input-optimized baseline includes the single-candidate-chunk and FP32
+scatter changes of ADR0076. The tested native CUDA HPO6 run uses seed 17,
+256 games, 927 physical groups and 164 Adam steps in the first update. The
+latest-frame selection has 2,621 unique frames per epoch. The fixed prefix
+has 16 exact row widths, and width 16 accounts for 433 groups and 6,928
+of 10,484 evaluated frame rows. The complete group has 925 distinct
+geometries. The most frequent 256-candidate scorer chunk shapes are rows
+4, 3 and 2, with 295, 272 and 166 calls.
+
+Two independent isolated trials per row give these update times. The
+isolated Graph prototype includes its capture in the update timing.
+
+| Trial | PPO update median, seconds |
+| --- | ---: |
+| Current baseline | 14.59 |
+| Batched categorical scatter | 14.13 |
+| Split adjoints and no-grad diagnostics | 14.53 |
+| Graph of the fixed state, card and hand prefix | 13.35 |
+| Batched scatter and prefix Graph | 13.11 |
+| Batched scatter, prefix Graph and Autograd changes | 12.90 |
+
+The standalone weight-view split and no-grad diagnostics are within trial
+variation. The normal path uses only batched categorical scatter and the
+prefix Graph under [ADR0077](../adr/0077-packed-hpo-fixed-frame-graph.md).
+Whole expanded feature banks remain unnecessary. The estimated immutable
+FP32 one-hot bank would occupy about 94 MiB for frames and 18 MiB for
+candidates before group buffers or any additional transfers.
+
+In two consecutive ordinary updates using the final product source,
+first-update time goes from 14.67 to 13.21 seconds and second-update time
+from 14.06 to 13.15 seconds. Collection start to publication end goes from
+28.05 to 26.24 seconds and from 27.69 to 27.11 seconds. Process-tree PSS
+peaks at 3.77 and 3.79 GiB. Torch allocated peak goes from about 246 to
+256 MiB in the initial update. Both runs peak around 375 MiB by the second
+update. The private pool is 24 MiB plus 214,304 bytes of static buffers,
+and the explicit-pool probe measures about 0.03 seconds for capture and
+0.13 seconds for retirement.
+
+The 36-group CPU/CUDA trace records 18 captured groups and 36 Graph launches
+in the final path. The corresponding width-16 prefix forward and linked
+backward represents about 17% of baseline launch calls. Total launch API
+calls are 43,428 to 34,488 and device kernels are 43,428 to 40,932. CPU
+Autograd engine ranges are 323 to 302 ms. The observed Graph-boundary
+copy operations occupy 0.23 ms of device execution in that window.
+The profiler perturbs wall time; ordinary comparisons above have no probe.
+
+PPO input operands, all 10,484 per-endpoint losses, and every one of 164
+clip-before and clip-after gradients match. The full diagnostic update
+replays the Graph 433 times and confirms its retirement. Both ordinary
+updates match weights, Adam tensors, RNG/shuffle and training diagnostics.
+Raw provenance frames only differ at their opaque history cursors.
+
+The scoped CPU suite passes 184 cases with two skips, including MLP, GRU
+and Transformer and the graph capacity/failure-owner checks. Ruff and the
+diff check pass. Independent architecture and correctness reviews are
+READY. The trace windows, exact shape frequencies, timings, and numerical
+checks are retained in `runs/rust-sequence-hpo/ppo-partial-frame/`.

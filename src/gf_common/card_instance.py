@@ -45,9 +45,23 @@ PESTLE_MIRAGE_REVIEWED_SPEC_CHANGES = MappingProxyType({
 })
 SACRIFICE_PROFILE = "card-instance-simulator-v2-shared-20261125-sacrifice"
 DEFENSE_V3_PROFILE = "card-instance-simulator-v3-shared-20261127-defense"
+DEFENSE_V3_STORAGE_PROFILE = "card-instance-simulator-v3-shared-20261129-storage"
+DEFENSE_V3_SHARED_SERVER_PROFILE = "card-instance-simulator-v3-shared-20261129-single-server"
 _DEFENSE_V3_RELEASE = json.loads(
     files("gf_common").joinpath("contracts", "simulator-defense-v3.json").read_text(encoding="utf-8")
 )
+_DEFENSE_V3_STORAGE_RELEASE = json.loads(
+    files("gf_common").joinpath("contracts", "simulator-defense-v3-storage.json").read_text(encoding="utf-8")
+)
+_DEFENSE_V3_SHARED_SERVER_RELEASE = json.loads(
+    files("gf_common").joinpath("contracts", "simulator-defense-v3-shared-server.json").read_text(encoding="utf-8")
+)
+SHARED_TESTSERVER_REVISION = _DEFENSE_V3_SHARED_SERVER_RELEASE["simulator_revision"]
+_DEFENSE_V3_RELEASES = MappingProxyType({
+    DEFENSE_V3_PROFILE: _DEFENSE_V3_RELEASE,
+    DEFENSE_V3_STORAGE_PROFILE: _DEFENSE_V3_STORAGE_RELEASE,
+    DEFENSE_V3_SHARED_SERVER_PROFILE: _DEFENSE_V3_SHARED_SERVER_RELEASE,
+})
 _DEFENSE_V3_INFO = _DEFENSE_V3_RELEASE["contract"]
 RULE_SET = "true-match-1v1-v2"
 CATALOG_HASH = "f51a3c73feb8b3f01837e65768aafb5a3aa805a33483308130244b33b16a8ad6"
@@ -90,20 +104,20 @@ class CardInstanceContract:
     def requires_powder_weapon(self) -> bool:
         return self.profile_id in (
             STRENGTH_POWDER_PROFILE, DREAM_COMPAT_PROFILE, MOON_DREAM_PROFILE, PESTLE_MIRAGE_PROFILE,
-            SACRIFICE_PROFILE, DEFENSE_V3_PROFILE,
-        )
+            SACRIFICE_PROFILE,
+        ) or self.requires_direct_defense
 
     @property
     def mirage_danger_requires_opponent(self) -> bool:
-        return self.profile_id in (PESTLE_MIRAGE_PROFILE, SACRIFICE_PROFILE, DEFENSE_V3_PROFILE)
+        return self.profile_id in (PESTLE_MIRAGE_PROFILE, SACRIFICE_PROFILE) or self.requires_direct_defense
 
     @property
     def protects_sacrifice_artifacts(self) -> bool:
-        return self.profile_id in (SACRIFICE_PROFILE, DEFENSE_V3_PROFILE)
+        return self.profile_id == SACRIFICE_PROFILE or self.requires_direct_defense
 
     @property
     def requires_direct_defense(self) -> bool:
-        return self.profile_id == DEFENSE_V3_PROFILE
+        return self.profile_id in _DEFENSE_V3_RELEASES
 
     @property
     def public_event_schema_version(self) -> str:
@@ -178,6 +192,17 @@ _DEFENSE_V3_PIN: tuple[Any, ...] = tuple(
     }.get(name, pin)
     for name, pin in zip(_CONTRACT_FIELD_NAMES, _SACRIFICE_PIN, strict=True)
 )
+def _defense_v3_runtime_pin(profile: str) -> tuple[Any, ...]:
+    release = _DEFENSE_V3_RELEASES[profile]
+    overrides = {
+        "profile_id": profile,
+        "simulator_revision": release["simulator_revision"],
+        "spec_inventory_sha256": release["spec_inventory_sha256"],
+    }
+    return tuple(overrides.get(name, pin)
+                 for name, pin in zip(_CONTRACT_FIELD_NAMES, _DEFENSE_V3_PIN, strict=True))
+
+
 _CONTRACT_PINS = MappingProxyType(
     {
         "card-instance-simulator-v2-20261103": _ORIGINAL_PIN,
@@ -189,6 +214,8 @@ _CONTRACT_PINS = MappingProxyType(
         PESTLE_MIRAGE_PROFILE: _PESTLE_MIRAGE_PIN,
         SACRIFICE_PROFILE: _SACRIFICE_PIN,
         DEFENSE_V3_PROFILE: _DEFENSE_V3_PIN,
+        DEFENSE_V3_STORAGE_PROFILE: _defense_v3_runtime_pin(DEFENSE_V3_STORAGE_PROFILE),
+        DEFENSE_V3_SHARED_SERVER_PROFILE: _defense_v3_runtime_pin(DEFENSE_V3_SHARED_SERVER_PROFILE),
     }
 )
 
@@ -229,6 +256,10 @@ def defense_v3_card_instance_contract() -> CardInstanceContract:
     return CardInstanceContract(**dict(zip(_CONTRACT_FIELD_NAMES, _DEFENSE_V3_PIN, strict=True)))
 
 
+def defense_v3_release(contract: CardInstanceContract) -> Json:
+    return _DEFENSE_V3_RELEASES[contract.profile_id]
+
+
 def catalog_metadata(action_contract: CardInstanceContract | None = None) -> Json:
     return dict(_DEFENSE_V3_INFO["card_catalog"]
                 if action_contract is not None and action_contract.requires_direct_defense else CATALOG_META)
@@ -242,7 +273,7 @@ def is_shared_contract(contract: object) -> bool:
         MOON_DREAM_PROFILE,
         PESTLE_MIRAGE_PROFILE,
         SACRIFICE_PROFILE,
-        DEFENSE_V3_PROFILE,
+        *_DEFENSE_V3_RELEASES,
     )
 
 
@@ -256,7 +287,7 @@ def is_corrected_contract(contract: object) -> bool:
 def reviewed_specs(contract: CardInstanceContract) -> dict[str, str]:
     parse_card_instance_contract(asdict(contract))
     if contract.requires_direct_defense:
-        return dict(_DEFENSE_V3_RELEASE["spec_files"])
+        return dict(defense_v3_release(contract)["spec_files"])
     if is_shared_contract(contract):
         specs = {
             **CORRECTED_REVIEWED_SPEC_HASHES,

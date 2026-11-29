@@ -1,4 +1,4 @@
-"""Own the private Simulator HTTP capture for one managed seat-swap pair."""
+"""Own private Simulator HTTP capture for a managed pair or shared collection."""
 
 from __future__ import annotations
 
@@ -21,6 +21,14 @@ _BLOCK_BYTES = 1024 * 1024
 # The pinned logger retains at most 64 KiB of each body before JSON escaping.
 # Its local HTTP records also include headers and route metadata.
 _MAX_RECORD_BYTES = _BLOCK_BYTES
+_SHARED_METADATA_ROUTES = {
+    "/debug/v1/test-server/shared",
+    "/debug/v1/test-server/shared/info",
+    "/debug/v1/test-server/shared/slots/{slot_id}",
+    "/debug/v1/games/{game_id}/dump",
+    "/debug/v1/engine/evaluate",
+}
+_SHARED_METADATA_METHODS = {"GET", "PUT", "POST", "DELETE", "HEAD", "OPTIONS", "PATCH", "other"}
 
 
 @dataclass
@@ -70,7 +78,8 @@ def _scope(root: Path, operation: str, collection: str) -> Path:
     return directory
 
 
-def _scan(source: BinaryIO, *, deadline: float, pending_limit: int) -> tuple[int, int]:
+def _scan(source: BinaryIO, *, deadline: float, pending_limit: int,
+          errors_only: bool = False, shared: bool = False) -> tuple[int, int]:
     pending: dict[str, tuple[str | None, int | None]] = {}
     responses = errors = 0
     while line := source.readline(_MAX_RECORD_BYTES + 1):
@@ -80,6 +89,17 @@ def _scan(source: BinaryIO, *, deadline: float, pending_limit: int) -> tuple[int
         row = json.loads(line)
         if not isinstance(row, dict):
             raise TypeError("invalid HTTP JSONL object")
+        if shared and "kind" not in row:
+            route, method, status = row.get("route"), row.get("method"), row.get("status")
+            if (row.keys() != {"route", "method", "status"}
+                    or type(route) is not str or route not in _SHARED_METADATA_ROUTES
+                    or type(method) is not str or method not in _SHARED_METADATA_METHODS
+                    or type(status) is not int or not 100 <= status <= 599
+                    or errors_only and status != 422 and status < 500):
+                raise ValueError("invalid protected Shared TestServer HTTP metadata")
+            responses += 1
+            errors += 400 <= status <= 599
+            continue
         request_id = row.get("request_id")
         game, player = row["game_id"], row["player_id"]
         if (type(request_id) is not str or not request_id or
@@ -98,6 +118,8 @@ def _scan(source: BinaryIO, *, deadline: float, pending_limit: int) -> tuple[int
                     or type(status) is not int or not 100 <= status <= 599
                     or type(duration) is not int or duration < 0):
                 raise ValueError("unmatched or invalid HTTP JSONL response")
+            if errors_only and status != 422 and status < 500:
+                raise ValueError("unexpected response status in errors-only HTTP JSONL")
             responses += 1
             errors += 400 <= status <= 599
         else:
@@ -202,7 +224,8 @@ class HttpPairCapture:
         return report
 
     def settle(self, *, stopped: bool, deadline: float, abnormal: bool = False,
-               responses: int = 0, error_responses: int = 0, transport_errors: int = 0) -> Json:
+               responses: int = 0, error_responses: int = 0, transport_errors: int = 0,
+               errors_only: bool = False, shared: bool = False) -> Json:
         if self._report is not None:
             return self._report
         start = time.monotonic()
@@ -229,17 +252,20 @@ class HttpPairCapture:
                 errors = 0
                 try:
                     recorded, errors = _scan(source, deadline=deadline,
-                        pending_limit=2 * self.episode_count + transport_errors)
+                        pending_limit=2 * self.episode_count + transport_errors, errors_only=errors_only,
+                        shared=shared)
                     report["logged_responses"], report["logged_error_responses"] = recorded, errors
-                    floor = max(responses, int(not abnormal and not transport_errors))
-                    if recorded < floor or errors < error_responses:
-                        raise ValueError("HTTP JSONL is below the client response floor")
+                    if not errors_only:
+                        floor = max(responses, int(not abnormal and not transport_errors))
+                        if recorded < floor or errors < error_responses:
+                            raise ValueError("HTTP JSONL is below the client response floor")
                 except (ValueError, TypeError, KeyError, RecursionError) as error:
                     # The stopped writer's original bytes can still explain an
                     # incomplete response, logger fault or interrupted line.
                     report["capture_error"] = str(error)
                 report["scan_seconds"] = time.monotonic() - start
-                if self.retention == "all" or abnormal or transport_errors or errors or "capture_error" in report:
+                if (self.retention == "all" or abnormal or transport_errors or errors
+                        or errors_only and error_responses or "capture_error" in report):
                     report["status"] = "archive_failed"
                     source.seek(0)
                     archive_started = time.monotonic()

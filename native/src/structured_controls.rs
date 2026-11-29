@@ -503,9 +503,111 @@ pub(crate) fn model4(
     model_context(value, budget, control, ModelFormat::Hpo)
 }
 
+pub(crate) fn hpo_model(
+    value: &Value,
+    budget: &Arc<Budget>,
+    control: &Control,
+) -> Result<BTreeMap<String, Vec<i128>>> {
+    if text(value, "version")? == "5" {
+        model_context(value, budget, control, ModelFormat::Hpo5)
+    } else {
+        model4(value, budget, control)
+    }
+}
+
+const PARALLEL_WINDOW_MLP: &str = "parallel-window-mlp";
+const POSITION_FEATURE_POOLING: &str = "position-feature-pooling";
+const PACKED_CATEGORY_BITS: i128 = 9;
+const PACKED_CATEGORY_LOOKUP_BYTES: i128 =
+    (1 << PACKED_CATEGORY_BITS) * PACKED_CATEGORY_BITS * 4;
+const PARALLEL_SHORT_EVENTS: i128 = 64;
+const PARALLEL_EVENT_TABLE_BYTES: i128 = (PARALLEL_SHORT_EVENTS + 1) * 2 * PARALLEL_SHORT_EVENTS * 4;
+
+fn packed_feature_width(numerics: i128, categories: usize) -> i128 {
+    2 * numerics + categories as i128 * PACKED_CATEGORY_BITS
+}
+
+fn packed_state_width(numerics: i128, categories: usize) -> i128 {
+    packed_feature_width(numerics, categories) + categories as i128 + 18 * PACKED_CATEGORY_BITS
+}
+
 #[cfg(test)]
 mod hpo_model_tests {
     use super::*;
+
+    #[test]
+    fn model5_parallel_window_has_closed_shapes_and_rejects_legacy_selectors() {
+        let budget = Budget::new(64 << 20);
+        let control = Control::new(crate::budget::monotonic() + 30.).unwrap();
+        let cases = json::parse(
+            include_bytes!("../tests/fixtures/card_instance_models3_rules_v2.json"),
+            &budget,
+            &control,
+        )
+        .unwrap();
+        let case = cases.root["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["model"]["model_id"] == "mlp")
+            .unwrap();
+        let mut model = case["model"].clone();
+        model["version"] = json::text("5");
+        model["initialization"] = json::text("orthogonal-activation-aware-v1");
+        model["event"]["kind"] = json::text(POSITION_FEATURE_POOLING);
+        model["event"]["hidden_size"] = json::integer(32);
+        model["event"]["num_layers"] = json::integer(1);
+        model["event"]["max_interval"] = json::integer(4096);
+        model["event"]["max_episode"] = json::integer(262144);
+        model["state"]["kind"] = json::text("identity");
+        model["state"]["hidden_sizes"] = json::array([json::integer(128)]);
+        model["state"]["output_size"] = json::integer(64);
+        model["hand"]["kind"] = json::text("direct");
+        model["hand"]["hidden_sizes"] = json::array([json::integer(128)]);
+        model["hand"]["latent_size"] = json::integer(128);
+        model["hand"]["pooling"] = json::text("mean");
+        model["card"]["definition_embedding"] = json::integer(32);
+        model["card"]["ability_embedding"] = json::integer(16);
+        model["card"]["output_size"] = json::integer(32);
+        model["heads"]["actor_hidden_sizes"] = json::array([json::integer(64)]);
+        model["heads"]["critic_hidden_sizes"] = json::array([json::integer(64)]);
+        model["temporal"].as_object_mut().unwrap().remove("sequence_length");
+        model["temporal"]["kind"] = json::text(PARALLEL_WINDOW_MLP);
+        model["temporal"]["max_decisions"] = json::integer(1024);
+        model["temporal"]["hidden_size"] = json::integer(192);
+        model["temporal"]["num_layers"] = json::integer(2);
+        let mut options = case["neural"]["policy_options"].clone();
+        options["version"] = json::text("5");
+        for width in [1, 4, 8, 16, 32] {
+            model["temporal"]["window_size"] = json::integer(width);
+            let shapes = hpo_model(&model, &budget, &control).unwrap();
+            assert_eq!(shapes["frame_projection.weight"], [192, width * 1539]);
+            assert_eq!(shapes["card_encoder.weight"], [32, 151]);
+            assert_eq!(shapes["actor.0.weight"], [64, 920]);
+            assert_eq!(shapes["critic.0.weight"], [64, 192]);
+            assert!(!shapes.contains_key("definition_embedding.weight"));
+            assert!(!shapes.contains_key("event_encoder.event_projection.weight"));
+            let estimate = resource3(&model, &options["inference"], Some(1), Some(1), &budget, &control).unwrap();
+            let bytes = &estimate["tensor_bytes"];
+            assert_eq!(bytes["projected_window"], json::integer(width * 1539 * 4));
+            assert_eq!(bytes["packed_event_coefficient_table"], 33_280);
+            assert_eq!(bytes["packed_event_coefficients"], 4096 * 2 * 4);
+            assert_eq!(bytes["early_candidate_projection"], 64 * 4);
+            assert!(bytes.get("hand_attention").is_none());
+        }
+        model["temporal"]["window_size"] = json::integer(8);
+        options["model"] = model.clone();
+        assert!(hpo::options(&options, &case["actions"], &budget, &control).unwrap().starts_with("mlp-ppo-v5-"));
+        assert!(model4(&model, &budget, &control).is_err());
+        for kind in ["mlp", "temporal-mlp", "flatten-temporal-mlp", "linear-compressed-temporal-mlp",
+                     "packed-feature-mlp", "joint-window-mlp"] {
+            let mut old = model.clone();
+            old["temporal"]["kind"] = json::text(kind);
+            assert!(hpo_model(&old, &budget, &control).is_err());
+        }
+        model["event"]["kind"] = json::text("gru");
+        assert!(hpo_model(&model, &budget, &control).is_err());
+    }
 
     #[test]
     fn model4_has_own_temporal_activation_and_shape_contract() {
@@ -561,6 +663,7 @@ enum ModelFormat {
     Engineering,
     Corrected,
     Hpo,
+    Hpo5,
 }
 fn model_context(
     value: &Value,
@@ -569,7 +672,8 @@ fn model_context(
     format: ModelFormat,
 ) -> Result<BTreeMap<String, Vec<i128>>> {
     let corrected = !matches!(format, ModelFormat::Engineering);
-    let hpo = matches!(format, ModelFormat::Hpo);
+    let model5 = matches!(format, ModelFormat::Hpo5);
+    let hpo = matches!(format, ModelFormat::Hpo | ModelFormat::Hpo5);
     value.closed(
         &[
             "model_id",
@@ -592,7 +696,9 @@ fn model_context(
     is(
         value,
         "version",
-        if hpo {
+        if model5 {
+            "5"
+        } else if hpo {
             "4"
         } else if corrected {
             "3"
@@ -623,6 +729,9 @@ fn model_context(
     let kind = text(value, "model_id")?;
     if !["mlp", "gru", "transformer"].contains(&kind) {
         return Err(Error::contract("structured model unsupported"));
+    }
+    if model5 && kind != "mlp" {
+        return Err(Error::contract("model5 requires MLP family"));
     }
     let positions = n(value, "max_positions", 1, 128)?;
     let state = value.require("state")?;
@@ -668,7 +777,13 @@ fn model_context(
     if !old {
         event_keys.push("aggregate_recipe");
     }
+    if model5 {
+        event_keys.push("kind");
+    }
     event.closed(&event_keys, &[])?;
+    if model5 {
+        is(event, "kind", POSITION_FEATURE_POOLING)?;
+    }
     let temporal = value.require("temporal")?;
     let mut temporal_keys = vec![
         "kind",
@@ -679,7 +794,9 @@ fn model_context(
         "max_decisions",
         "activation",
     ];
-    if !hpo {
+    if model5 {
+        temporal_keys.push("window_size");
+    } else if !hpo {
         temporal_keys.push("sequence_length");
     }
     temporal.closed(&temporal_keys, &[])?;
@@ -720,6 +837,11 @@ fn model_context(
     let h_feed = n(hand, "attention_feedforward", 1, 1024)?;
     let eh = n(event, "hidden_size", 1, 1024)?;
     let el = n(event, "num_layers", 1, 4)?;
+    if model5 && (eh, el) != (32, 1) {
+        return Err(Error::contract(
+            "model5 pooling requires 32 summary features and one embedding layer",
+        ));
+    }
     let ei = n(event, "max_interval", 1, 65536)?;
     let ee = n(event, "max_episode", ei, i32::MAX as i128)?;
     n(event, "aggregate_window", 1, 65536.min(ee))?;
@@ -733,9 +855,22 @@ fn model_context(
     } else {
         n(temporal, "sequence_length", 1, td)?;
     }
-    is(temporal, "kind", kind)?;
+    let window = if model5 {
+        is(temporal, "kind", PARALLEL_WINDOW_MLP)?;
+        let size = n(temporal, "window_size", 1, 32)?;
+        if !matches!(size, 1 | 4 | 8 | 16 | 32) {
+            return Err(Error::contract("parallel Model5 temporal window unsupported"));
+        }
+        Some(size)
+    } else {
+        is(temporal, "kind", kind)?;
+        None
+    };
     let sk = text(state, "kind")?;
     let hk = text(hand, "kind")?;
+    if model5 && (sk != "identity" || hk != "direct" || (ce, ae) != (32, 16)) {
+        return Err(Error::contract("noncanonical parallel Model5 input components"));
+    }
     if !["mlp", "identity"].contains(&sk)
         || !["direct", "deepsets", "attention"].contains(&hk)
         || !["sum", "mean", "max"].contains(&text(hand, "pooling")?)
@@ -791,6 +926,9 @@ fn model_context(
     let sc = cats("state_categories")?;
     let cc = cats("card_categories")?;
     let ec = cats("event_categories")?;
+    if model5 && sc.iter().chain(&cc).chain(&ec).any(|&width| width > 1 << PACKED_CATEGORY_BITS) {
+        return Err(Error::contract("packed Model5 categorical vocabulary exceeds its fixed encoding"));
+    }
     let sn = recipe.root.require("state_numeric")?.array()?.len() as i128;
     let cn = recipe.root.require("card_numeric")?.array()?.len() as i128;
     let en = recipe.root.require("event_numeric")?.array()?.len() as i128;
@@ -811,12 +949,21 @@ fn model_context(
                 recipe.root.require("history_append")?.array()?.len() as i128
             }
     };
-    let card_in = ce + ae + cc[2..].iter().sum::<i128>() + 2 * cn;
+    let card_in = if model5 {
+        packed_feature_width(cn, cc.len())
+    } else {
+        ce + ae + cc[2..].iter().sum::<i128>() + 2 * cn
+    };
     let card_actor = co + cc[if corrected { 10 } else { 6 }] + 2;
-    let frame = if sk == "identity" { state_width } else { so }
-        + if hk == "direct" { 18 * card_direct } else { hl }
-        + eh
-        + history;
+    let frame = if model5 {
+        packed_state_width(sn, sc.len()) + 18 * co + 2 * packed_feature_width(en, ec.len()) + 1 + history
+            + 1
+    } else {
+        (if sk == "identity" { state_width } else { so })
+            + if hk == "direct" { 18 * card_direct } else { hl }
+            + eh
+            + history
+    };
     let candidate = recipe
         .root
         .require("candidate_categories")?
@@ -834,8 +981,10 @@ fn model_context(
         w.push(so);
         mlp(&mut shapes, "state_encoder", &w);
     }
-    shape(&mut shapes, "definition_embedding.weight", &[cc[0], ce]);
-    shape(&mut shapes, "ability_embedding.weight", &[cc[1], ae]);
+    if !model5 {
+        shape(&mut shapes, "definition_embedding.weight", &[cc[0], ce]);
+        shape(&mut shapes, "ability_embedding.weight", &[cc[1], ae]);
+    }
     linear(&mut shapes, "card_encoder", card_in, co);
     if hk != "direct" {
         let mut w = vec![co];
@@ -848,8 +997,10 @@ fn model_context(
             attention(&mut shapes, &format!("hand_attention.{i}"), co, h_feed);
         }
     }
-    gru(&mut shapes, "event_encoder", event_width, eh, el);
-    linear(&mut shapes, "frame_projection", frame, th);
+    if !model5 {
+        gru(&mut shapes, "event_encoder", event_width, eh, el);
+    }
+    linear(&mut shapes, "frame_projection", window.unwrap_or(1) * frame, th);
     if hpo && kind == "mlp" {
         for index in 0..tl - 1 {
             linear(
@@ -2981,7 +3132,7 @@ fn corrected_pins(budget: &Arc<Budget>, control: &Control) -> Result<Document> {
     )
 }
 pub(crate) fn contract3(value: &Value, budget: &Arc<Budget>, control: &Control) -> Result<()> {
-    if value == crate::structured_journal::card_instance::defense_v3_card_instance_contract() {
+    if crate::structured_journal::card_instance::WireProfile::from_v3_contract(value).is_some() {
         return control.check();
     }
     let pins = corrected_pins(budget, control)?;
@@ -3120,7 +3271,7 @@ fn semantic_corrected(
         }
         is(value, key, expected)?;
     }
-    use crate::structured_journal::card_instance::{WireProfile, defense_v3_release};
+    use crate::structured_journal::card_instance::WireProfile;
     let profile = WireProfile::expected(value.require("action_contract")?)?;
     let contract = profile.frame_contract();
     for key in ["simulator_revision", "spec_inventory_sha256"] {
@@ -3132,8 +3283,8 @@ fn semantic_corrected(
     }
     eq(
         value.require("reviewed_spec_hashes")?,
-        if profile == WireProfile::DefenseV3 {
-            defense_v3_release().require("spec_files")?
+        if let Some(release) = profile.v3_release() {
+            release.require("spec_files")?
         } else {
             pins.root.require("reviewed_spec_hashes")?
         },
@@ -3250,7 +3401,6 @@ fn options_context(
         ],
         &[],
     )?;
-    is(value, "version", if hpo { "4" } else { "3" })?;
     validation_text(value.require("checkpoint")?)?;
     game_binding3(value, budget, control)?;
     is(
@@ -3259,8 +3409,10 @@ fn options_context(
         &digest(actions, budget, control)?,
     )?;
     let model = value.require("model")?;
+    let version = text(model, "version")?;
+    is(value, "version", version)?;
     if hpo {
-        model4(model, budget, control)?;
+        hpo_model(model, budget, control)?;
     } else {
         model3(model, budget, control)?;
     }
@@ -3305,7 +3457,7 @@ fn options_context(
     Ok(format!(
         "{}-ppo-v{}-{manifest}-{}",
         text(model, "model_id")?,
-        if hpo { "4" } else { "3" },
+        version,
         digest(&identity, budget, control)?
     ))
 }
@@ -3323,9 +3475,11 @@ pub(crate) fn resource3(
     budget: &Arc<Budget>,
     control: &Control,
 ) -> Result<Value> {
-    let hpo = text(model, "version")? == "4";
+    let version = text(model, "version")?;
+    let model5 = version == "5";
+    let hpo = matches!(version, "4" | "5");
     let shapes = if hpo {
-        model4(model, budget, control)?
+        hpo_model(model, budget, control)?
     } else {
         model3(model, budget, control)?
     };
@@ -3369,6 +3523,18 @@ pub(crate) fn resource3(
     if suffix < 1 || suffix > decisions {
         return Err(Error::contract("resource suffix mismatch"));
     }
+    let window = if model5 {
+        is(temporal, "kind", PARALLEL_WINDOW_MLP)?;
+        Some(n(temporal, "window_size", 1, 32)?)
+    } else {
+        None
+    };
+    let decisions = if model5 {
+        decisions.min(window.unwrap_or(1))
+    } else {
+        decisions
+    };
+    let suffix = suffix.min(decisions);
     let positions = n(model, "max_positions", 1, 128)?;
     let co = n(model.require("card")?, "output_size", 1, 1024)?;
     let state = if text(model.require("state")?, "kind")? == "identity" {
@@ -3376,7 +3542,7 @@ pub(crate) fn resource3(
     } else {
         n(model.require("state")?, "output_size", 1, 1024)?
     };
-    let frame = state
+    let mut frame = state
         + if text(hand, "kind")? == "direct" {
             18 * card_direct
         } else {
@@ -3384,6 +3550,60 @@ pub(crate) fn resource3(
         }
         + n(event, "hidden_size", 1, 1024)?
         + 387;
+    let mut packed_tensors = Vec::new();
+    let mut packed_lookup = 0;
+    let mut raw_state = decisions * state_width * 4;
+    let mut raw_cards = decisions * 18 * card_direct * 4;
+    let mut interval_tokens = interval * event_width * 4;
+    let mut packed_retained = 0;
+    if model5 {
+        let sc = sc.len();
+        let cc_count = cc.len();
+        let ec = ec.len();
+        let history = recipe.root.require("history_fields")?.array()?.len() as i128;
+        let card_input = packed_feature_width(cn, cc_count);
+        let card_actor = co + cc[10] + 2;
+        let event_width = packed_feature_width(en, ec);
+        let event_summary = 2 * event_width + 1;
+        let fixed_context = packed_state_width(sn, sc) + history + event_summary;
+        frame = fixed_context + 18 * co + 1;
+        raw_state = (2 * sn + sc as i128 + 18 + history) * 4 + (sc as i128 + 18) * 8;
+        raw_cards = 18 * ((2 * cn + 1) * 4 + (2 * cc_count as i128 - 2) * 8 + 1);
+        interval_tokens = interval * (en + ec as i128) * 8;
+        packed_lookup = PACKED_CATEGORY_LOOKUP_BYTES + PARALLEL_EVENT_TABLE_BYTES;
+        packed_retained = suffix * 18 * 4 * (card_input + co);
+        packed_tensors.extend([
+            ("packed_category_lookup", PACKED_CATEGORY_LOOKUP_BYTES),
+            ("packed_event_coefficient_table", PARALLEL_EVENT_TABLE_BYTES),
+            ("packed_state_numerics", sn * 4),
+            ("packed_state_categories", sc as i128 * PACKED_CATEGORY_BITS * 4),
+            ("packed_opponents", 18 * PACKED_CATEGORY_BITS * 4),
+            ("packed_history", history * 4),
+            ("packed_card_numerics", 18 * cn * 4),
+            ("packed_card_categories", 18 * cc_count as i128 * PACKED_CATEGORY_BITS * 4),
+            ("packed_card_input", 18 * card_input * 4),
+            ("packed_card_membership", 18 * cc[10] * 4),
+            ("packed_card_order", 18 * 4),
+            ("packed_card_presence", 18 * 4),
+            ("packed_card_mask", 18),
+            ("packed_card_metadata", 18 * (card_actor - co) * 4),
+            ("packed_event_numerics", interval * en * 4),
+            ("packed_event_categories", interval * ec as i128 * PACKED_CATEGORY_BITS * 4),
+            ("packed_event_input", interval * event_width * 4),
+            ("packed_event_mask", interval),
+            ("packed_event_positions", interval * 4),
+            ("packed_event_order", interval * 4),
+            ("packed_event_coefficients", interval * 2 * 4),
+            ("packed_event_lengths", 8),
+            ("packed_event_count", 4),
+            ("packed_event_summary", event_summary * 4),
+            ("packed_context_input", fixed_context * 4),
+            ("packed_card_projection", 18 * co * 4),
+            ("packed_actor_cards", 18 * card_actor * 4),
+            ("packed_frame_input", frame * 4),
+        ]);
+        packed_tensors.push(("packed_frame_presence", 4));
+    }
     let candidate = 26;
     let actor = n(temporal, "hidden_size", 1, 1024)? + candidate + positions * (co + cc[10] + 2);
     let widths = widths(heads.require("actor_hidden_sizes")?)?;
@@ -3393,11 +3613,12 @@ pub(crate) fn resource3(
     let el = n(event, "num_layers", 1, 4)?;
     let tl = n(temporal, "num_layers", 1, 4)?;
     let th = n(temporal, "hidden_size", 1, 1024)?;
-    let tensors = [
-        ("raw_state", decisions * state_width * 4),
-        ("raw_cards", decisions * 18 * card_direct * 4),
-        ("interval_tokens", interval * event_width * 4),
-        ("interval_gru", interval * eh * el * 4 * 12),
+    let interval_gru = interval * eh * el * 4 * 12;
+    let base_tensors = [
+        ("raw_state", raw_state),
+        ("raw_cards", raw_cards),
+        ("interval_tokens", interval_tokens),
+        ("interval_gru", interval_gru),
         (
             "hand_attention",
             suffix
@@ -3430,10 +3651,26 @@ pub(crate) fn resource3(
         ("position_card_projection_padding", positions * first * 4),
         ("global_logits_probability_gradient", count * 4 * 5),
     ];
+    let interval_aux = if model5 { 0 } else { interval_gru };
+    let temporal_retained = window.map_or(0, |w| (w * frame + 2 * tl * th) * 4) + packed_retained;
+    let tensors = base_tensors
+        .into_iter()
+        .filter(|(name, _)| {
+            !(model5 && matches!(*name, "temporal_attention" | "temporal_cache"
+                | "interval_gru" | "hand_attention" | "frame_history"))
+        })
+        .chain(window.into_iter().flat_map(|w| {
+            [
+                ("projected_window", w * frame * 4),
+                ("history_projection_cache", (w - 1) * frame * 4),
+                ("temporal_hidden", th * 4),
+            ]
+        }))
+        .chain((model5 && count <= chunk).then_some(("early_candidate_projection", count * first * 4)))
+        .chain(packed_tensors);
     let resources = model.require("resources")?;
-    if tensors
-        .iter()
-        .any(|(_, v)| *v > n(resources, "max_tensor_bytes", 1, 64i128 << 20).unwrap_or(0))
+    let max_tensor_bytes = n(resources, "max_tensor_bytes", 1, 64i128 << 20)?;
+    if tensors.clone().any(|(_, v)| v > max_tensor_bytes)
     {
         return Err(Error::resource("resource tensor cap"));
     }
@@ -3448,9 +3685,9 @@ pub(crate) fn resource3(
         } else {
             0
         };
-    let activation = 4
-        * (tensors.iter().map(|(_, v)| v).sum::<i128>()
-            + (suffix - 1) * (interval * event_width * 4 + interval * eh * el * 4 * 12));
+    let activation = packed_lookup + 4
+        * (tensors.clone().map(|(_, v)| v).sum::<i128>() - packed_lookup + temporal_retained
+            + (suffix - 1) * (interval_tokens + interval_aux));
     let total = parameter_bytes + context + activation;
     if total
         > n(resources, "max_owned_bytes", 1, 12i128 << 30)?.min(n(
@@ -3681,7 +3918,7 @@ fn neural_metadata_context(
 }
 
 fn validate_preprocessing3(state: &Value, b: &Arc<Budget>, c: &Control) -> Result<()> {
-    use crate::structured_journal::card_instance::{WireProfile, defense_v3_release};
+    use crate::structured_journal::card_instance::WireProfile;
     let action = state.require("action_contract")?;
     let profile = WireProfile::expected(action)?;
     let identity = state.require("identity")?;
@@ -3740,8 +3977,8 @@ fn validate_preprocessing3(state: &Value, b: &Arc<Budget>, c: &Control) -> Resul
             is(build, "card_instance_signature", CARD_INSTANCE_SIGNATURE)?;
             is(build, "card_instance_models", "mlp,gru,transformer")?;
             is(build, "abi", "cp314-gil")?;
-            if profile == WireProfile::DefenseV3 {
-                is(build, "card_instance_defense_v3", crate::structured_journal::card_instance::DEFENSE_V3_PROFILE)?;
+            if let Some((key, capability)) = profile.v3_native_capability() {
+                is(build, key, capability)?;
             }
         }
         _ => {
@@ -3752,8 +3989,7 @@ fn validate_preprocessing3(state: &Value, b: &Arc<Budget>, c: &Control) -> Resul
     }
     let integration = identity.require("integration")?;
     let p = corrected_pins(b, c)?;
-    let (binary, specs) = if profile == WireProfile::DefenseV3 {
-        let release = defense_v3_release();
+    let (binary, specs) = if let Some(release) = profile.v3_release() {
         (release.require("binary_sha256")?, release.require("spec_files")?)
     } else {
         (p.root.require("approved_binary_sha256")?, p.root.require("approved_spec_files")?)

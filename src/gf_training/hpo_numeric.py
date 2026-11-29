@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -13,13 +14,16 @@ from gf_common.card_instance import ActionConfigV3
 from gf_common.card_instance_rules import CardInstanceRules
 from gf_common.domain import ContractError, Json, canonical, digest, integer
 from gf_models.arrays import MAX_ARRAY_BYTES
-from gf_models.hpo_config import validate_model_v4
+from gf_models.hpo_config import validate_hpo_model
 from gf_models.structured_artifacts import _game_context_v4
 from gf_models.structured_config import (
     InferenceBindingV2,
     ModelConfigV4,
+    ModelConfigV5,
     architecture_identity,
+    position_buffer_bytes,
     resource_estimate,
+    temporal_window_size,
 )
 from gf_models.structured_network import make_network
 from gf_models.torch_runtime import torch_runtime
@@ -89,7 +93,7 @@ class HpoLearner(Learner):
         self.action_config_hash = digest(asdict(actions))
         self._context = _game_context_v4(actions.action_contract, rules, self.action_config_hash)
         self._options = self._context.options
-        validate_model_v4(model, **self._options)
+        validate_hpo_model(model, **self._options)
         if (actions.max_sequence_length > model.max_positions
                 or type(resume_identity) is not str or len(resume_identity) != 64
                 or set(resume_identity) - set("0123456789abcdef")):
@@ -141,10 +145,10 @@ class HpoLearner(Learner):
             betas=(self.training.adam_beta1, self.training.adam_beta2), eps=self.training.adam_epsilon)
 
     def _suffix_length(self, decisions: int) -> int:
-        return min(decisions, self.training.tbptt_length)
+        return min(decisions, temporal_window_size(self.model) or self.training.tbptt_length)
 
     def admit(self, rollout: StructuredRollout, *, _device_bytes: int | None = None) -> None:
-        if type(rollout) is not HpoRollout or type(rollout.model) is not ModelConfigV4:
+        if type(rollout) is not HpoRollout or type(rollout.model) not in (ModelConfigV4, ModelConfigV5):
             raise ContractError("HPO learner requires exact numeric5 component")
         self._context.bind(self.network)
         self._context.check(self.input_binding)
@@ -158,15 +162,17 @@ class HpoLearner(Learner):
             integer(_device_bytes, 1, 2**63 - 1)
         # Whole ORIGINAL parity also needs unselected endpoints. Admit them all
         # before input packing, shuffle advancement or optimizer mutation.
+        window = temporal_window_size(self.model)
         for episode in rollout.episodes:
             for position, candidates in enumerate(episode.tables):
-                frames = episode.frames[:position + 1]
+                start = 0 if window is None else max(0, position - window + 1)
+                frames = episode.frames[start:position + 1]
                 size = resource_estimate(self.model, self.binding, decisions=len(frames),
                     interval_events=max(len(frame.interval_numerics) for frame in frames),
                     candidates=len(candidates.kinds), suffix_decisions=self._suffix_length(len(frames)), **self._options)["total_bytes"]
                 if rollout.resident_bytes + size > min(self.model.resources.max_owned_bytes, self.binding.managed_budget_bytes):
                     raise ContractError("complete rollout plus endpoint exceeds learner reservation")
-                positions = 4 * self.model.temporal.max_decisions * self.model.temporal.hidden_size
+                positions = position_buffer_bytes(self.model)
                 if _device_bytes is not None and size + positions > _device_bytes:
                     raise ContractError('HPO endpoint exceeds operation device allowance')
 
@@ -249,10 +255,27 @@ class HpoLearner(Learner):
             if spec.variant == 'shared-prefix' and self.model.model_id == 'mlp':
                 raise ContractError('shared-prefix is sequence-only')
             if spec.variant != 'baseline':
-                if _singletons_checked:
-                    return self._update_experimental(rollout, parity, started, forward, spec,
-                        _singletons_checked=True, _device_bytes=_device_bytes)
-                return self._update_experimental(rollout, parity, started, forward, spec, _device_bytes=_device_bytes)
+                packed_mlp = (spec.variant == 'microbatch' and type(rollout) is _RustTrainingRollout
+                              and self.model.model_id == 'mlp' and self.binding.device != 'cpu')
+                with self.network._packed_hpo_categories() if packed_mlp else nullcontext():
+                    if packed_mlp:
+                        from gf_training._packed_hpo_frame_graph import PackedHpoFrameGraph
+
+                        self.network._packed_hpo_frame_graph = PackedHpoFrameGraph.for_update(
+                            self.network, self.model, self.torch, self.binding.device, _device_bytes,
+                        )
+                    try:
+                        return self._update_experimental(rollout, parity, started, forward, spec,
+                            _singletons_checked=_singletons_checked, _device_bytes=_device_bytes)
+                    except BaseException as error:
+                        if packed_mlp and (graph := self.network._packed_hpo_frame_graph) is not None and graph.has_pool:
+                            from gf_training.group_pack_resources import retain_cleanup
+
+                            retain_cleanup(graph, error)
+                        raise
+                    finally:
+                        if packed_mlp:
+                            self.network._packed_hpo_frame_graph = None
         torch, recipe = self.torch, self.training
         explained_variance = _explained_variance(rollout)
         totals: dict[str, float] = {}
@@ -271,8 +294,19 @@ class HpoLearner(Learner):
                     frames, candidates = rollout.endpoint(index)
                     suffix = self._suffix_length(len(frames))
                     if type(rollout) is _RustTrainingRollout:
-                        window = rollout.pack(self.network, (index,))
-                        logs, value = self.network._learning_serial(window, frames, candidates, suffix)
+                        if temporal_window_size(self.model) is None:
+                            window = rollout.pack(self.network, (index,))
+                            logs, value = self.network._learning_serial(window, frames, candidates, suffix)
+                        else:
+                            from gf_training.hpo_update_execution import finite_window_forward
+                            from gf_training.hpo_update_planning import execution_plan
+
+                            endpoints = [(frames, candidates)]
+                            plan = execution_plan(endpoints, self.model, self.binding, recipe.tbptt_length,
+                                layout=self.network.layout, reservation_bytes=self._training_reservation_bytes,
+                                resident_bytes=rollout.resident_bytes, device_bytes=_device_bytes)
+                            logs, value, window = finite_window_forward(self, rollout, (index,), endpoints,
+                                plan, native=True, packed=False)
                         raw = window.operands
                         self.synchronize()
                         loss, measured = hpo_losses(logs, value, raw['mask'], raw['selected'], *raw['vectors'],
@@ -335,6 +369,9 @@ class HpoLearner(Learner):
                 resident_bytes=rollout.resident_bytes,
                 device_bytes=device_bytes)
             if native:
+                if plan.history is not None:
+                    rollout.require_singleton_packing(index, plan.staging, history=plan.history)
+                    continue
                 if plan.staging is not None and not staged:
                     admit_group(rollout, (index,), self.model, self.binding, self.training.tbptt_length,
                         layout=self.network.layout, reservation_bytes=self._training_reservation_bytes,
@@ -344,6 +381,10 @@ class HpoLearner(Learner):
     def _update_experimental(self, rollout: Any, parity: Json, started: float, forward: Any, spec: Any, *,
                             _singletons_checked: bool = False, _device_bytes: int | None = None) -> Json:
         from gf_training.hpo_update_execution import METRICS, execution_groups, group_forward
+        graph = getattr(self.network, '_packed_hpo_frame_graph', None)
+        observe_frame_graph = getattr(self, '_observe_packed_hpo_frame_graph', False)
+        if observe_frame_graph and graph is not None:
+            graph.replays = 0
         # Validate singleton capacity BEFORE shuffle, gradients or optimizer
         # mutation. Group planning only refines capacity, never runtime failure.
         if spec.variant in ('microbatch','shared-prefix') and not _singletons_checked:
@@ -369,6 +410,8 @@ class HpoLearner(Learner):
                         _device_bytes=_device_bytes)
                     # Finite real endpoint losses were checked before reduction.
                     (loss.mean()*(len(group.indices)/len(logical))).backward()
+                    if graph is not None:
+                        graph.after_backward()
                     totals += measured.to(torch.float64).sum(0)
                     denominator += len(group.indices)
                     for index in group.indices:
@@ -388,6 +431,8 @@ class HpoLearner(Learner):
                 self.optimizer.step()
                 self.steps += 1
         self.synchronize()
+        if graph is not None:
+            graph.retire(fenced=True)
         *numbers, clip_fraction, grad_mean, grad_max_value = torch.cat((
             totals / denominator, torch.stack((grad_sum / expected, grad_max)),
         )).cpu().tolist()
@@ -398,6 +443,8 @@ class HpoLearner(Learner):
         self._last_update_execution=spec.variant
         self._training_update_diagnostics = {'variant':spec.variant,'frame_encodes':encoded_frames,
             'microbatches':groups_count,'transfers':transfers}
+        if observe_frame_graph:
+            self._training_update_diagnostics['frame_graph_replays'] = graph.replays if graph is not None else 0
         diagnostics = _diagnostics(clip_fraction, explained_variance, grad_mean, grad_max_value,
             float(learning_rate))
         return {**metrics,'optimizer_steps':self.steps,'optimizer_step_delta':expected,

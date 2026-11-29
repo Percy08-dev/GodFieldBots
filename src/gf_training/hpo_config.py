@@ -8,7 +8,7 @@ from typing import Any
 
 from gf_common.domain import ContractError, Json, canonical, clone, closed, digest, integer
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT, StructuredLayout
-from gf_models.hpo_config import model_config_v4, model_defaults_v4
+from gf_models.hpo_config import hpo_model_config, model_config_v4, model_defaults_v4
 from gf_models.structured_config import ModelConfigV4, architecture_identity
 
 
@@ -130,7 +130,7 @@ def effective_settings(model: ModelConfigV4, training: HPOTrainingConfig, values
     root = {"model": asdict(model), "training": asdict(training)}
     for path, value in values.items():
         _set_path(root, path, value)
-    effective_model = model_config_v4(root["model"], layout=layout)
+    effective_model = hpo_model_config(root["model"], layout=layout)
     effective_training = normalize_training_for_model(effective_model.model_id, hpo_training_config(root["training"]))
     identity = digest({"model": architecture_identity(effective_model, layout=layout),
                        "training": asdict(effective_training)})

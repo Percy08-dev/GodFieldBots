@@ -118,34 +118,15 @@ def test_baseline_capacity_checked_before_native_start(kind):
 
 
 def assert_source_match():
-    import hashlib
-
     import gf_native
 
+    from tools.build_rust_player_wheel import _inventory
+
     root = Path(__file__).parents[1] / "native"
-    assets = [
-        "structured-token-recipe-v1.json",
-        "structured-token-recipe-public-exact-v2.json",
-        "card-instance-token-recipe-corrected-v2.json",
-        "card-instance-validation-pins-v2.json",
-        "card-instance-defense-v3-release.json",
-        "card-instance-formal-ppo-v1.json",
-        "card-instance-formal-ppo-group-pack-v1.json",
-        "card-instance-tree3-layout-recipe-v1.json",
-    ]
-    files = (
-        list((root / "src").rglob("*.rs"))
-        + [root / "build.rs"]
-        + [root / "assets" / p for p in assets]
-    )
-    digest = hashlib.sha256()
-    for file in sorted(files):
-        digest.update(str(file.relative_to(root)).encode() + b"\0" + file.read_bytes() + b"\0")
+    source_hash, lock_hash = _inventory(root)
     info = dict(gf_native.build_info())
-    assert info["native_source_sha256"] == digest.hexdigest()
-    assert (
-        info["cargo_lock_sha256"] == hashlib.sha256((root / "Cargo.lock").read_bytes()).hexdigest()
-    )
+    assert info["native_source_sha256"] == source_hash
+    assert info["cargo_lock_sha256"] == lock_hash
     assert info["profile"] == "release" and info["rustflags"] == ""
     return info
 

@@ -484,9 +484,18 @@ def require_native_hpo_storage(storage: Any, identity: Json) -> None:
             raise ContractError('HPO diagnostics storage requires a matching native runtime wheel')
 
 
+def require_native_hpo_model(model: Any, build: Json) -> None:
+    from gf_common.rust_player import PARALLEL_WINDOW_MLP
+
+    if model.version == '5':
+        if model.temporal.kind != PARALLEL_WINDOW_MLP:
+            raise ContractError('Model5 requires parallel-window-mlp')
+        if build.get('card_instance_hpo_model5_parallel_base') != 'model5;parallel-base1;history-frames1':
+            raise ContractError('parallel Model5 requires the matching native runtime wheel')
+
+
 def require_native_hpo_action_profile(actions: object, build: Json) -> None:
     from gf_common.card_instance import (
-        DEFENSE_V3_PROFILE,
         DREAM_COMPAT_PROFILE,
         MOON_DREAM_PROFILE,
         PESTLE_MIRAGE_PROFILE,
@@ -498,7 +507,8 @@ def require_native_hpo_action_profile(actions: object, build: Json) -> None:
     if not isinstance(actions, ActionConfigV3):
         return
     profile = actions.action_contract.profile_id
-    if profile in (DREAM_COMPAT_PROFILE, MOON_DREAM_PROFILE, PESTLE_MIRAGE_PROFILE, SACRIFICE_PROFILE, DEFENSE_V3_PROFILE):
+    if (profile in (DREAM_COMPAT_PROFILE, MOON_DREAM_PROFILE, PESTLE_MIRAGE_PROFILE, SACRIFICE_PROFILE)
+            or actions.action_contract.requires_direct_defense):
         require_native_concealed_draw(build)
     require_native_defense_v3(build, actions.action_contract)
     if profile == MOON_DREAM_PROFILE and build.get('card_instance_moon_dream') != MOON_DREAM_PROFILE:
@@ -544,6 +554,7 @@ def prepare_hpo_operation(loaded: LoadedConfig, context: Any, namespace: Path, *
                   run_directory=parent, deadline=time.monotonic() + cfg.run.wall_seconds)
     native = binary_identity()
     require_native_hpo_action_profile(cfg.actions, native['build'])
+    require_native_hpo_model(cfg.model, native['build'])
     require_native_hpo_storage(storage, native)
     companion = discover_companion(native)
     producer = runtime_producer(companion, sampling_runtime_sha256=sampling_runtime_identity())

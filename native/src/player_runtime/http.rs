@@ -1,5 +1,8 @@
 //! Attested external gameplay HTTP. Management responses never enter policy input.
+mod shared;
+
 use super::{ensure, error, requests::wait_duration};
+pub(super) use shared::{SharedSlotReceipt, validate_committed_slot};
 use crate::{
     budget::{Budget, Control},
     error::{Error, Result},
@@ -7,10 +10,12 @@ use crate::{
     structured_journal::card_instance::{self, WireProfile},
     structured_tokens::Recipe,
 };
-use reqwest::{Client, Method};
+use reqwest::{Client, Method, RequestBuilder, Response, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::time::Duration;
+use std::{collections::HashMap, path::PathBuf, time::Duration};
+
+pub(super) type SharedCredentials = HashMap<PathBuf, HeaderValue>;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +25,34 @@ pub struct Server {
     pub expected_effective: Value,
     pub startup_info: Value,
     pub request_seconds: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared: Option<shared::SharedBinding>,
+}
+
+impl Server {
+    pub(super) fn shared_authorization(
+        &self, episode: &str, profile: WireProfile, credentials: &mut SharedCredentials,
+    ) -> Result<Option<HeaderValue>> {
+        let Some(binding) = &self.shared else {
+            return Ok(None);
+        };
+        ensure(profile == WireProfile::DefenseV3SharedServer,
+               "shared TestServer requires its pinned Simulator release")?;
+        binding.validate(episode, &self.expected_fingerprint)?;
+        shared::validate_info(&self.startup_info, &self.expected_effective)?;
+        let authorization = match credentials.entry(binding.token_path.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(shared::read_authorization(&binding.token_path)?)
+            }
+        };
+        Ok(Some(authorization.clone()))
+    }
+}
+
+fn no_store(response: &Response) -> bool {
+    response.headers().get("cache-control").and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|p| p.trim().eq_ignore_ascii_case("no-store")))
 }
 pub fn client() -> Result<Client> {
     Client::builder()
@@ -40,6 +73,7 @@ pub struct Http {
     client: Client,
     profile: WireProfile,
     server: Server,
+    shared_authorization: Option<HeaderValue>,
     cached: Option<Value>,
     poisoned: bool,
     reconnect: bool,
@@ -48,7 +82,8 @@ pub struct Http {
     pub metrics: Option<std::sync::Arc<super::metrics::Metrics>>,
 }
 impl Http {
-    pub(super) fn new(client: Client, server: Server, deadline: f64, profile: WireProfile) -> Result<Self> {
+    pub(super) fn new(client: Client, server: Server, deadline: f64, profile: WireProfile,
+                      shared_authorization: Option<HeaderValue>) -> Result<Self> {
         let url = reqwest::Url::parse(&server.base_url).map_err(|e| error(e.to_string()))?;
         ensure(
             url.scheme() == "http"
@@ -67,10 +102,13 @@ impl Http {
             "positive HTTP timeout required",
         )?;
         super::requests::checked_duration(server.request_seconds)?;
+        ensure(server.shared.is_some() == shared_authorization.is_some(),
+               "shared TestServer authorization was not admitted")?;
         Ok(Self {
             client,
             profile,
             server,
+            shared_authorization,
             metrics: None,
             cached: None,
             poisoned: false,
@@ -79,12 +117,12 @@ impl Http {
             deadline,
         })
     }
-    async fn wire(
-        &mut self,
+    fn wire_request(
+        &self,
         method: Method,
         path: &str,
         body: Option<&[u8]>,
-    ) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    ) -> RequestBuilder {
         let timeout = Duration::from_secs_f64(self.server.request_seconds)
             .min(wait_duration(self.deadline).unwrap_or(Duration::ZERO));
         let mut request = self
@@ -96,6 +134,9 @@ impl Http {
                 .header("content-type", "application/json")
                 .body(body.to_vec());
         }
+        request
+    }
+    async fn send(&mut self, request: RequestBuilder) -> std::result::Result<Response, reqwest::Error> {
         let result = request.send().await;
         match &result {
             Ok(response) => {
@@ -107,6 +148,14 @@ impl Http {
             Err(_) => self.facts.transport_errors += 1,
         }
         result
+    }
+    async fn wire(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> std::result::Result<Response, reqwest::Error> {
+        self.send(self.wire_request(method, path, body)).await
     }
     pub async fn attest(&mut self) -> Result<()> {
         ensure(!self.poisoned, "attestation connection poisoned")?;
@@ -120,20 +169,22 @@ impl Http {
         if crate::budget::monotonic() >= self.deadline {
             return Err(Error::Deadline);
         }
+        if self.server.shared.is_some() {
+            let (status, info) = self.management(Method::GET, shared::INFO_PATH, None).await?;
+            // The complete closed startup object was validated during admission.
+            ensure(status == 200 && info == self.server.startup_info
+                   && self.cached.as_ref().is_none_or(|old| old == &info),
+                   "sticky shared TestServer attestation mismatch")?;
+            self.cached = Some(info);
+            self.reconnect = false;
+            return Ok(());
+        }
         let response = self
             .wire(Method::GET, "/debug/v1/test-server/info", None)
             .await
             .map_err(|e| Error::Io(format!("attestation: {e}")))?;
         ensure(
-            response.status() == 200
-                && response
-                    .headers()
-                    .get("cache-control")
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| {
-                        v.split(',')
-                            .any(|s| s.trim().eq_ignore_ascii_case("no-store"))
-                    }),
+            response.status() == 200 && no_store(&response),
             "attestation requires 200/no-store",
         )?;
         let bytes = response.bytes().await.map_err(|e| {
@@ -248,7 +299,7 @@ impl Http {
         }
         unreachable!()
     }
-    pub async fn create(&mut self) -> Result<String> {
+    pub async fn create(&mut self) -> Result<(String, Option<SharedSlotReceipt>)> {
         self.attest().await?;
         let profile = self.profile;
         let api = profile.gameplay_api();
@@ -285,7 +336,7 @@ impl Http {
         }
         ensure(
             info["action_schema_version"].as_u64() == Some(2)
-                && if profile == WireProfile::DefenseV3 {
+                && if profile.is_v3() {
                     info["version"] == "0.1.0"
                 } else {
                     info["version"].as_str().is_some_and(|v| !v.is_empty())
@@ -297,6 +348,10 @@ impl Http {
                 == profile.catalog_metadata(),
             "unsupported public catalog metadata",
         )?;
+        if self.server.shared.is_some() {
+            let receipt = self.create_shared().await?;
+            return Ok((receipt.game_id.clone(), Some(receipt)));
+        }
         let value=self.request(Method::POST,&format!("/{api}/games"),Some(&json!({"rule_set_version":profile.rule_set(),"random_algorithm":"xoshiro256pp","random_algorithm_version":"1"})),false).await?;
         value.closed(
             &[
@@ -330,7 +385,7 @@ impl Http {
             "invalid Simulator game ID",
         )?;
         // Caller owns the allocated game even if this fence fails; see Game::create.
-        Ok(game)
+        Ok((game, None))
     }
     pub async fn catalog(&mut self) -> Result<Value> {
         let profile = self.profile;

@@ -46,6 +46,26 @@ def test_successful_pair_cleans_tmpfs_without_opening_archive(tmp_path):
     assert not (tmp_path / "archive").exists()
 
 
+@pytest.mark.parametrize(("statuses", "client_errors", "disposition", "bad_capture"), [
+    ((), 0, "discarded", False),
+    ((), 1, "archived", False),
+    ((422, 503), 3, "archived", False),
+    ((200,), 0, "archived", True),
+    ((409,), 1, "archived", True),
+])
+def test_errors_only_capture_has_filtered_coverage(tmp_path, statuses, client_errors, disposition, bad_capture):
+    capture = _capture(tmp_path, compression="none")
+    raw = _records(*statuses)
+    source = capture.prepare() / "http.jsonl"
+    source.write_bytes(raw)
+    report = _settle(capture, stopped=True, responses=10, error_responses=client_errors, errors_only=True)
+    assert report["status"] == disposition
+    assert ("capture_error" in report) is bad_capture
+    assert not source.exists()
+    if disposition == "archived":
+        assert Path(report["archive"]).read_bytes() == raw
+
+
 @pytest.mark.parametrize(("retention", "compression", "statuses", "abnormal", "transport"), [
     ("errors", "zstd", (200, 429, 200), False, 0),
     ("errors", "none", (200, 503, 204), False, 0),

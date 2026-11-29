@@ -111,7 +111,7 @@ class _LocalLearner:
         if phase == 'initialize':
             operation = account.begin_initialize(owner=self)
         elif phase == 'update':
-            logical = (self.learner._training_reservation_bytes if self.learner.model.version == '4'
+            logical = (self.learner._training_reservation_bytes if self.learner.model.version in ('4', '5')
                 else min(self.learner.model.resources.max_owned_bytes, self.learner.binding.managed_budget_bytes))
             operation = account.begin_update(logical_bytes=logical,
                 operation_id=self.admission.observation['operation_id'] if self.admission is not None else 'cpu-component',
@@ -287,15 +287,29 @@ class LocalHpoLearner(_LocalLearner):
             self.learner._owned_source_budget = budget
 
     def update_owned(self, rollout: Any) -> Json:
+        from gf_models.learner_cuda import native_hpo_update_logical_bytes
+        from gf_training.rust_ppo_rollout import _RustTrainingRollout
+
         self.require()
         with serialized_torch():
+            learner = self.learner
+            original = learner._training_reservation_bytes
+            native = type(rollout) is _RustTrainingRollout
             try:
+                if native:
+                    learner._training_reservation_bytes = native_hpo_update_logical_bytes(
+                        learner.model, learner.binding, learner.training.tbptt_length,
+                        layout=learner.network.layout,
+                    )
                 with self._device_phase('update') as operation:
-                    return (self.learner.update_owned(rollout) if operation is None or operation.device_bytes is None else
-                        self.learner.update_owned(rollout, _device_bytes=operation.device_bytes))
+                    metrics = (learner.update_owned(rollout) if operation is None or operation.device_bytes is None else
+                        learner.update_owned(rollout, _device_bytes=operation.device_bytes))
+                return metrics
             except BaseException:
                 self._failed = True
                 raise
+            finally:
+                learner._training_reservation_bytes = original
 
     def snapshot_owned(self, **options: Any) -> Any:
         self.require()
@@ -1352,7 +1366,8 @@ class RustHpoOperations(RustGameOperations):
                 or config.preprocessing.backend != 'python' or config.run.split != 'train'):
             raise ContractError('actual supported Model4/spec6 CUDA/Python HPO profile required')
         validate_player_model(config.hpo_spec["runtime"], config.model.model_id, hpo=True,
-                              encoder=source_encoder(self.loaded.effective))
+                              encoder=source_encoder(self.loaded.effective),
+                              model_version=config.model.version, temporal_kind=config.model.temporal.kind)
         recipe = hpo_training_config(config.hpo_spec['training_recipe'])
         if canonical(asdict(normalize_training_for_model(config.model.model_id, recipe))) != canonical(config.hpo_spec['training_recipe']):
             raise ContractError('actual normalized Model4 recipe required')
@@ -1362,7 +1377,7 @@ class RustHpoOperations(RustGameOperations):
         from gf_common.domain import digest
         from gf_training.rust_player_lineage import resume_identity
         super().initialize_state(state, config)
-        state.update(run_variant='hpo-ppo-owned-rust-player-v1', model_version='4',
+        state.update(run_variant='hpo-ppo-owned-rust-player-v1', model_version=config.model.version,
             model_id=config.model.model_id,
             hpo_spec_sha256=digest(config.hpo_spec), used_decisions=0, collected_decisions=0, stop_reason=None)
         classification = {name: state[name] for name in ('action_contract', 'purpose',
@@ -1418,7 +1433,7 @@ class RustHpoOperations(RustGameOperations):
         super().update_record(update, state, numeric_files)
         source = self.registry.pending
         proof = source.proof
-        update.update(schema_version=8, model_id=state['model_id'], model_version='4', origin='producer-owned-v1', encoder=proof['encoder'],
+        update.update(schema_version=8, model_id=state['model_id'], model_version=state['model_version'], origin='producer-owned-v1', encoder=proof['encoder'],
             hpo_spec_sha256=digest(self.config.hpo_spec), collected_decisions=proof['selection']['collected_decisions'],
             used_decisions=proof['selection']['used_decisions'],
             overshoot_decisions=proof['selection']['collected_decisions'] - proof['selection']['used_decisions'],

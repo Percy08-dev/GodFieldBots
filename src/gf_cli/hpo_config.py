@@ -48,6 +48,7 @@ from gf_common.hpo_storage import (
     hpo_diagnostics,
 )
 from gf_common.rust_player import (
+    PARALLEL_WINDOW_MLP,
     player_runtime,
     validate_player_model,
     validate_sequence_numeric_budget,
@@ -56,7 +57,12 @@ from gf_common.shared_inference import shared_runtime
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT, StructuredLayout
 from gf_common.training_opponents import parse_training_opponents
 from gf_models.config import ModelConfig
-from gf_models.hpo_config import model_config_v4, model_defaults_v4
+from gf_models.hpo_config import (
+    hpo_model_config,
+    model_config_v4,
+    model_defaults_v4,
+    model_defaults_v5,
+)
 from gf_models.refresh_heuristic_config import RefreshHeuristicConfig
 from gf_models.structured_binding import ConfiguredNeuralModelV3, ConfiguredNeuralModelV4
 from gf_models.structured_config import InferenceBindingV2, ModelConfigV4
@@ -312,7 +318,8 @@ def materialize_hpo_run(loaded_campaign: LoadedHPOConfig, settings: Any, *, lear
     if type(loaded_campaign) is not LoadedHPOConfig or type(settings) is not EffectiveSettings:
         raise ContractError('explicit loaded campaign and normalized effective settings required')
     campaign=loaded_campaign.config
-    if settings.model.model_id!=campaign.model_id:
+    if (settings.model.model_id != campaign.model_id or settings.model.version != campaign.model.version
+            or campaign.model.version == "5" and settings.model != campaign.model):
         raise ContractError('effective model settings belong to a different HPO model study')
     if learning_seed not in campaign.learning_seeds or type(learning_seed) is not int:
         raise ContractError('run learning seed is outside declared campaign')
@@ -396,7 +403,8 @@ def materialize_hpo_run(loaded_campaign: LoadedHPOConfig, settings: Any, *, lear
         spec.update(schema_version=5 if isinstance(campaign,SharedHPOCampaignConfig) else 4, origin=campaign.origin, encoder=campaign.encoder)
         preprocessing=preparation_config(asdict(replace(preprocessing,backend='python')))
     if isinstance(campaign, RustPlayerHPOCampaignConfig):
-        validate_player_model(campaign.runtime, model.model_id, hpo=True, encoder=campaign.encoder)
+        validate_player_model(campaign.runtime, model.model_id, hpo=True, encoder=campaign.encoder,
+                              model_version=model.version, temporal_kind=model.temporal.kind)
         spec.update(schema_version=6, runtime=player_runtime(campaign.runtime, game_concurrency=operating.game_concurrency),
             origin=campaign.origin, encoder=campaign.encoder)
     config=HPOExperimentConfig(run=run,server=base.server,actions=base.actions,model=model,opponent=base.opponent,
@@ -422,8 +430,8 @@ def _validate_hpo_source_codec(source_mib: int) -> None:
 def normalized_rust_player_hpo(effective: Json, *, inputs: tuple[Json, ...]) -> LoadedConfig:
     """Reconstruct complete spec6 settings without a synthetic base/campaign."""
     from gf_cli.config import (
-        CorrectedServerConfigV2,
         EvaluationConfig,
+        _card_server_type,
         _validate_evaluation_controls,
         _validate_run_controls,
         _validate_rust_player_profile,
@@ -434,7 +442,7 @@ def normalized_rust_player_hpo(effective: Json, *, inputs: tuple[Json, ...]) -> 
     from gf_common.preprocessing import preparation_config
     from gf_common.rust_ppo_source import source_mode
     from gf_models.config import model_config
-    from gf_models.structured_binding import configured_model_v4
+    from gf_models.structured_binding import configured_model_hpo
     from gf_training.hpo_lineage import _run_projection, _runtime_training, rust_player_hpo_spec
 
     closed(effective, {"schema_version", "kind", "run", "server", "actions", "model",
@@ -449,7 +457,7 @@ def normalized_rust_player_hpo(effective: Json, *, inputs: tuple[Json, ...]) -> 
         if storage[name] is not None and not Path(storage[name]).is_absolute():
             raise ContractError("normalized HPO paths must remain absolute")
     actions = action_config_v3(effective["actions"])
-    model = configured_model_v4(effective["model"], layout=CORRECTED_CARD_INSTANCE_LAYOUT)
+    model = configured_model_hpo(effective["model"], layout=CORRECTED_CARD_INSTANCE_LAYOUT)
     if model.checkpoint is not None:
         raise ContractError("Rust player requires fresh configured Model4")
     training = _runtime_training(effective["training"], spec)
@@ -497,7 +505,8 @@ def normalized_rust_player_hpo(effective: Json, *, inputs: tuple[Json, ...]) -> 
     if save_estimate(settings.model)["additional_bytes"] > spec["operating"]["save_budget_bytes"]:
         raise ContractError("materialized HPO save envelope insufficient")
     config = HPOExperimentConfig(run=run_cls(**run),
-        server=CorrectedServerConfigV2(**effective["server"]), actions=actions, model=model,
+        server=_card_server_type(effective["server"], corrected=True)(**effective["server"]),
+        actions=actions, model=model,
         opponent=opponent,
         evaluation=EvaluationConfig(**effective["evaluation"]), training=training,
         preprocessing=preprocessing,
@@ -621,14 +630,21 @@ def campaign_config(value: Json, *, origin: Path, _pinned_base: LoadedConfig | N
     runtime: Json | None
     if rust_player:
         runtime = player_runtime(value['runtime'], game_concurrency=operating.game_concurrency)
-        validate_player_model(runtime, value['model_id'], hpo=True, encoder=encoder)
         validate_sequence_numeric_budget(runtime, operating.numeric_budget_bytes)
     else:
         runtime = (shared_runtime(value["runtime"],game_concurrency=operating.game_concurrency) if shared else resident_runtime(value["runtime"])) if resident else None
     descriptor = parse_training_opponents(value["training_opponents"]) if mixed else None
     if type(value["kind"]) is not str or value["kind"] != "ppo-hpo":
         raise ContractError("explicit ppo-hpo campaign kind required")
-    model = model_defaults_v4(value["model_id"])
+    model_fields = value.get("model", {})
+    model5 = type(model_fields) is dict and model_fields.get("version") == "5"
+    if model5:
+        temporal_fields = model_fields.get("temporal")
+        if type(temporal_fields) is not dict or temporal_fields.get("kind") != PARALLEL_WINDOW_MLP:
+            raise ContractError("Model5 campaign requires explicit model.temporal.kind = parallel-window-mlp")
+    if model5 and (not rust_player or mode is None or value["model_id"] != "mlp"):
+        raise ContractError("Model5 requires the HPO6 native MLP Source")
+    model = model_defaults_v5() if model5 else model_defaults_v4(value["model_id"])
     if type(value["stage"]) is not str or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value["stage"]) is None:
         raise ContractError("bounded explicit campaign stage required")
     integer(value["trial_count"], 1, 2**31 - 1)
@@ -643,19 +659,27 @@ def campaign_config(value: Json, *, origin: Path, _pinned_base: LoadedConfig | N
     if 'checkpoint_evaluation' in declared_operating:
         checkpoint = checkpoint_evaluation_config(declared_operating['checkpoint_evaluation'],
             schema_version=value['schema_version'], max_updates=operating.max_updates,
-            run_wall_seconds=wall, evaluation_game_seeds=games)
+            run_wall_seconds=wall, evaluation_game_seeds=games,
+            training_concurrency=operating.game_concurrency)
     if checkpoint is not None:
         if rust_player and session <= wall:
             raise ContractError('checkpoint_evaluation requires session_seconds greater than run_wall_seconds')
         operating_cls = (RustPlayerCheckpointEvaluationOperatingConfig
             if isinstance(operating, RustPlayerPublicOperatingConfig) else CheckpointEvaluationOperatingConfig)
         operating = operating_cls(**asdict(operating), checkpoint_evaluation=checkpoint)
-    model = model_config_v4(_merge(asdict(model), value.get("model", {})), layout=CORRECTED_CARD_INSTANCE_LAYOUT)
+    model = hpo_model_config(_merge(asdict(model), model_fields), layout=CORRECTED_CARD_INSTANCE_LAYOUT)
     if model.model_id != value["model_id"]:
         raise ContractError("campaign/model kind mismatch")
+    if rust_player:
+        assert runtime is not None
+        validate_player_model(runtime, model.model_id, hpo=True, encoder=encoder,
+                              model_version=model.version, temporal_kind=model.temporal.kind)
     recipe = normalize_training_for_model(model.model_id,
         hpo_training_config(_merge(asdict(HPOTrainingConfig()), value.get("training", {}))))
     space = search_space(value["space"], model_id=model.model_id, model=model, training=recipe)
+    if model5 and (any(not parameter.path.startswith("training.") for parameter in space.parameters)
+            or any(not path.startswith("training.") for group in space.coupled for path in group.paths)):
+        raise ContractError("Model5 search permits only training targets with a fixed model")
     inference = InferenceBindingV2(**_merge(asdict(InferenceBindingV2(device="cuda:0")), value.get("inference", {})))
     if inference.device != "cuda:0":
         raise ContractError("HPO neural inference requires GPU")
@@ -672,6 +696,8 @@ def campaign_config(value: Json, *, origin: Path, _pinned_base: LoadedConfig | N
         base = _pinned_base
     if not rust_player and isinstance(getattr(base.config, "storage", None), StagedGroupPackStorageConfig):
         raise ContractError("collection_work_root requires a native HPO6 campaign")
+    if not rust_player and getattr(base.config.server, "shared_max_active_games", None) is not None:
+        raise ContractError("shared TestServer collection in HPO requires the Native HPO6 actor")
     if 'ppo_update' in base.effective['training']:
         raise ContractError('HPO base must not declare ordinary training.ppo_update')
     if 'ppo_source' in base.effective['run']:

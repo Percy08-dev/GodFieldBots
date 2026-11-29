@@ -38,8 +38,8 @@ from gf_models.hpo_owned_artifacts import OwnedGameArtifacts
 from gf_models.structured_binding import (
     policy_label_game_v3,
     policy_label_game_v4,
+    safe_options_game_hpo,
     safe_options_game_v3,
-    safe_options_game_v4,
 )
 from gf_models.structured_config import (
     InferenceBindingV2,
@@ -84,8 +84,8 @@ class CardInstanceParticipantWorker(StructuredParticipantWorker):
             actions.action_contract, rule_signature(actions.action_contract, self.rules)
         )
         self._tree = model_id == "lightgbm"
-        v4 = type(policy_options) is dict and policy_options.get("version") == "4"
-        parser = safe_tree_options_game_v3 if self._tree else safe_options_game_v4 if v4 else safe_options_game_v3
+        hpo = type(policy_options) is dict and policy_options.get("version") in ("4", "5")
+        parser = safe_tree_options_game_v3 if self._tree else safe_options_game_hpo if hpo else safe_options_game_v3
         refresh = model_id == "heuristic_refresh"
         options = (asdict(parse_refresh_options(policy_options if policy_options is not None else {})) if refresh else
             parser(policy_options, actions=actions, rules=self.rules) if policy_options is not None else None)
@@ -127,12 +127,12 @@ class CardInstanceParticipantWorker(StructuredParticipantWorker):
                 raise ContractError("neural worker requires its retained original artifact owner")
             assert artifact_inputs is not None
             artifact_inputs.require_options(model_id, options)
-            from gf_models.hpo_config import model_config_v4
-            model_parser = model_config_v4 if v4 else model_config_v3
+            from gf_models.hpo_config import hpo_model_config
+            model_parser = hpo_model_config if hpo else model_config_v3
             model = model_parser(options["model"], layout=CORRECTED_CARD_INSTANCE_LAYOUT)
             label_options = {"action_contract": actions.action_contract, "rules": self.rules,
                 "action_config_hash": digest(asdict(actions)), "cuda_visible_devices": options["cuda_visible_devices"]}
-            if type(model) is ModelConfigV4:
+            if isinstance(model, ModelConfigV4):
                 self.expected_policy = policy_label_game_v4(model, InferenceBindingV2(**options["inference"]),
                     options["expected_manifest_digest"], **label_options)
             else:

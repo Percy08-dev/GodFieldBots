@@ -49,6 +49,73 @@ _EPISODE_ERRORS = {'save_failure', 'finalization_deadline', 'budget_overrun', 'r
     'runtime_evidence_failure', 'finalization_cancelled', 'cleanup_failure'}
 
 
+def validate_shared_testserver_collection(manifest: Json) -> None:
+    """Bind the one physical TestServer to every planned and completed slot."""
+    from gf_common.card_instance import SHARED_TESTSERVER_REVISION
+    from gf_simulator_client.shared_testserver import (
+        seed_plan,
+        validate_shared_info,
+        validate_shared_slot,
+    )
+
+    server = manifest["config"]["server"]
+    schedule, groups = manifest["schedule"], manifest["groups"]
+    runtime_receipts = manifest["runtime_evidence"]
+    if (server.get("simulator_revision") != SHARED_TESTSERVER_REVISION
+            or not groups or len(groups) != len(schedule) or len(groups) != len(runtime_receipts)):
+        raise ContractError("shared TestServer lacks a complete pinned physical-server binding")
+    slots = [(spec["episode_id"], pair["seed"]) for pair in schedule for spec in pair["episodes"]]
+    expected = dict(slots)
+    cap = min(integer(server.get("shared_max_active_games"), 1), len(slots))
+    reference = groups[0]
+    process = closed(reference.get("process"), {"exit_code", "shutdown", "log_error"},
+                     {"reap_failure", "budget_overrun_seconds"})
+    if (type(process["exit_code"]) is not int or process["exit_code"] != 0
+            or process["shutdown"] != "stdin_eof" or process["log_error"] is not None
+            or process.get("reap_failure") is not None
+            or group_health_failures({"process": process})):
+        raise ContractError("shared TestServer requires an actual graceful stop")
+    http = reference.get("http_diagnostics")
+    if "hpo_diagnostics" in manifest["config"].get("hpo_spec", {}).get("storage", {}) and http is None:
+        raise ContractError("shared TestServer requires its configured HTTP diagnostics receipt")
+    if http is not None:
+        _evaluation_http_diagnostics(http)
+        if (http["status"] not in ("archived", "discarded")
+                or "capture_error" in http or "metadata_error" in http or "error" in http):
+            raise ContractError("shared TestServer HTTP diagnostics are incomplete")
+    startup = closed(reference.get("startup"), {"base_url", "http_log_path", "data_dir", "shared_test_server_info"})
+    info = validate_shared_info(startup["shared_test_server_info"])
+    if (info["plan_digest"] != hashlib.sha256(seed_plan(slots, cap)).hexdigest()
+            or info["slot_count"] != len(slots) or info["max_active_games"] != cap
+            or reference.get("expected_effective") != info["effective_config"]):
+        raise ContractError("shared TestServer startup differs from the sealed slot plan")
+    actual = {row["episode_id"]: row for row in manifest["episodes"]}
+    reports = {row["episode"]: row["report"] for row in manifest["logical_retirement"]["completed_reports"]}
+    if (len(expected) != len(slots) or len(actual) != len(manifest["episodes"])
+            or len(reports) != len(manifest["logical_retirement"]["completed_reports"])
+            or actual.keys() != expected.keys() or reports.keys() != expected.keys()):
+        raise ContractError("shared TestServer requires one terminal report per planned slot")
+    game_ids = set()
+    for pair, group, receipt in zip(schedule, groups, runtime_receipts, strict=True):
+        group = closed(group, {"runtime_evidence", "process", "startup", "expected_effective", "shared_slots"},
+                       {"http_diagnostics"})
+        if (receipt != reference["runtime_evidence"] or group["runtime_evidence"] != receipt
+                or group["startup"] != startup or group["expected_effective"] != info["effective_config"]
+                or group["process"] != process or group.get("http_diagnostics") != http):
+            raise ContractError("shared TestServer process identity or durable stop is inconsistent")
+        receipts = group["shared_slots"]
+        if type(receipts) is not list or len(receipts) != len(pair["episodes"]):
+            raise ContractError("shared TestServer slot receipts must cover the logical pair")
+        for spec, slot in zip(pair["episodes"], receipts, strict=True):
+            name = spec["episode_id"]
+            game = actual[name]["game_id"]
+            validate_shared_slot(slot, slot_id=name, game_id=game)
+            if (game in game_ids or actual[name]["seed"] != pair["seed"]
+                    or reports[name].get("game") != game or reports[name].get("shared_slot") != slot):
+                raise ContractError("shared TestServer slot, GameId, and terminal receipt disagree")
+            game_ids.add(game)
+
+
 def _evaluation_http_diagnostics(value: Any) -> None:
     counts = {'raw_bytes', 'archive_bytes', 'observed_responses', 'observed_error_responses',
         'logged_responses', 'logged_error_responses', 'transport_errors'}
@@ -80,16 +147,19 @@ def _evaluation_raw_health(manifest: Json) -> None:
     if (type(groups) is not list or type(receipts) is not list
             or len(groups) != len(manifest['schedule']) or len(receipts) != len(groups)):
         raise ContractError('complete evaluation group/runtime health correspondence required')
+    shared = any("shared_slots" in group for group in groups)
+    if shared:
+        validate_shared_testserver_collection(manifest)
     seen_receipts = set()
     for group, receipt in zip(groups, receipts, strict=True):
         group = closed(group, {'runtime_evidence', 'process'}, _GROUP_ERRORS | {'startup', 'expected_effective',
-            'message', 'budget_overrun_seconds', 'http_diagnostics'})
+            'message', 'budget_overrun_seconds', 'http_diagnostics', 'shared_slots'})
         if 'http_diagnostics' in group:
             _evaluation_http_diagnostics(group['http_diagnostics'])
         original = validate_runtime_receipt(receipt, require_executed=True)
         validated = validate_runtime_receipt(group['runtime_evidence'], require_executed=True)
         identity = canonical(validated)
-        if identity != canonical(original) or identity in seen_receipts:
+        if identity != canonical(original) or not shared and identity in seen_receipts:
             raise ContractError('evaluation group differs from its distinct original runtime receipt')
         seen_receipts.add(identity)
         process = closed(group['process'], {'exit_code', 'shutdown', 'log_error'},
@@ -215,12 +285,15 @@ def _inspect_game_manifest(owner: Any, manifest: Json, actions: ActionConfigV3,
         from gf_training.hpo_collection import check_hpo_collection
         check_hpo_collection(manifest)
     expected_version = (9 if owned and manifest.get('config',{}).get('hpo_spec',{}).get('schema_version')==5 else 8 if owned else 7 if resident else 6 if hpo else 5)
+    model_version = manifest['model_version'] if evaluation else ('4' if hpo else '3')
     if _rust:
         from gf_common.rust_ppo_source import source_mode
         expected_version = (12 if source_mode(manifest['config']) is not None else 10) + int(hpo)
+        if hpo:
+            model_version = manifest['config']['model']['version']
     if (manifest.get('schema_version') != expected_version or type(manifest['schema_version']) is not int
             or manifest.get('status') != 'complete' or manifest.get('collection_role') != role.role
-            or manifest.get('model_version') != ('4' if hpo else '3') or manifest.get('journal_schema_version') != 6
+            or manifest.get('model_version') != model_version or manifest.get('journal_schema_version') != 6
             or manifest.get('derived_schema_version') != 6 or manifest.get('participant_protocol_version') != 3
             or manifest.get('candidate_codec') != 'candidate-columns-v2'
             or manifest.get('input_recipe') != LAYOUT.input_recipe
@@ -271,6 +344,8 @@ def _inspect_game_manifest(owner: Any, manifest: Json, actions: ActionConfigV3,
             or link['schedule_digest'] != digest(manifest['schedule'])
             or link['policy_registry_digest'] != digest(manifest.get('policy_bindings'))):
         raise ContractError('whole original collection roles/schedule/registry required')
+    if _rust and config["server"].get("shared_max_active_games") is not None:
+        validate_shared_testserver_collection(manifest)
     registry = manifest.get('policy_bindings')
     neural = closed(manifest.get('neural_inputs'), {'input_contract', 'policies'})
     if (type(registry) is not dict or set(manifest.get('policies', [])) != set(registry)

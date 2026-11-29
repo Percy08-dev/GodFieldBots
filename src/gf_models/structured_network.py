@@ -11,7 +11,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from itertools import pairwise
+from itertools import accumulate, pairwise
 from typing import Any
 
 from gf_common import structured_layout as legacy_layout_constants
@@ -25,14 +25,20 @@ from gf_common.structured_tokens import (
     validate_frame_tokens,
 )
 from gf_models.structured_config import (
+    PACKED_CATEGORY_BITS,
+    PARALLEL_SHORT_EVENTS,
     InferenceBindingV2,
     ModelConfigV2,
     ModelConfigV3,
     ModelConfigV4,
+    ModelConfigV5,
     dimensions,
+    packed_event_width,
     parameter_shapes,
     recorded_token_signature,
     resource_estimate,
+    temporal_window_size,
+    uses_parallel_window,
     validate_config,
 )
 
@@ -56,6 +62,7 @@ class TemporalCache:
     event_end: int = 0
     keys: Any = field(default=None, repr=False)
     values: Any = field(default=None, repr=False)
+    frame_binding: Any = field(default=None, repr=False)
 
     def reset(self) -> None:
         """Start a fresh participant episode without reallocating owned storage."""
@@ -77,6 +84,9 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
     nn, functional = torch.nn, torch.nn.functional
     base: Any = nn.Module
     d = dimensions(model, layout=layout)
+    window_size = temporal_window_size(model)
+    parallel = uses_parallel_window(model)
+    current_frame_mlp = model.model_id == "mlp" and window_size is None
 
     def activate(value: Any, activation: str) -> Any:
         return value.tanh() if activation == "tanh" else value.relu()
@@ -148,17 +158,37 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             return self.finish(x, self.attend(query, keys[:, :, :position + 1],
                                                values[:, :, :position + 1]))
 
+    def event_coefficients(lengths: Any, extent: int, dtype: Any) -> tuple[Any, Any, Any]:
+        count = lengths[:, None].to(dtype)
+        order = torch.arange(extent, device=lengths.device, dtype=dtype)
+        valid = order < count
+        mean = valid.to(dtype) / count.clamp_min(1)
+        position = (2 * order / (count - 1).clamp_min(1) - 1).masked_fill(count <= 1, 0)
+        return torch.stack((mean, mean * position), dim=1), valid, count
+
     class ActorCritic(base):
         def __init__(self) -> None:
             super().__init__()
             self.config, self.binding = model, runtime_binding
             self._measure_input_packing = False
             self._input_packing_seconds = 0.
+            self._packed_hpo_category_offsets: dict[tuple[int, ...], Any] | None = None
+            self._packed_hpo_frame_graph: Any = None
             self.state_encoder = (mlp((layout.state_width,
                                        *model.state.hidden_sizes, model.state.output_size), True, model.state.activation)
                                   if model.state.kind == "mlp" else nn.Identity())
-            self.definition_embedding = nn.Embedding(len(layout.card_categories[0]) + 2, model.card.definition_embedding, padding_idx=0)
-            self.ability_embedding = nn.Embedding(len(layout.card_categories[1]) + 2, model.card.ability_embedding, padding_idx=0)
+            if parallel:
+                shifts = torch.arange(PACKED_CATEGORY_BITS)
+                indices = torch.arange(1 << PACKED_CATEGORY_BITS)[:, None]
+                self.register_buffer("_packed_category_bits", ((indices >> shifts) & 1).float(),
+                                     persistent=False)
+                coefficients, _, _ = event_coefficients(
+                    torch.arange(PARALLEL_SHORT_EVENTS + 1), PARALLEL_SHORT_EVENTS, torch.float32,
+                )
+                self.register_buffer("_parallel_event_coefficients", coefficients, persistent=False)
+            else:
+                self.definition_embedding = nn.Embedding(len(layout.card_categories[0]) + 2, model.card.definition_embedding, padding_idx=0)
+                self.ability_embedding = nn.Embedding(len(layout.card_categories[1]) + 2, model.card.ability_embedding, padding_idx=0)
             self.card_encoder = nn.Linear(d["card_input"], model.card.output_size)
             if model.hand.kind != "direct":
                 self.hand_encoder = mlp((model.card.output_size, *model.hand.hidden_sizes, model.hand.latent_size), True, model.hand.activation)
@@ -166,9 +196,11 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                 self.hand_attention = nn.ModuleList([AttentionLayer(model.card.output_size, model.hand.attention_heads,
                                                                     model.hand.attention_feedforward, model.hand.activation)
                                                     for _ in range(model.hand.attention_layers)])
-            self.event_encoder = nn.GRU(layout.event_width, model.event.hidden_size, model.event.num_layers, batch_first=True)
-            self.frame_projection = nn.Linear(d["frame"], model.temporal.hidden_size)
-            if model.model_id == "mlp" and model.temporal.num_layers > 1:
+            if not parallel:
+                self.event_encoder = nn.GRU(layout.event_width, model.event.hidden_size, model.event.num_layers,
+                                            batch_first=True)
+            self.frame_projection = nn.Linear(d["frame"] * (window_size or 1), model.temporal.hidden_size)
+            if (current_frame_mlp or parallel) and model.temporal.num_layers > 1:
                 self.temporal_dense = mlp((model.temporal.hidden_size,) * model.temporal.num_layers,
                                           True, model.temporal.activation)
             if model.model_id == "gru":
@@ -180,6 +212,8 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                                               for _ in range(model.temporal.num_layers)])
             self.actor = mlp((d["actor"], *model.heads.actor_hidden_sizes, 1), activation=model.heads.activation)
             self.critic = mlp((model.temporal.hidden_size, *model.heads.critic_hidden_sizes, 1), activation=model.heads.activation)
+            if isinstance(model, ModelConfigV5):
+                return
             positions = torch.arange(model.temporal.max_decisions, dtype=torch.float32)[:, None]
             frequencies = torch.exp(torch.arange(0, model.temporal.hidden_size, 2, dtype=torch.float32)
                                     * (-math.log(10000.) / model.temporal.hidden_size))
@@ -230,9 +264,37 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             raw = self._tensor(values, dtype=torch.long, device=self.device)
             return self._onehot_tensor(raw, categories)
 
-        def _onehot_tensor(self, raw: Any, categories: Any) -> Any:
-            return torch.cat([functional.one_hot(raw[..., index], len(vocabulary) + 2).float()
-                              for index, vocabulary in enumerate(categories)], -1)
+        def _one_hot_float(self, raw: Any, width: int, *, _packed_hpo_mlp: bool = False) -> Any:
+            if _packed_hpo_mlp:
+                result = raw.new_zeros((*raw.shape, width), dtype=torch.float32)
+                return result.scatter_(-1, raw.unsqueeze(-1), 1.)
+            return functional.one_hot(raw, width).float()
+
+        @contextmanager
+        def _packed_hpo_categories(self) -> Iterator[None]:
+            families = (layout.state_categories, layout.card_categories, layout.card_categories[2:],
+                        layout.event_categories)
+            widths = {tuple(len(vocabulary) + 2 for vocabulary in family) for family in families}
+            self._packed_hpo_category_offsets = {
+                width: torch.tensor(tuple(accumulate((0, *width[:-1]))), dtype=torch.long, device=self.device)
+                for width in widths
+            }
+            try:
+                yield
+            finally:
+                self._packed_hpo_category_offsets = None
+
+        def _onehot_tensor(self, raw: Any, categories: Any, *, _packed_hpo_mlp: bool = False) -> Any:
+            if _packed_hpo_mlp and (offsets := self._packed_hpo_category_offsets) is not None:
+                widths = tuple(len(vocabulary) + 2 for vocabulary in categories)
+                indices = raw + offsets[widths]
+                # Disjoint vocabulary intervals reproduce the concatenated one-hot columns.
+                result = raw.new_zeros((*raw.shape[:-1], sum(widths)), dtype=torch.float32)
+                return result.scatter_(-1, indices, 1.)
+            return torch.cat([
+                self._one_hot_float(raw[..., index], len(vocabulary) + 2, _packed_hpo_mlp=_packed_hpo_mlp)
+                for index, vocabulary in enumerate(categories)
+            ], -1)
 
         def encode_frame(self, tokens: FrameTokens) -> tuple[Any, Any]:
             validate_frame_tokens(tokens, layout=layout)
@@ -268,15 +330,57 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             # expression order, including separate mask/category/order copies.
             return self._encode_frame_operands(tokens, lambda name: self._frame_tensor_operand(tokens, name))
 
-        def _encode_frame_operands(self, tokens: Any, raw: Any, *, batch_lengths: Any = None,
-                                   fixed_event_indices: Any = None) -> tuple[Any, Any]:
-            batched = batch_lengths is not None or fixed_event_indices is not None
+        def _prepare_packed_frame(self, raw: Any, lengths: Any) -> tuple[Any, Any, Any, Any]:
+            bits = self._packed_category_bits
+            state = raw("state_numerics").asinh()
+            card_categories = raw("card_categories")
+            card_mask = raw("card_mask")
+            excluded = ~card_mask[..., None]
+            cards = torch.cat((raw("card_numerics").asinh(), raw("card_present"),
+                               bits[card_categories].flatten(-2)), dim=-1).masked_fill_(excluded, 0)
+            membership = self._one_hot_float(
+                card_categories[..., layout.membership_index],
+                len(layout.card_categories[layout.membership_index]) + 2, _packed_hpo_mlp=True,
+            )
+            metadata = torch.cat((membership, card_mask[..., None].to(state.dtype),
+                                  raw("card_order").asinh()[..., None]), dim=-1).masked_fill_(excluded, 0)
+            interval = raw("interval_numerics")
+            extent = interval.shape[1]
+            if extent:
+                if extent <= PARALLEL_SHORT_EVENTS:
+                    coefficients = self._parallel_event_coefficients[..., :extent].index_select(0, lengths)
+                    valid = coefficients[:, 0] != 0
+                    count = lengths[:, None].to(interval.dtype)
+                else:
+                    coefficients, valid, count = event_coefficients(lengths, extent, interval.dtype)
+                inputs = torch.cat((interval.asinh(), raw("interval_present"),
+                                    bits[raw("interval_categories")].flatten(-2)), dim=-1)
+                inputs.masked_fill_(~valid[..., None], 0)
+                interval_features = torch.bmm(coefficients, inputs).flatten(1)
+                interval_summary = torch.cat((interval_features, count.asinh()), dim=-1)
+            else:
+                interval_summary = state.new_zeros((state.shape[0], 2 * packed_event_width(layout) + 1))
+            context = torch.cat((state, raw("state_present"), bits[raw("state_categories")].flatten(-2),
+                                 raw("state_category_present"), bits[raw("opponent_learned")].flatten(-2),
+                                 raw("history").asinh(), interval_summary), dim=-1)
+            return context, cards, metadata, card_mask
+
+        def _encode_prepared_frame(self, prepared: tuple[Any, Any, Any, Any]) -> tuple[Any, Any]:
+            fixed, inputs, metadata, mask = prepared
+            cards = activate(self.card_encoder(inputs), model.card.activation).masked_fill(~mask[..., None], 0)
+            presence = fixed.new_ones((fixed.shape[0], 1))
+            return torch.cat((fixed, cards.flatten(-2), presence), dim=-1), torch.cat((cards, metadata), dim=-1)
+
+        def _encode_fixed_frame_operands(self, raw: Any, batched: bool, *,
+                                         _packed_hpo_mlp: bool = False) -> tuple[Any, Any, Any]:
             state_input = torch.cat((self._float_tensor(raw("state_numerics")),
                                      raw("state_present"),
-                                     self._onehot_tensor(raw("state_categories"), layout.state_categories),
+                                     self._onehot_tensor(raw("state_categories"), layout.state_categories,
+                                                         _packed_hpo_mlp=_packed_hpo_mlp),
                                      raw("state_category_present"),
-                                     functional.one_hot(raw("opponent_learned"),
-                                                        len(layout.card_categories[0]) + 2).float().flatten(-2)), -1)
+                                     self._one_hot_float(raw("opponent_learned"),
+                                                         len(layout.card_categories[0]) + 2,
+                                                         _packed_hpo_mlp=_packed_hpo_mlp).flatten(-2)), -1)
             # PAD opponent slots have no representation; category0 is not a fact.
             opponent_width = len(layout.card_categories[0]) + 2
             state_input[..., -18 * opponent_width:] *= raw("opponent_mask").repeat_interleave(opponent_width, dim=-1)
@@ -285,14 +389,18 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             numbers = torch.cat((self._float_tensor(raw("card_numerics")),
                                  raw("card_present")), -1)
             card_input = torch.cat((self.definition_embedding(cats[..., 0]), self.ability_embedding(cats[..., 1]),
-                                    self._onehot_tensor(raw("card_category_suffix"), layout.card_categories[2:]), numbers), -1)
+                                    self._onehot_tensor(raw("card_category_suffix"), layout.card_categories[2:],
+                                                        _packed_hpo_mlp=_packed_hpo_mlp), numbers), -1)
             mask = raw("card_mask")
             cards = activate(self.card_encoder(card_input), model.card.activation).masked_fill(~mask[..., None], 0)
-            source = functional.one_hot(cats[..., layout.membership_index], len(layout.card_categories[layout.membership_index]) + 2).float().masked_fill(~mask[..., None], 0)
+            source = self._one_hot_float(cats[..., layout.membership_index],
+                                         len(layout.card_categories[layout.membership_index]) + 2,
+                                         _packed_hpo_mlp=_packed_hpo_mlp).masked_fill(~mask[..., None], 0)
             order = self._float_tensor(raw("card_order"))[..., None]
             actor_cards = torch.cat((cards, source, mask.float()[..., None], order), -1)
             if model.hand.kind == "direct":
-                hand = torch.cat((self._onehot_tensor(raw("card_categories"), layout.card_categories), numbers), -1)
+                hand = torch.cat((self._onehot_tensor(raw("card_categories"), layout.card_categories,
+                                                     _packed_hpo_mlp=_packed_hpo_mlp), numbers), -1)
                 hand = hand.masked_fill(~mask[..., None], 0).flatten(-2)
             else:
                 hand_cards = cards if batched else cards[None]
@@ -307,6 +415,28 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                 else:
                     hand = latent.masked_fill(~mask[..., None], -torch.inf).max(-2).values
                     hand = torch.where(mask.any(-1)[..., None] if batched else mask.any(), hand, torch.zeros_like(hand))
+            return state, hand, actor_cards
+
+        def _encode_frame_operands(self, tokens: Any, raw: Any, *, batch_lengths: Any = None,
+                                   fixed_event_indices: Any = None,
+                                   _packed_hpo_mlp: bool = False) -> tuple[Any, Any]:
+            if parallel:
+                if fixed_event_indices is not None:
+                    return self._encode_prepared_frame(self._prepare_packed_frame(raw, fixed_event_indices + 1))
+                if batch_lengths is not None:
+                    return self._encode_prepared_frame(self._prepare_packed_frame(raw, raw("event_lengths")))
+                lengths = torch.full((1,), len(tokens.interval_numerics), dtype=torch.long, device=self.device)
+                context, cards = self._encode_prepared_frame(
+                    self._prepare_packed_frame(lambda name: raw(name).unsqueeze(0), lengths))
+                return context[0], cards[0]
+            batched = batch_lengths is not None or fixed_event_indices is not None
+            graph = self._packed_hpo_frame_graph if _packed_hpo_mlp else None
+            if graph is not None and graph.ready:
+                state, hand, actor_cards = graph.run(self, raw)
+            else:
+                state, hand, actor_cards = self._encode_fixed_frame_operands(
+                    raw, batched, _packed_hpo_mlp=_packed_hpo_mlp,
+                )
             if fixed_event_indices is not None:
                 if raw("interval_numerics").shape[1]:
                     event_input = torch.cat((self._float_tensor(raw("interval_numerics")),
@@ -322,7 +452,9 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                 positive = [index for index, length in enumerate(batch_lengths) if length]
                 if positive:
                     event_input = torch.cat((self._float_tensor(raw("interval_numerics")[positive]),
-                        raw("interval_present")[positive], self._onehot_tensor(raw("interval_categories")[positive], layout.event_categories)), -1)
+                        raw("interval_present")[positive],
+                        self._onehot_tensor(raw("interval_categories")[positive], layout.event_categories,
+                                            _packed_hpo_mlp=_packed_hpo_mlp)), -1)
                     packed = nn.utils.rnn.pack_padded_sequence(event_input,
                         [batch_lengths[index] for index in positive], batch_first=True, enforce_sorted=False)
                     with no_cudnn():
@@ -339,11 +471,24 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                 event = torch.zeros(model.event.hidden_size, device=self.device)
             frame = torch.cat((state, hand, event, self._float_tensor(raw("history"))), -1)
             projected = activate(self.frame_projection(frame), model.temporal.activation)
-            if model.model_id == "mlp" and model.temporal.num_layers > 1:
+            if current_frame_mlp and model.temporal.num_layers > 1:
                 projected = self.temporal_dense(projected)
             return projected, actor_cards
 
+        def _mix_temporal_window(self, projected: Any, valid: Any = None) -> Any:
+            values = projected if valid is None else projected.masked_fill(~valid[..., None], 0)
+            context = activate(self.frame_projection(values.flatten(1)), model.temporal.activation)
+            return self.temporal_dense(context) if model.temporal.num_layers > 1 else context
+
+        def _mix_unpadded_history(self, projected: Any, width: int) -> Any:
+            missing = width - projected.shape[-2]
+            windows = functional.pad(projected, (0, 0, missing, 0)) if missing else projected
+            valid = (torch.arange(width, device=projected.device)[None] >= missing).expand(windows.shape[0], -1)
+            return self._mix_temporal_window(windows, valid)
+
         def encode_temporal(self, frames: Any, past: Any = None, offset: int = 0) -> tuple[Any, Any]:
+            if window_size is not None:
+                raise ContractError("finite-window mixer returns only the current endpoint")
             batched = frames.ndim == 3
             length = frames.shape[-2]
             integer(offset, 0, model.temporal.max_decisions)
@@ -381,13 +526,20 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                     raise ContractError("own-decision history continuity mismatch")
             if frames[0].event_start != 0:
                 raise ContractError("full own-decision history must start at first event interval")
-            resource_estimate(model, runtime_binding, decisions=len(frames),
-                              interval_events=max(len(frame.interval_numerics) for frame in frames),
-                              candidates=1, suffix_decisions=suffix_length if torch.is_grad_enabled() else 1, **layout_options)
+            admitted_frames = frames if window_size is None else frames[-window_size:]
+            admitted_suffix = suffix_length if window_size is None else len(admitted_frames)
+            resource_estimate(model, runtime_binding, decisions=len(admitted_frames),
+                              interval_events=max(len(frame.interval_numerics) for frame in admitted_frames),
+                              candidates=1, suffix_decisions=admitted_suffix if torch.is_grad_enabled() else 1,
+                              **layout_options)
             return self._encode_history_calculate(frames, suffix_length, self.encode_frame)
 
         def _encode_history_calculate(self, frames: Any, suffix_length: int, encode_frame: Any) -> tuple[Any, Any]:
-            if model.model_id == "mlp":
+            if window_size is not None:
+                encoded = [encode_frame(frame) for frame in frames[-window_size:]]
+                projected = torch.stack([value[0] for value in encoded])
+                return self._mix_unpadded_history(projected[None], window_size)[0], encoded[-1][1]
+            if current_frame_mlp:
                 # Historical frames are validated above, but MLP consumes only
                 # the current detailed state/hand/interval/aggregate observation.
                 return encode_frame(frames[-1])
@@ -417,6 +569,8 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             resource_estimate(model, runtime_binding, **layout_options)
             cache = TemporalCache(id(self), tuple(parameter._version for parameter in self.parameters()))
             cache.keys, cache.values = self._new_temporal_storage()
+            if window_size is not None:
+                cache.frame_binding = (self.device, self.frame_projection.weight.dtype)
             return cache
 
         def _temporal_step(self, encoded: Any, position: int, past: Any = None,
@@ -424,6 +578,17 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             # One scalar frame or a fixed-width group, with validated storage.
             batched = encoded.ndim == 2
             x = encoded[:, None] if batched else encoded[None, None]
+            if window_size is not None:
+                if past is not None:
+                    x = torch.cat((past if batched else past[None], x), dim=1)
+                context = self._mix_unpadded_history(x, window_size)
+                if window_size == 1:
+                    previous = None
+                else:
+                    first = max(0, x.shape[1] - window_size + 1)
+                    tail = x[:, first:] if batched else x[0, first:]
+                    previous = tail.clone() if first else tail
+                return (context if batched else context[0]), previous
             if model.model_id == "transformer":
                 x = x + self.positions[position:position + 1][None]
                 for index, layer in enumerate(self.temporal):
@@ -437,7 +602,9 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             if frame.recipe_signature != recorded_token_signature(model, layout=layout):
                 raise ContractError('cache frame aggregate recipe mismatch')
             if (cache.model_identity != id(self)
-                    or cache.parameter_versions != tuple(parameter._version for parameter in self.parameters())):
+                    or cache.parameter_versions != tuple(parameter._version for parameter in self.parameters())
+                    or window_size is not None
+                    and cache.frame_binding != (self.device, self.frame_projection.weight.dtype)):
                 raise ContractError("stale/foreign inference cache")
             if torch.is_grad_enabled():
                 raise ContractError("inference cache requires no_grad")
@@ -453,6 +620,8 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                     or cache.keys.device != self.device or cache.values.device != self.device):
                 raise ContractError("missing/foreign Transformer cache storage")
             encoded, cards = self.encode_frame(frame)
+            if window_size is not None and cache.position == 0:
+                cache.past = None
             context, cache.past = self._temporal_step(
                 encoded, cache.position, cache.past, cache.keys, cache.values)
             cache.position += 1
@@ -463,9 +632,9 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             return self._candidate_feature_operands(lambda name: self._tensor(getattr(tokens, name),
                 dtype=torch.float32 if name in ("numerics", "present") else None, device=self.device))
 
-        def _candidate_feature_operands(self, raw: Any) -> Any:
-            kinds = functional.one_hot(raw("kinds"), len(layout.action_kinds) + 2).float()
-            targets = functional.one_hot(raw("targets"), len(layout.targets) + 2).float()
+        def _candidate_feature_operands(self, raw: Any, *, _packed_hpo_mlp: bool = False) -> Any:
+            kinds = self._one_hot_float(raw("kinds"), len(layout.action_kinds) + 2, _packed_hpo_mlp=_packed_hpo_mlp)
+            targets = self._one_hot_float(raw("targets"), len(layout.targets) + 2, _packed_hpo_mlp=_packed_hpo_mlp)
             return torch.cat((kinds, targets, self._float_tensor(raw("numerics")), raw("present")), -1)
 
         def _references(self, tokens: CandidateTokens, start: int, end: int) -> Any:
@@ -520,7 +689,9 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
 
         def _candidate_chunk_calculate(self, shared_arg: Any, projection_arg: Any, feature_arg: Any,
                                        refs_arg: Any, weight_arg: Any, positions: Any) -> Any:
-            x = shared_arg.unsqueeze(-2) + functional.linear(feature_arg, weight_arg)
+            x = shared_arg.unsqueeze(-2) + (
+                feature_arg if weight_arg is None else functional.linear(feature_arg, weight_arg)
+            )
             x = x + (projection_arg[positions, refs_arg].sum(1) if projection_arg.ndim == 3 else
                 projection_arg[torch.arange(projection_arg.shape[0], device=self.device)[:, None, None], positions, refs_arg].sum(-2))
             return self.actor[1:](x).squeeze(-1)
@@ -567,9 +738,9 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                 encode_history=lambda rows, suffix: self._encode_history_calculate(rows, suffix, self._encode_owned_frame))
 
         def _learning_serial(self, window: Any, frames: Any, tokens: Any, suffix: int) -> tuple[Any, Any]:
-            rows = list(range(len(frames))) if model.model_id != "mlp" else [0]
+            rows = [0] if current_frame_mlp else list(range(len(frames)))
             context, cards = self._encode_history_calculate(rows,min(suffix,len(rows)),
-                lambda index: self._encode_frame_operands(frames[-1] if model.model_id == "mlp" else frames[index],lambda name: window.operands[name][index][:window.event_lengths[index]] if name.startswith("interval_") else window.operands[name][index]))
+                lambda index: self._encode_frame_operands(frames[-1] if current_frame_mlp else frames[index],lambda name: window.operands[name][index][:window.event_lengths[index]] if name.startswith("interval_") else window.operands[name][index]))
             logs, _ = self.distribution(context,cards,tokens,_operands=window.operands)
             value = self.value(context)
             if not torch.isfinite(value):
@@ -590,11 +761,19 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             return self._encode_frame_operands(None,raw,batch_lengths=lengths)
 
         def _learning_forward(self, window: Any, lengths: list[int], suffix_length: int,
-                              *, shared: bool = False) -> tuple[Any, Any]:
+                              *, shared: bool = False, _packed_hpo_mlp: bool = False) -> tuple[Any, Any]:
             """Admitted immutable learning window; no inference cache or authority."""
+            if window_size is not None:
+                raise ContractError("finite-window learning requires admitted predecessor indices")
             batch = len(lengths)
             if model.model_id == "mlp":
-                context, cards = self._learning_frames(window, list(range(batch)))
+                if batch == len(window.event_lengths) == window.frame_count:
+                    context, cards = self._encode_frame_operands(
+                        None, window.operands.__getitem__, batch_lengths=window.event_lengths,
+                        _packed_hpo_mlp=_packed_hpo_mlp,
+                    )
+                else:
+                    context, cards = self._learning_frames(window, list(range(batch)))
             elif shared:
                 encoded, all_cards = self._learning_frames(window, list(range(max(lengths))))
                 output, _ = self.encode_temporal(encoded)
@@ -616,11 +795,83 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                 output, _ = self.encode_temporal(encoded.reshape(batch,suffix_length,-1),past,prefix)
                 context = output[:,-1]
                 cards = all_cards.reshape(batch,suffix_length,18,-1)[:,-1]
-            return self._learning_heads(window.operands,context,cards)
+            return self._learning_heads(window.operands, context, cards, _packed_hpo_mlp=_packed_hpo_mlp)
+
+        def _learning_finite_window(self, window: Any, history_indices: tuple[tuple[int, ...], ...],
+                                    pack_frames: Any, *, _packed_hpo_mlp: bool = False) -> tuple[Any, Any]:
+            encoded, cards = [], []
+            packed_indices: dict[int, int] = {}
+            staged = len(window.staging.suffix_chunks) > 1
+            endpoints_by_frame: dict[int, list[int]] = {}
+            if staged:
+                for ordinal, history in enumerate(history_indices):
+                    endpoints_by_frame.setdefault(history[-1], []).append(ordinal)
+            actor_order = [0] * len(history_indices) if staged else []
+            gathered = 0
+            for frame_indices in window.staging.suffix_chunks:
+                group = pack_frames(frame_indices)
+                projected, actor_cards = self._encode_frame_operands(
+                    None, group.operands.__getitem__, batch_lengths=group.event_lengths,
+                    _packed_hpo_mlp=_packed_hpo_mlp,
+                )
+                first = len(packed_indices)
+                packed_indices.update((index, first + i) for i, index in enumerate(frame_indices))
+                encoded.append(projected)
+                if staged:
+                    # Actor features are needed only for the current decision;
+                    # keep duplicates in their original endpoint order.
+                    selected = []
+                    for local, frame_index in enumerate(frame_indices):
+                        for ordinal in endpoints_by_frame.get(frame_index, ()):
+                            actor_order[ordinal] = gathered
+                            gathered += 1
+                            selected.append(local)
+                    if selected:
+                        indices = torch.tensor(selected, device=self.device)
+                        cards.append(actor_cards.index_select(0, indices))
+                else:
+                    cards.append(actor_cards)
+                del actor_cards
+                window.retained.append(group)
+                window.transfer_count += group.transfer_count
+            assert window_size is not None
+            current = [packed_indices[history[-1]] for history in history_indices]
+            projected = encoded[0] if len(encoded) == 1 else torch.cat(encoded)
+            actor_cards = cards[0] if len(cards) == 1 else torch.cat(cards)
+            del encoded, cards
+            if window_size == 1:
+                rows = torch.tensor(current, device=self.device)
+                current_rows = rows
+            else:
+                # Zero padding is supplied by entry 0, with all real rows
+                # shifted once in the CPU index plan. No GPU clamp or mask.
+                indices = [packed_indices[index] + 1 if index >= 0 else 0
+                           for history in history_indices for index in history]
+                if not staged:
+                    indices.extend(current)
+                bank = torch.tensor(indices, device=self.device)
+                span = len(history_indices) * window_size
+                rows, current_rows = bank[:span], bank[span:]
+            if staged:
+                if actor_order != list(range(len(actor_order))):
+                    actor_cards = actor_cards.index_select(0, torch.tensor(actor_order, device=self.device))
+            else:
+                actor_cards = actor_cards.index_select(0, current_rows)
+            actor_operands = self._prepare_batched_actor(window.operands, actor_cards,
+                _packed_hpo_mlp=_packed_hpo_mlp, project_single_chunk=True)
+            if window_size > 1:
+                projected = functional.pad(projected, (0, 0, 1, 0))
+            inputs = projected.index_select(0, rows).view(len(history_indices), window_size, -1)
+            context = self._mix_temporal_window(inputs)
+            return self._learning_heads(window.operands, context, actor_cards,
+                                        _packed_hpo_mlp=_packed_hpo_mlp, actor_operands=actor_operands)
 
         def _learning_streamed(self,window: Any,lengths: list[int],suffix_length: int,
                                *,shared: bool=False, _pack_frames: Any = None) -> tuple[Any,Any]:
             from gf_models.structured_learning import pack_frames
+
+            if window_size is not None:
+                raise ContractError("finite-window learning requires admitted predecessor indices")
             batch=len(lengths)
             def stage(chunks: Any,retain: bool) -> tuple[dict[int,Any],dict[int,Any]]:
                 projected: dict[int,Any]={}
@@ -664,11 +915,12 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                 cards=torch.stack([actor_cards[row*length+length-1] for row in range(batch)])
             return self._learning_heads(window.operands,context,cards)
 
-        def _batched_logits(self, raw: Any, context: Any, cards: Any) -> Any:
+        def _prepare_batched_actor(self, raw: Any, cards: Any, *, _packed_hpo_mlp: bool = False,
+                                   project_single_chunk: bool = False) -> tuple[Any, Any, Any, Any]:
+            """Context-independent inputs for a single pass over the legal candidates."""
             first = self.actor[0]
             width = model.temporal.hidden_size
-            shared_context = functional.linear(context,first.weight[:,:width],first.bias)
-            features = self._candidate_feature_operands(lambda name: raw[name])
+            features = self._candidate_feature_operands(lambda name: raw[name], _packed_hpo_mlp=_packed_hpo_mlp)
             candidate_width = features.shape[-1]
             weights = first.weight[:,width+candidate_width:].reshape(first.out_features,
                 model.max_positions,d["card_actor"]).permute(1,0,2)
@@ -676,23 +928,62 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             projection = torch.cat((projection,torch.zeros_like(projection[:,:,:1])),2)
             positions = torch.arange(model.max_positions,device=self.device)[None]
             numeric_weights = first.weight[:,width:width+candidate_width]
+            if project_single_chunk and features.shape[1] <= runtime_binding.candidate_chunk:
+                features = functional.linear(features, numeric_weights)
+                numeric_weights = None
+            return features, projection, numeric_weights, positions
+
+        def _batched_logits(self, raw: Any, context: Any, cards: Any, *, _packed_hpo_mlp: bool = False,
+                            actor_operands: tuple[Any, Any, Any, Any] | None = None) -> Any:
+            first = self.actor[0]
+            width = model.temporal.hidden_size
+            shared_context = functional.linear(context,first.weight[:,:width],first.bias)
+            if actor_operands is None:
+                actor_operands = self._prepare_batched_actor(raw, cards, _packed_hpo_mlp=_packed_hpo_mlp)
+            features, projection, numeric_weights, positions = actor_operands
+            chunk_size = runtime_binding.candidate_chunk
+            candidate_count = features.shape[1]
+            checkpoint_chunks = torch.is_grad_enabled() and (
+                not _packed_hpo_mlp or candidate_count > chunk_size
+            )
             logits = []
-            for start in range(0,features.shape[1],runtime_binding.candidate_chunk):
-                end = min(features.shape[1],start+runtime_binding.candidate_chunk)
+            for start in range(0, candidate_count, chunk_size):
+                end = min(candidate_count, start + chunk_size)
                 args = (shared_context,projection,features[:,start:end],raw["references"][:,start:end],numeric_weights,positions)
-                if torch.is_grad_enabled():
+                if checkpoint_chunks:
                     from torch.utils.checkpoint import checkpoint as recompute
                     logits.append(recompute(self._candidate_chunk_calculate,*args,use_reentrant=False))
                 else:
                     logits.append(self._candidate_chunk_calculate(*args))
             return torch.cat(logits,1)
 
-        def _learning_heads(self,raw: Any,context: Any,cards: Any) -> tuple[Any,Any]:
-            scores = self._batched_logits(raw, context, cards).masked_fill(~raw["mask"],-torch.inf)
+        def _learning_heads(self, raw: Any, context: Any, cards: Any, *,
+                            _packed_hpo_mlp: bool = False,
+                            actor_operands: tuple[Any, Any, Any, Any] | None = None) -> tuple[Any, Any]:
+            values = self.value(context) if actor_operands is not None else None
+            scores = self._batched_logits(raw, context, cards, _packed_hpo_mlp=_packed_hpo_mlp,
+                                          actor_operands=actor_operands)
+            if parallel:
+                absent = ~raw["mask"]
+                scores = scores.masked_fill(absent, -torch.inf)
+                # The range check avoids both a variable-size gather and
+                # isfinite's dense floating-point absolute-value temporary.
+                actor_ok = scores.lt(torch.inf).logical_and_(scores.gt(-torch.inf)).logical_or_(absent).all()
+                del absent
+                if values is None:
+                    values = self.value(context)
+                critic_ok = torch.isfinite(values).all()
+                if not (actor_ok & critic_ok).item():
+                    if not actor_ok.item():
+                        raise ContractError("nonfinite actor output")
+                    raise ContractError("nonfinite critic output")
+                return scores.log_softmax(-1), values
+            scores = scores.masked_fill(~raw["mask"], -torch.inf)
             if not torch.isfinite(scores[raw["mask"]]).all():
                 raise ContractError("nonfinite actor output")
             logs = scores.log_softmax(-1)
-            values = self.value(context)
+            if values is None:
+                values = self.value(context)
             if not torch.isfinite(values).all():
                 raise ContractError("nonfinite critic output")
             return logs,values
@@ -705,11 +996,14 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             effective_chunk = (len(tokens.kinds) if dense else runtime_binding.candidate_chunk
                                if chunk_size is None else chunk_size)
             effective_binding = replace(runtime_binding, candidate_chunk=effective_chunk)
-            resource_estimate(model, effective_binding, decisions=len(frames),
-                              interval_events=max(len(frame.interval_numerics) for frame in frames),
+            admitted_frames = frames if window_size is None else frames[-window_size:]
+            admitted_suffix = (len(frames) if suffix_length is None else suffix_length
+                               ) if window_size is None else len(admitted_frames)
+            resource_estimate(model, effective_binding, decisions=len(admitted_frames),
+                              interval_events=max(len(frame.interval_numerics) for frame in admitted_frames),
                               candidates=len(tokens.kinds),
-                              suffix_decisions=(len(frames) if suffix_length is None else suffix_length)
-                              if torch.is_grad_enabled() else 1, **layout_options)
+                              suffix_decisions=admitted_suffix if torch.is_grad_enabled() else 1,
+                              **layout_options)
             context, cards = encode_history(frames, suffix_length)
             logprob, entropy = self.distribution(context, cards, tokens, mask, dense=dense, chunk_size=chunk_size)
             value = self.value(context)
@@ -751,7 +1045,8 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                                  model.heads if name.startswith(("actor", "critic")) else model.temporal)
                     gain = 5 / 3 if component.activation == "tanh" else math.sqrt(2)
                 nn.init.orthogonal_(module.weight, gain)
-                nn.init.zeros_(module.bias)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
         actual_shapes = {name: tuple(parameter.shape) for name, parameter in network.named_parameters()}
         if actual_shapes != parameter_shapes(model, layout=layout):
             raise ContractError("preallocation parameter shape proof mismatch")

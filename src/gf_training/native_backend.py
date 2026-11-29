@@ -320,8 +320,17 @@ def recorded_card_instance_preprocessing(value: Json, *, binding: Json) -> None:
 
 
 def require_native_defense_v3(build: Json, action_contract: Any) -> None:
-    from gf_common.card_instance import DEFENSE_V3_PROFILE, CardInstanceContract
+    from gf_common.card_instance import (
+        DEFENSE_V3_SHARED_SERVER_PROFILE,
+        DEFENSE_V3_STORAGE_PROFILE,
+        CardInstanceContract,
+    )
 
-    if (type(action_contract) is CardInstanceContract and action_contract.requires_direct_defense
-            and build.get('card_instance_defense_v3') != DEFENSE_V3_PROFILE):
-        raise ContractError('Simulator v3 defense profile requires a matching native runtime wheel')
+    if type(action_contract) is CardInstanceContract and action_contract.requires_direct_defense:
+        profile = action_contract.profile_id
+        capability = {
+            DEFENSE_V3_STORAGE_PROFILE: 'card_instance_defense_v3_storage',
+            DEFENSE_V3_SHARED_SERVER_PROFILE: 'card_instance_defense_v3_shared_server',
+        }.get(profile, 'card_instance_defense_v3')
+        if build.get(capability) != profile:
+            raise ContractError('Simulator v3 defense profile requires a matching native runtime wheel')

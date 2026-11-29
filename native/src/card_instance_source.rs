@@ -52,7 +52,6 @@ pub(super) fn manifest(
     )?;
     for (key, expected) in [
         ("input_recipe", "participant-structured-v2"),
-        ("model_version", if role.hpo() { "4" } else { "3" }),
         ("candidate_codec", "candidate-columns-v2"),
     ] {
         require(
@@ -81,6 +80,10 @@ pub(super) fn manifest(
     )?;
     let (parent_root, state) = parent
         .ok_or_else(|| Error::contract("corrected PPO Source requires its original parent"))?;
+    require(
+        field(m, "model_version")? == if role.hpo() { field(state, "model_version")? } else { "3" },
+        "corrected collection model version differs from parent",
+    )?;
     require(
         (role.final64() || cfg == state.require("effective_config")?)
             && m.require("action_contract")? == state.require("action_contract")?
@@ -495,7 +498,8 @@ fn retained_registry(m: &Value, actions: &Value, b: &Arc<Budget>, c: &Control) -
                 actual == *label
                     && raw.require("policy_options")? == options
                     && options.require("model")?.require("model_id")?
-                        == binding.require("model_id")?,
+                        == binding.require("model_id")?
+                    && (!hpo || tree || options.require("version")? == m.require("model_version")?),
                 "original typed learned registry mismatch",
             )?;
             if tree {

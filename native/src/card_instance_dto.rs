@@ -19,7 +19,7 @@ pub(crate) fn embedded_pins() -> &'static Value {
     PIN.get_or_init(|| serde_json::from_slice(PINS).expect("built-in validation contract"))
 }
 
-pub(crate) fn defense_v3_release() -> &'static Value {
+fn defense_v3_release() -> &'static Value {
     static RELEASE: OnceLock<Value> = OnceLock::new();
     RELEASE.get_or_init(|| {
         serde_json::from_slice(include_bytes!("../assets/card-instance-defense-v3-release.json"))
@@ -27,9 +27,27 @@ pub(crate) fn defense_v3_release() -> &'static Value {
     })
 }
 
-pub(crate) const DEFENSE_V3_PROFILE: &str = "card-instance-simulator-v3-shared-20261127-defense";
+fn defense_v3_storage_release() -> &'static Value {
+    static RELEASE: OnceLock<Value> = OnceLock::new();
+    RELEASE.get_or_init(|| {
+        serde_json::from_slice(include_bytes!("../assets/card-instance-defense-v3-storage-release.json"))
+            .expect("built-in Simulator v3 storage release pins")
+    })
+}
 
-pub(crate) fn defense_v3_card_instance_contract() -> &'static Value {
+fn defense_v3_shared_server_release() -> &'static Value {
+    static RELEASE: OnceLock<Value> = OnceLock::new();
+    RELEASE.get_or_init(|| {
+        serde_json::from_slice(include_bytes!("../assets/card-instance-defense-v3-shared-server-release.json"))
+            .expect("built-in Simulator shared TestServer release pins")
+    })
+}
+
+pub(crate) const DEFENSE_V3_PROFILE: &str = "card-instance-simulator-v3-shared-20261127-defense";
+pub(crate) const DEFENSE_V3_STORAGE_PROFILE: &str = "card-instance-simulator-v3-shared-20261129-storage";
+pub(crate) const DEFENSE_V3_SHARED_SERVER_PROFILE: &str = "card-instance-simulator-v3-shared-20261129-single-server";
+
+fn defense_v3_card_instance_contract() -> &'static Value {
     static CONTRACT: OnceLock<Value> = OnceLock::new();
     CONTRACT.get_or_init(|| {
         let mut contract = embedded_pins()["action_contract"].clone();
@@ -48,18 +66,56 @@ pub(crate) fn defense_v3_card_instance_contract() -> &'static Value {
     })
 }
 
+fn defense_v3_storage_card_instance_contract() -> &'static Value {
+    static CONTRACT: OnceLock<Value> = OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        let mut contract = defense_v3_card_instance_contract().clone();
+        contract["profile_id"] = json::text(DEFENSE_V3_STORAGE_PROFILE);
+        contract["simulator_revision"] = json::text("22053632b9c5f051a2c6c14408b15190d2e7a60d");
+        contract["spec_inventory_sha256"] =
+            defense_v3_storage_release()["spec_inventory_sha256"].clone();
+        contract
+    })
+}
+
+fn defense_v3_shared_server_card_instance_contract() -> &'static Value {
+    static CONTRACT: OnceLock<Value> = OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        let mut contract = defense_v3_card_instance_contract().clone();
+        let release = defense_v3_shared_server_release();
+        contract["profile_id"] = json::text(DEFENSE_V3_SHARED_SERVER_PROFILE);
+        contract["simulator_revision"] = release["simulator_revision"].clone();
+        contract["spec_inventory_sha256"] = release["spec_inventory_sha256"].clone();
+        contract
+    })
+}
+
 /// Raw Simulator wire identity, independent of the shared numerical layout.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum WireProfile {
     #[default]
     V2,
     DefenseV3,
+    DefenseV3Storage,
+    DefenseV3SharedServer,
 }
 
 impl WireProfile {
-    pub(crate) fn expected(contract: &Value) -> Result<Self> {
+    pub(crate) fn from_v3_contract(contract: &Value) -> Option<Self> {
         if contract == defense_v3_card_instance_contract() {
-            Ok(Self::DefenseV3)
+            Some(Self::DefenseV3)
+        } else if contract == defense_v3_storage_card_instance_contract() {
+            Some(Self::DefenseV3Storage)
+        } else if contract == defense_v3_shared_server_card_instance_contract() {
+            Some(Self::DefenseV3SharedServer)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn expected(contract: &Value) -> Result<Self> {
+        if let Some(profile) = Self::from_v3_contract(contract) {
+            Ok(profile)
         } else if contract == &embedded_pins()["action_contract"] {
             Ok(Self::V2)
         } else {
@@ -67,10 +123,34 @@ impl WireProfile {
         }
     }
 
+    pub(crate) fn is_v3(self) -> bool {
+        self != Self::V2
+    }
+
+    pub(crate) fn v3_release(self) -> Option<&'static Value> {
+        match self {
+            Self::V2 => None,
+            Self::DefenseV3 => Some(defense_v3_release()),
+            Self::DefenseV3Storage => Some(defense_v3_storage_release()),
+            Self::DefenseV3SharedServer => Some(defense_v3_shared_server_release()),
+        }
+    }
+
+    pub(crate) fn v3_native_capability(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::V2 => None,
+            Self::DefenseV3 => Some(("card_instance_defense_v3", DEFENSE_V3_PROFILE)),
+            Self::DefenseV3Storage => Some(("card_instance_defense_v3_storage", DEFENSE_V3_STORAGE_PROFILE)),
+            Self::DefenseV3SharedServer => Some(("card_instance_defense_v3_shared_server", DEFENSE_V3_SHARED_SERVER_PROFILE)),
+        }
+    }
+
     pub(crate) fn frame_contract(self) -> &'static Value {
         match self {
             Self::V2 => &embedded_pins()["action_contract"],
             Self::DefenseV3 => defense_v3_card_instance_contract(),
+            Self::DefenseV3Storage => defense_v3_storage_card_instance_contract(),
+            Self::DefenseV3SharedServer => defense_v3_shared_server_card_instance_contract(),
         }
     }
 
@@ -85,16 +165,24 @@ impl WireProfile {
     pub(crate) fn event_schema(self) -> &'static str {
         match self {
             Self::V2 => "2",
-            Self::DefenseV3 => "3",
+            Self::DefenseV3 | Self::DefenseV3Storage | Self::DefenseV3SharedServer => "3",
         }
     }
 
     pub(crate) fn rule_signature(self) -> &'static Value {
         static DEFENSE_V3_RULE_SIGNATURE: OnceLock<Value> = OnceLock::new();
+        static DEFENSE_V3_STORAGE_RULE_SIGNATURE: OnceLock<Value> = OnceLock::new();
+        static DEFENSE_V3_SHARED_SERVER_RULE_SIGNATURE: OnceLock<Value> = OnceLock::new();
         match self {
             Self::V2 => &embedded_pins()["rule_signature"],
             Self::DefenseV3 => DEFENSE_V3_RULE_SIGNATURE.get_or_init(|| {
                 json::text("be963cce45e25982ecd0512ebd91fc7dba26c38b44bd66f726813ab88b8b28a2")
+            }),
+            Self::DefenseV3Storage => DEFENSE_V3_STORAGE_RULE_SIGNATURE.get_or_init(|| {
+                json::text("3035438496a63bec496f925f196b0920d9b960d4548845bd82d8e076a1ecbdbe")
+            }),
+            Self::DefenseV3SharedServer => DEFENSE_V3_SHARED_SERVER_RULE_SIGNATURE.get_or_init(|| {
+                json::text("4caf055ca0fa5355a9daa6aac19d264a03841061e9b75ba14b52e42d21605c64")
             }),
         }
     }
@@ -599,7 +687,7 @@ pub(crate) fn hints_for_profile(
         hint_entries(v.require(name)?, own, control)?;
     }
     let groups = v.require("candidate_groups")?.object()?;
-    if profile == WireProfile::DefenseV3 {
+    if profile.is_v3() {
         require(
             groups.contains_key("defense:direct") == (v["required_choice"] == "defense"),
             "direct defense group differs from required choice",
@@ -612,7 +700,7 @@ pub(crate) fn hints_for_profile(
             group_cards.is_subset(&usable),
             "group is not usable-card subset",
         )?;
-        if profile == WireProfile::DefenseV3 && name == "defense:direct" {
+        if profile.is_v3() && name == "defense:direct" {
             require(
                 v["usable_cards"]
                     .array()?
@@ -940,7 +1028,7 @@ pub(crate) fn columns(
         false,
         budget,
         control,
-        ColumnContext::Corrected,
+        ColumnContext::Qualified(WireProfile::V2),
     )
 }
 
@@ -1008,7 +1096,7 @@ pub(crate) fn event_for_profile(
         "corrected event requires explicit recipe",
     )?;
     let tag = value.require("type")?.string()?;
-    if profile == WireProfile::DefenseV3
+    if profile.is_v3()
         && ["attack_declared", "attack_missed"].contains(&tag)
         && value.get("attacker").is_none()
     {
@@ -1101,7 +1189,7 @@ pub(crate) fn diagnostic_header_envelope(
     let refresh = value.require("model_id")?.string()? == "heuristic_refresh";
     let tree = value.require("model_version")?.string()? == "3"
         && value.require("model_id")?.string()? == "lightgbm";
-    let neural = ["3", "4"].contains(&value.require("model_version")?.string()?) && !tree;
+    let neural = ["3", "4", "5"].contains(&value.require("model_version")?.string()?) && !tree;
     value.closed(
         &[
             "kind",
@@ -1244,6 +1332,11 @@ pub(crate) fn diagnostic_header_envelope(
             &[],
         )?;
         is(recorded, "input_contract", "retained-external-inference-v1")?;
+        if value["model_version"] == "5" {
+            let options = recorded.require("policy_options")?;
+            is(options, "version", "5")?;
+            is(options.require("model")?, "version", "5")?;
+        }
         require(
             expected.neural == Some(recorded) && expected.tree.is_none(),
             "J6 expected neural declaration mismatch",
@@ -2208,14 +2301,14 @@ pub(crate) fn runtime_receipt(
     )?;
     let expected = value.require("action_contract")?;
     let profile = WireProfile::expected(expected)?;
-    let v3 = profile == WireProfile::DefenseV3;
+    let v3 = profile.is_v3();
     let schema = if v3 { 2 } else { 1 };
     value.require("schema_version")?.integer(schema, schema)?;
     contract(expected, profile.frame_contract())?;
     let build = value.require("build")?;
     let parsed;
-    if v3 {
-        require(build == defense_v3_release(), "runtime approved v3 release mismatch")?;
+    if let Some(release) = profile.v3_release() {
+        require(build == release, "runtime approved v3 release mismatch")?;
     } else {
         parsed = pins(budget, control)?;
         build.closed(
@@ -2315,9 +2408,9 @@ pub(crate) fn header6(value: &Value, budget: &Arc<Budget>, control: &Control) ->
             "J6 Tree3 actual window mismatch",
         )?;
         crate::structured_controls::tree3::settings(safe, actions, budget, control)?
-    } else if ["3", "4"].contains(&value.require("model_version")?.string()?) {
+    } else if ["3", "4", "5"].contains(&value.require("model_version")?.string()?) {
         let raw = value.require("neural")?;
-        let hpo = value.require("model_version")?.string()? == "4";
+        let hpo = matches!(value.require("model_version")?.string()?, "4" | "5");
         let label = if hpo {
             crate::structured_controls::hpo::neural_metadata(raw, actions, budget, control)?
         } else {
@@ -2422,32 +2515,48 @@ mod full_validation_tests {
     fn defense_v3_journal6_header_binds_rule_signature_catalog_and_release() {
         let (b, c) = owners();
         let all = fixture(include_bytes!("../tests/fixtures/card_instance_journal6_rules_v2.json"), &b, &c);
-        let mut header = all.root["journals"][0]["rows"][0].clone();
-        let legacy = header.clone();
-        let profile = WireProfile::DefenseV3;
-        let served = defense_v3_release();
-        let action = profile.frame_contract();
-        let receipt = &mut header["runtime_evidence"];
-        receipt["schema_version"] = json::integer(2);
-        receipt["action_contract"] = action.clone();
-        receipt["build"] = served.clone();
-        receipt["source"]["dirty"] = Value::Bool(false);
-        receipt["source"]["revision"] = action["simulator_revision"].clone();
-        receipt["source"]["spec_files"] = served["spec_files"].clone();
-        receipt["source"]["change_files"] = served["change_files"].clone();
-        receipt["binary"]["sha256"] = served["binary_sha256"].clone();
-        receipt["executed"]["sha256"] = served["binary_sha256"].clone();
-        header["catalog"] = profile.catalog_metadata();
-        header["action_contract"] = action.clone();
-        header["actions"]["action_contract"] = action.clone();
-        header["action_config_hash"] = json::text(&digest(&header["actions"], &b, &c).unwrap());
-        header["rule_signature"] = profile.rule_signature().clone();
+        let legacy = &all.root["journals"][0]["rows"][0];
+        let make_header = |profile: WireProfile| {
+            let mut header = legacy.clone();
+            let served = profile.v3_release().unwrap();
+            let action = profile.frame_contract();
+            let receipt = &mut header["runtime_evidence"];
+            receipt["schema_version"] = json::integer(2);
+            receipt["action_contract"] = action.clone();
+            receipt["build"] = served.clone();
+            receipt["source"]["dirty"] = Value::Bool(false);
+            receipt["source"]["revision"] = action["simulator_revision"].clone();
+            receipt["source"]["spec_files"] = served["spec_files"].clone();
+            receipt["source"]["change_files"] = served["change_files"].clone();
+            receipt["binary"]["sha256"] = served["binary_sha256"].clone();
+            receipt["executed"]["sha256"] = served["binary_sha256"].clone();
+            header["catalog"] = profile.catalog_metadata();
+            header["action_contract"] = action.clone();
+            header["actions"]["action_contract"] = action.clone();
+            header["action_config_hash"] = json::text(&digest(&header["actions"], &b, &c).unwrap());
+            header["rule_signature"] = profile.rule_signature().clone();
+            header
+        };
+        let header = make_header(WireProfile::DefenseV3);
+        let storage = make_header(WireProfile::DefenseV3Storage);
         header6(&header, &b, &c).unwrap();
-        header6(&legacy, &b, &c).unwrap();
+        header6(&storage, &b, &c).unwrap();
+        header6(legacy, &b, &c).unwrap();
         for key in ["rule_signature", "catalog", "runtime_evidence", "action_contract"] {
             let mut mixed = header.clone();
             mixed[key] = legacy[key].clone();
             assert!(header6(&mixed, &b, &c).is_err(), "{key}");
+        }
+        assert_eq!(header["catalog"], storage["catalog"]);
+        for key in ["rule_signature", "runtime_evidence", "action_contract"] {
+            let mut mixed = storage.clone();
+            mixed[key] = header[key].clone();
+            assert!(header6(&mixed, &b, &c).is_err(), "{key}");
+        }
+        for key in ["build", "binary", "source", "executed"] {
+            let mut mixed = storage["runtime_evidence"].clone();
+            mixed[key] = header["runtime_evidence"][key].clone();
+            assert!(runtime_receipt(&mixed, &b, &c).is_err(), "{key}");
         }
     }
 

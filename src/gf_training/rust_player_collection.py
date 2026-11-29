@@ -22,6 +22,7 @@ from gf_common.hpo_storage import (
 from gf_common.rust_player import LEARNED_POLICY_KINDS, SEQUENCE_MODEL_KINDS, deadline_seconds
 from gf_common.rust_ppo_source import source_encoder, source_mode
 from gf_common.schedule import serialize_schedule
+from gf_models.structured_config import temporal_window_size
 from gf_models.structured_runtime import WorkerCaps, own_game_worker_settings_v3
 from gf_simulator_client.card_instance_runtime import CardInstanceRuntimeEvidence
 from gf_simulator_client.rust_player import RustPlayerRuntime
@@ -217,6 +218,8 @@ class RustPlayerCollector:
                                 "max_candidates": policy.binding.max_candidates,
                                 "max_positions": policy.model.max_positions,
                                 "aggregate_window": policy.model.event.aggregate_window})
+                        if policy.model.version == "5":
+                            native["model_version"] = "5"
                         journal["neural"] = inputs["policies"][label]
                     elif binding.model_id == "heuristic_refresh":
                         native["attack_threshold"] = binding.policy_options["attack_threshold"]
@@ -275,14 +278,12 @@ class RustPlayerCollector:
         return result
 
     def _uses_native_journal(self, plan: Any) -> bool:
-        from gf_common.card_instance import DEFENSE_V3_PROFILE, SACRIFICE_PROFILE
-
         games = sum(len(group.episodes) for group in plan.groups)
         return (
             self.registry.hpo
             and self.mode is not None
             and self.registry.state["model_id"] == "mlp"
-            and self.config.actions.action_contract.profile_id in (SACRIFICE_PROFILE, DEFENSE_V3_PROFILE)
+            and self.config.actions.action_contract.protects_sacrifice_artifacts
             and 0 < games <= self.declaration["game_concurrency"]
             and all(binding.model_id in ("mlp", "random", "heuristic", "heuristic_refresh")
                     for binding in plan.bindings.values())
@@ -326,12 +327,17 @@ class RustPlayerCollector:
             major, minor = mount.device.split(":")
             durable_mount = Path(mount.mount_point), os.makedev(int(major), int(minor))
         checkpoints: dict[str, None] = {}
-        for binding in plan.bindings.values():
+        sequence_labels = set()
+        for label, binding in plan.bindings.items():
             if binding.model_id in LEARNED_POLICY_KINDS:
-                published = self.registry.publish(int(Path(binding.policy_options["checkpoint"]).name),
-                                                  deadline=plan.execution_deadline)
+                generation = int(Path(binding.policy_options["checkpoint"]).name)
+                published = self.registry.publish(generation, deadline=plan.execution_deadline)
                 checkpoints[published["checkpoint"]] = None
-        sequence_seats = (sum(plan.bindings[label].model_id in SEQUENCE_MODEL_KINDS
+                if self.registry.service.sequence_enabled and (
+                        binding.model_id in SEQUENCE_MODEL_KINDS
+                        or temporal_window_size(self.registry.policies[generation].model) is not None):
+                    sequence_labels.add(label)
+        sequence_seats = (sum(label in sequence_labels
             for group in plan.groups for episode in group.episodes for label in episode.policies)
             if self.registry.service.sequence_enabled else None)
         self.registry.service.bind_collection(tuple(checkpoints),
@@ -489,7 +495,9 @@ class RustPlayerCollector:
                 "schedule": serialize_schedule(plan.groups, 4), "schedule_schema_version": 4,
                 "files": sorted(files, key=lambda row: row["path"]), "policies": list(plan.bindings),
                 "journal_schema_version": 6, "derived_schema_version": 6, "participant_protocol_version": 3,
-                "candidate_codec": "candidate-columns-v2", "model_version": "4" if self.registry.hpo else "3",
+                "candidate_codec": "candidate-columns-v2", "model_version": (
+                    self.registry.state["model_version"] if self.registry.hpo else "3"
+                ),
                 "input_recipe": layout.input_recipe, "token_signature": signature(128, layout=layout),
                 "source_eligibility": "not-authorized-by-collection-metadata",
                 "policy_bindings": {label: asdict(binding) for label, binding in plan.bindings.items()},
@@ -516,6 +524,12 @@ class RustPlayerCollector:
                             or fact['decisions'] > row['decisions']):
                         raise ContractError("committed training evidence differs from planned game/report")
                 manifest.update(schema_version=13 if self.registry.hpo else 12, training_episodes=training_facts)
+            if getattr(self.config.server, "shared_max_active_games", None) is not None:
+                from gf_training.card_instance_collection_source import (
+                    validate_shared_testserver_collection,
+                )
+
+                validate_shared_testserver_collection(manifest)
             validate_record_shape(manifest, "collection", hpo=self.registry.hpo)
             manifest_sha, _ = store("manifest.json", manifest)
             capture_sha, retirement_sha = digest(capture), digest(retirement)

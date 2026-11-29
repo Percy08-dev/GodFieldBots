@@ -12,6 +12,7 @@ torch = pytest.importorskip("torch")
 
 from gf_common.domain import ContractError, canonical
 from gf_models.arrays import atomic_json, sha256
+from gf_models.hpo_config import model_defaults_v5
 from gf_models.sharded_arrays import read_bundle, read_json, write_bundle
 from gf_models.structured_artifacts import (
     inspect_game_inference_v3,
@@ -19,10 +20,12 @@ from gf_models.structured_artifacts import (
     load_game_inference_v4,
 )
 from gf_models.structured_binding import inference_model, safe_options_game_v3, safe_options_game_v4
+from gf_models.structured_config import InferenceBindingV2
 from gf_models.structured_sealed import SealedScan, inspect_retained_game_inference_v4
 from gf_training.hpo_artifacts import read_resume
 from gf_training.hpo_config import HPOTrainingConfig
-from tests.test_card_instance_learning import ACTIONS, RULES
+from gf_training.hpo_numeric import HpoLearner
+from tests.test_card_instance_learning import ACTIONS, RESUME, RULES
 from tests.test_hpo_numeric import learner_for, rollout_for
 from tests.test_structured_learning import assert_same_learners
 
@@ -40,6 +43,41 @@ def inference_args(learner, receipt):
     return {"expected_digest": receipt["inference_digest"], "model": learner.model,
         "binding": learner.binding, "action_config_hash": learner.action_config_hash,
         "action_contract": ACTIONS.action_contract, "rules": RULES}
+
+
+@pytest.mark.parametrize("width", (1, 8))
+def test_model5_checkpoint_restores_adam_and_the_next_update(tmp_path, width):
+    model = model_defaults_v5()
+    model = replace(model, temporal=replace(model.temporal, window_size=width))
+    training = replace(HPOTrainingConfig(), epochs=1, minibatch_size=4)
+    binding = InferenceBindingV2(max_candidates=64, candidate_chunk=2)
+    learner = HpoLearner(model, training, 17, binding, RESUME, actions=ACTIONS, rules=RULES)
+    learner.update(rollout_for(learner, count=4))
+    directory = tmp_path / "model5"
+    receipt = learner.save(directory, shard_bytes=16 * 1024**2, save_budget_bytes=1024**3)
+    manifest = read_json(directory / "inference.json")
+    assert manifest["model"]["version"] == "5"
+    assert manifest["model"]["temporal"]["kind"] == "parallel-window-mlp"
+    assert manifest["model"]["temporal"]["window_size"] == width
+    actor, _ = load_game_inference_v4(directory, **inference_args(learner, receipt))
+    for name, value in learner.network.state_dict().items():
+        torch.testing.assert_close(value, actor.state_dict()[name], atol=0, rtol=0)
+    resumed = HpoLearner(model, training, 23, binding, RESUME, actions=ACTIONS, rules=RULES)
+    resumed.restore(directory)
+    assert_same_learners(learner, resumed)
+    next_rollout = rollout_for(learner, count=4)
+    learner.update(next_rollout)
+    resumed.update(next_rollout)
+    assert_same_learners(learner, resumed)
+    # Even a correctly rehashed legacy descriptor cannot be interpreted as
+    # the current Model5, including W1 where both have a finite shape.
+    manifest["model"]["temporal"]["kind"] = "joint-window-mlp"
+    legacy_manifest = directory / "inference.json"
+    atomic_json(legacy_manifest, manifest)
+    with pytest.raises(ContractError):
+        load_game_inference_v4(directory, **{
+            **inference_args(learner, receipt), "expected_digest": sha256(legacy_manifest),
+        })
 
 
 def test_inference5_is_architecture_only_with_independent_loader(tmp_path):

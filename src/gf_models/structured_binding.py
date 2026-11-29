@@ -63,11 +63,11 @@ class ConfiguredNeuralModelV4(ModelConfigV4):
     cuda_visible_devices: str | None = None
 
     def architecture(self, *, layout: StructuredLayout) -> ModelConfigV4:
-        from gf_models.hpo_config import model_config_v4
+        from gf_models.hpo_config import hpo_model_config
         fields = asdict(self)
         for key in ("checkpoint", "inference", "cuda_visible_devices"):
             del fields[key]
-        return model_config_v4(fields, layout=layout)
+        return hpo_model_config(fields, layout=layout)
 
 
 def model_defaults_v4(model_id: str = "mlp") -> ConfiguredNeuralModelV4:
@@ -77,9 +77,15 @@ def model_defaults_v4(model_id: str = "mlp") -> ConfiguredNeuralModelV4:
 
 
 def configured_model_v4(value: Json, *, layout: StructuredLayout) -> ConfiguredNeuralModelV4:
-    from gf_models.hpo_config import model_config_v4
+    if value.get("version") != "4":
+        raise ContractError("explicit configured Model4 required")
+    return configured_model_hpo(value, layout=layout)
+
+
+def configured_model_hpo(value: Json, *, layout: StructuredLayout) -> ConfiguredNeuralModelV4:
+    from gf_models.hpo_config import hpo_model_config
     closed(value, set(asdict(ConfiguredNeuralModelV4())))
-    pure = model_config_v4({key: item for key, item in value.items()
+    pure = hpo_model_config({key: item for key, item in value.items()
         if key not in ("checkpoint", "inference", "cuda_visible_devices")}, layout=layout)
     inference = InferenceBindingV2(**closed(value["inference"], set(asdict(InferenceBindingV2()))))
     checkpoint = value["checkpoint"]
@@ -397,7 +403,7 @@ def safe_options_game_v3(value: Any, *, actions: ActionConfigV3, rules: CardInst
 def inference_model(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4) -> Json:
     """Persist model4 architecture without caller-owned resource management."""
     raw = asdict(model)
-    if type(model) is ModelConfigV4:
+    if isinstance(model, ModelConfigV4):
         raw.pop("resources")
     return raw
 
@@ -410,11 +416,11 @@ def recorded_inference_model_v4(value: Json, *, layout: StructuredLayout) -> Mod
     """
     from dataclasses import replace
 
-    from gf_models.hpo_config import model_config_v4, model_defaults_v4
+    from gf_models.hpo_config import hpo_model_config, model_defaults_v4
     defaults = model_defaults_v4()
     closed(value, set(inference_model(defaults)))
     technical = replace(defaults.resources, max_parameters=100000000)
-    return model_config_v4({**value, "resources": asdict(technical)}, layout=layout)
+    return hpo_model_config({**value, "resources": asdict(technical)}, layout=layout)
 
 
 def _bind_network_input_v4(network: Any, *, action_contract: CardInstanceContract,
@@ -423,12 +429,12 @@ def _bind_network_input_v4(network: Any, *, action_contract: CardInstanceContrac
     context = (input_binding_game_v3(action_contract, rules) if _game else
         input_binding_v3(action_contract, rules, purpose, synthetic_capacity))
     if (_game and (purpose != "qualified_game" or synthetic_capacity is not False)
-            or type(network.config) is not ModelConfigV4 or network.config.max_positions > 18
+            or not isinstance(network.config, ModelConfigV4) or network.config.max_positions > 18
             or network.layout is not layout_for_contract(action_contract)
             or hasattr(network, "_structured_input_binding") or hasattr(network, "_structured_input_binding_v3")):
         raise ContractError("network4 requires its exact own-view model/layout")
-    from gf_models.hpo_config import validate_model_v4
-    validate_model_v4(network.config, layout=network.layout)
+    from gf_models.hpo_config import validate_hpo_model
+    validate_hpo_model(network.config, layout=network.layout)
     expected = _NetworkInputBindingV3(action_contract, context["rule_signature"], purpose,
         synthetic_capacity, _action_hash(action_config_hash))
     if hasattr(network, "_structured_input_binding_v4"):
@@ -442,8 +448,8 @@ def _bind_network_input_v4(network: Any, *, action_contract: CardInstanceContrac
 
 def execution_binding_v4(model: ModelConfigV4, inference: InferenceBindingV2, *, layout: StructuredLayout,
                           cuda_visible_devices: str | None = None) -> Json:
-    from gf_models.hpo_config import validate_model_v4
-    validate_model_v4(model, layout=layout)
+    from gf_models.hpo_config import validate_hpo_model
+    validate_hpo_model(model, layout=layout)
     if type(inference) is not InferenceBindingV2:
         raise ContractError("closed model4 inference binding required")
     return {"inference": asdict(inference), "resources": asdict(model.resources),
@@ -459,22 +465,31 @@ def policy_label_game_v4(model: ModelConfigV4, inference: InferenceBindingV2, ma
     identity = {"execution": execution_binding_v4(model, inference, layout=layout_for_contract(action_contract),
         cuda_visible_devices=cuda_visible_devices), **context,
         "action_config_hash": _action_hash(action_config_hash)}
-    return f"{model.model_id}-ppo-v4-{_action_hash(manifest_digest)}-{digest(identity)}"
+    return f"{model.model_id}-ppo-v{model.version}-{_action_hash(manifest_digest)}-{digest(identity)}"
 
 
 def safe_options_game_v4(value: Any, *, actions: ActionConfigV3, rules: CardInstanceRules) -> Json:
+    raw = safe_options_game_hpo(value, actions=actions, rules=rules)
+    if raw["version"] != "4":
+        raise ContractError("explicit Model4 options required")
+    return raw
+
+
+def safe_options_game_hpo(value: Any, *, actions: ActionConfigV3, rules: CardInstanceRules) -> Json:
     if type(actions) is not ActionConfigV3 or actions.max_sequence_length > 18:
         raise ContractError("game model4 requires exact real18 actions3")
     context = input_binding_game_v3(actions.action_contract, rules)
     raw = closed(value, {"version", "checkpoint", "expected_manifest_digest", "model", "inference",
         "cuda_visible_devices", "action_config_hash"} | set(context))
-    if (type(raw["version"]) is not str or raw["version"] != "4"
+    if (type(raw["version"]) is not str or raw["version"] not in ("4", "5")
             or type(raw["checkpoint"]) is not str or not raw["checkpoint"]
             or canonical({key: raw[key] for key in context}) != canonical(context)
             or raw["action_config_hash"] != digest(asdict(actions))):
         raise ContractError("invalid safe model4 input/action binding")
-    from gf_models.hpo_config import model_config_v4
-    model = model_config_v4(raw["model"], layout=layout_for_contract(actions.action_contract))
+    from gf_models.hpo_config import hpo_model_config
+    model = hpo_model_config(raw["model"], layout=layout_for_contract(actions.action_contract))
+    if raw["version"] != model.version:
+        raise ContractError("HPO policy options and model version differ")
     inference = InferenceBindingV2(**closed(raw["inference"], set(asdict(InferenceBindingV2()))))
     policy_label_game_v4(model, inference, raw["expected_manifest_digest"],
         action_contract=actions.action_contract, rules=rules, action_config_hash=raw["action_config_hash"],

@@ -470,18 +470,18 @@ resumeせず、新しいcampaign名で`fresh`を使用してください。過�
 
 ### 保存先の設定
 
-新規の[1,000更新の収束診断](../configs/hpo/mlp-256-convergence-1000.toml)は、
-固定版 Simulator v3 `997a0de` と、同じ revision の `defense:direct` を参照する
-Bot 候補生成を使います。
+新規の[1,000更新の収束診断](../configs/hpo/mlp-256-convergence-1000-v3-startup-v2.toml)は、
+Simulator `2205363` の対戦API V3と、起動スキーマv2のHTTPログ `errors` を使います。
+Bot候補生成はこのリビジョンの `defense:direct` を参照します。
 収束診断のTOML先頭に新しいIDの生成と `tools/rust_player_operation.py` の起動例を
-記載しています。確定済み成果物は `ppo-hpo/mlp-256-convergence-1000-defense-v3`
+記載しています。確定済み成果物は `ppo-hpo/mlp-256-convergence-1000-defense-v3-startup-v2`
 配下に保存します。
 `uv sync --locked --inexact --extra torch-cuda --extra hpo --extra shared-inference`
-で `.venv` に依存関係を揃え、統合版に対応したNativeホイールを同じ環境に
-インストールします。起動時は `uv run --no-sync` でその環境を使います。
-v3 対応 wheel は `runs/defense-v3-compat/wheels` にあります。
-以前の保存先と固定版は [Sacrifice 設定](../configs/hpo/mlp-256-convergence-1000-sacrifice.toml)
-で参照できます。 [v3 取り込みの検証](verification/simulator-v3-direct-defense.md)
+で依存関係を揃え、統合版に対応したNativeホイールを組み合わせます。この環境の新規ラン用
+Pythonは `/mnt/gf_data/simulator-releases/2205363/runtime/bin/python` です。
+[旧V3プリセット](../configs/hpo/mlp-256-convergence-1000.toml)で作成した実行を再開するときは、
+元のプリセットと記録されたNative環境を使います。旧V3のwheelは
+`runs/defense-v3-compat/wheels` にあります。[固定版の採用記録](adr/0088-simulator-v3-startup-v2-adoption.md)
 
 [版固定の256試合プローブ](../configs/hpo/mlp-256-update-budget-probe-dream.toml)と
 [プローブのテンプレート](../configs/hpo/mlp-256-update-budget-probe-dream-template.toml)は
@@ -549,6 +549,36 @@ G0と最新2個以上の再開状態、Pool・評価が参照中の推論重み�
 推論重みの最新保持数・使用決定数による周期保持は別の運用設定です。
 
 ## コマンド
+
+Model5 は `version = "5"` と `temporal.kind = "parallel-window-mlp"` を
+明示する Native HPO6 の構成です。実行レシピは `batched-torch-parallel-window-v1`。
+窓幅は1/4/8/16/32から選び、構成ごとに独立した study を作ります。モデルの
+記述子と窓幅は study 内で固定し、`training.*` を探索できます。
+旧 Model5 の部分設定、記述子、重み・Adam は読み込み時に拒否されます。
+`tools/model5_comparison_config.py` で出力した既定の固定試行に学習率軸を
+追加する場合、`[space]` の `parameters = []` を外し、次を追加します。
+
+```toml
+[[space.parameters]]
+path = "training.adam_learning_rate"
+kind = "categorical"
+choices = [0.0003, 0.00035]
+```
+
+外部 `--seed-settings` による Model5 の取り込みは未対応です。
+実機スモークと速度計測の範囲は [Model5 検証記録](verification/model5-parallel-base.md) を参照してください。
+
+### 単一共有TestServerでの学習収集
+
+Native HPO6の新規runでは、同じGameplay V3契約の
+[共有収集ベース](../configs/experiments/hpo-rust-mlp-shared-testserver-base.toml)を
+`base_experiment` に指定できます。Simulatorの固定版は `2e8435e` で、対応するNative wheelを使います。
+`training.collection_games` は収集総数、`operating.game_concurrency` はBotsの同時実行上限です。
+ベースの `server.shared_max_active_games` がサーバー側の上限となり、
+`server.shared_tokio_workers` はSimulator子プロセスだけに適用されます。
+共有収集はseedペアごとの論理scheduleとSourceを維持し、学習とは別の評価は既存のペア管理を使います。
+再開時は親runが記録した元のプリセットと実行版を使用してください。
+[設計と互換性](design/single-shared-testserver.md)
 
 環境の追加依存を整えた後、同じ環境の`gf-bots`を使います。
 `python -m gf_cli hpo`も同じ入口です。

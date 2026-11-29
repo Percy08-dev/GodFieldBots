@@ -3793,10 +3793,22 @@ fn build_info() -> Vec<(&'static str, &'static str)> {
         ("card_instance_pestle_mirage", player_runtime::PESTLE_MIRAGE_PROFILE),
         ("card_instance_sacrifice", player_runtime::SACRIFICE_PROFILE),
         ("card_instance_defense_v3", structured_journal::card_instance::DEFENSE_V3_PROFILE),
+        (
+            "card_instance_defense_v3_storage",
+            structured_journal::card_instance::DEFENSE_V3_STORAGE_PROFILE,
+        ),
+        (
+            "card_instance_defense_v3_shared_server",
+            structured_journal::card_instance::DEFENSE_V3_SHARED_SERVER_PROFILE,
+        ),
         ("card_instance_defense_priority", "owner-defense-priority-v2"),
         ("card_instance_refresh", "baseline1;options1;identity1"),
         ("card_instance_refresh_opponents", "mixed16-v1;ordinary1;hpo2"),
         ("card_instance_hpo", structured_controls::hpo::CAPABILITY),
+        (
+            "card_instance_hpo_model5_parallel_base",
+            structured_controls::hpo::MODEL5_PARALLEL_BASE_CAPABILITY,
+        ),
         (
             "card_instance_hpo_update_diagnostics",
             structured_controls::hpo::UPDATE_DIAGNOSTICS_CAPABILITY,

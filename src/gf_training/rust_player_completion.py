@@ -568,8 +568,8 @@ def _audit_source_device_plan(update: Json, *, loaded: Any, state: Json, source_
 
     from gf_common.rust_player import validate_local_admission, validate_operation
     from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as layout
+    from gf_models.learner_cuda import native_hpo_update_logical_bytes
     from gf_models.rust_player_device import CudaCheckpointProfile, bind_update_device_plan
-    from gf_models.structured_config import resource_estimate
     learner, serving = loaded.config.training.device, loaded.config.model.inference.device
     if learner == serving == 'cpu':
         bind_update_device_plan(update, operation_id='', learner_device=learner,
@@ -601,8 +601,8 @@ def _audit_source_device_plan(update: Json, *, loaded: Any, state: Json, source_
     binding = replace(loaded.config.model.inference, device=learner)
     profile = CudaCheckpointProfile(model, binding, layout=layout)
     hpo = getattr(loaded.config, 'hpo_spec', {}).get('schema_version') == 6
-    logical = (resource_estimate(model, binding,
-        suffix_decisions=loaded.config.hpo_spec['training_recipe']['tbptt_length'], layout=layout)['total_bytes']
+    logical = (native_hpo_update_logical_bytes(model, binding,
+        loaded.config.hpo_spec['training_recipe']['tbptt_length'], layout=layout)
         if hpo else min(model.resources.max_owned_bytes, binding.managed_budget_bytes))
     expected = {'logical_bytes': logical, 'host_fixed_bytes': profile.fixed_bytes,
         'learner_fixed_bytes': profile.fixed_bytes if learner != 'cpu' else 0,

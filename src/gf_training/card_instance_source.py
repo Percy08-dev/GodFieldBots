@@ -408,7 +408,10 @@ def _game_header(header: Json, manifest: Json, episode: Json, spec: Json,
             encoded = (canonical(raw['inference_manifest']) + '\n').encode()
             if hashlib.sha256(encoded).hexdigest() != safe['expected_manifest_digest']:
                 raise ContractError('HPO original neural manifest bytes/hash differ from generation identity')
-        if header['model_version'] != ('4' if model4 else '3') or label != header['policy'] or canonical(safe) != canonical(binding['policy_options']) or canonical(header.get('neural')) != canonical(raw):
+        versions = ('4', '5') if model4 else ('3',)
+        if (safe['version'] not in versions or header['model_version'] != safe['version']
+                or label != header['policy'] or canonical(safe) != canonical(binding['policy_options'])
+                or canonical(header.get('neural')) != canonical(raw)):
             raise ContractError('original neural metadata differs from frozen registry')
 
 

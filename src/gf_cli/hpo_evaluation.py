@@ -475,21 +475,24 @@ def prospective_evaluation_admission(loaded: LoadedHPOConfig,settings: Any=None)
     """Full-campaign guard only; direct bounded training does not create evaluation."""
     from gf_common.card_instance_rules import card_instance_rules
     from gf_common.domain import RuntimePolicyBinding
+    from gf_common.hpo_checkpoint_evaluation import checkpoint_evaluation_concurrency
     from gf_models.structured_binding import input_binding_game_v3
     from gf_models.structured_runtime import admit_hpo_game_workers
     config=loaded.config
     model=config.model if settings is None else settings.model
     actions: Any=loaded.base.config.actions
     base_model: Any=loaded.base.config.model
-    options={'version':'4','checkpoint':'/prospective-final-inference','expected_manifest_digest':'0'*64,
+    options={'version':model.version,'checkpoint':'/prospective-final-inference','expected_manifest_digest':'0'*64,
         'model':asdict(model),'inference':asdict(config.inference),
         'cuda_visible_devices':base_model.cuda_visible_devices,
         'action_config_hash':digest(asdict(actions)),**input_binding_game_v3(actions.action_contract,card_instance_rules())}
     op=config.operating
+    width = checkpoint_evaluation_concurrency(config.checkpoint_evaluation, op.game_concurrency)
     result=admit_hpo_game_workers(actions,(RuntimePolicyBinding(model.model_id,options),RuntimePolicyBinding('heuristic')),
-        rules=card_instance_rules(),game_concurrency=op.game_concurrency,global_cuda_bytes=op.managed_cuda_bytes,
+        rules=card_instance_rules(),game_concurrency=width,global_cuda_bytes=op.managed_cuda_bytes,
         max_workers=op.max_participant_workers)
-    return result|{'evaluation_runtime':evaluation_runtime(config),'scope':'planned fresh final-policy vs baseline; no evaluation authority'}
+    runtime = None if config.schema_version == 6 else evaluation_runtime(config)
+    return result|{'evaluation_runtime':runtime,'scope':'planned fresh final-policy vs baseline; no evaluation authority'}
 
 
 def inspect_training_parent(directory: Path, loaded: LoadedHPOConfig, settings: object, *,
@@ -646,7 +649,8 @@ def verify_saved_evaluation(directory: Path, loaded: LoadedHPOConfig, linkage: J
         observation._verifier_phase = 'owned'
     try:
         collection = _inspect_component_collection(owner, loaded.base.config.actions, 'validation', _game=True,
-            _game_role=hpo_evaluation_role(2 * len(linkage['game_seeds'])))
+            _game_role=hpo_evaluation_role(2 * len(linkage['game_seeds'])),
+            _summary_only=_pool is None and evaluation_runtime is None)
         manifest = collection.manifest
         check_evaluation_execution(manifest,evaluation_runtime)
         if canonical(manifest['linkage']) != canonical(linkage):
@@ -1289,6 +1293,8 @@ def _closed_legacy_checkpoint(store: Any, loaded: LoadedHPOConfig, campaign: Jso
 
 def _checkpoint_projection_config(base: LoadedConfig, loaded: LoadedHPOConfig, *,
                                   output: Path, evaluation_id: str, wall_seconds: float) -> LoadedConfig:
+    from gf_common.hpo_checkpoint_evaluation import checkpoint_evaluation_concurrency
+
     train_run = base.config.run
     wall = min(wall_seconds, train_run.wall_seconds)
     execution = wall - train_run.finalization_seconds
@@ -1296,6 +1302,7 @@ def _checkpoint_projection_config(base: LoadedConfig, loaded: LoadedHPOConfig, *
         raise TimeoutError('checkpoint budget cannot fit the original finalization reserve')
     run = replace(train_run, split='validation', name=evaluation_id, output_dir=str(output.parent),
         seeds=loaded.config.evaluation_game_seeds, sampling_seeds=(loaded.config.sampler_seed,), pairs_per_seed=1,
+        concurrency=checkpoint_evaluation_concurrency(loaded.config.checkpoint_evaluation, train_run.concurrency),
         wall_seconds=wall, execution_seconds=execution,
         admission_seconds=execution * (train_run.admission_seconds / train_run.execution_seconds))
     config = replace(base.config, run=run)

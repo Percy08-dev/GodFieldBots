@@ -199,6 +199,80 @@ def test_packed_proof2_and_full_own_input_numeric_parity(tmp_path: Path) -> None
         reopened.close()
 
 
+@pytest.mark.parametrize('tamper', [False, True])
+def test_packed_episode_summary_refunds_only_verified_episodes(tmp_path: Path, monkeypatch, tamper) -> None:
+    import hashlib
+    import json
+
+    from gf_cli.config import GroupPackStorageConfig
+    from gf_common.domain import canonical
+    from gf_training.card_instance_collection_source import inspect_game_manifest
+    from gf_training.card_instance_source import recorded_plan
+    from gf_training.group_pack_game_source import PackedSourceOwner
+    from gf_training.lineage import run_lock
+    from gf_training.structured_source import _inspect_collection_content
+    from tests.card_instance_learning_support import initial_parent, original_collection
+    from tests.test_card_instance_learning import ACTIONS
+
+    parent = tmp_path / 'parent'
+    with run_lock(parent, create=True):
+        learner, state, records, _ = initial_parent(parent)
+        plan, _, _ = recorded_plan(parent, state, records, 0, time.monotonic() + 60)
+        original_collection(plan, state, learner)
+        control = plan.output / 'manifest.json'
+        manifest = json.loads(control.read_bytes())
+        manifest['config']['storage'] = asdict(GroupPackStorageConfig(
+            db_root=str(tmp_path / 'db'), ram_root=str(tmp_path / 'ram'),
+        ))
+        manifest['config_hash'] = digest(manifest['config'])
+        if tamper:
+            target = manifest['schedule'][0]['episodes'][1]['episode_id']
+            result = plan.output / target / 'result.json'
+            changed = json.loads(result.read_bytes()) | {'game_id': 'different-game'}
+            stored = canonical(changed).encode()
+            result.write_bytes(stored)
+            entry = next(row for row in manifest['files'] if row['path'] == f'{target}/result.json')
+            entry.update(bytes=len(stored), sha256=hashlib.sha256(stored).hexdigest())
+        control.write_text(canonical(manifest))
+        pack_original(plan.output, tmp_path / 'external')
+        retirements = []
+        retire = PackedSourceOwner.retire_decoded
+
+        def tracked(source, *, retained_bytes=0):
+            before = source.pool.budget.used
+            retire(source, retained_bytes=retained_bytes)
+            retirements.append((before, source.pool.budget.used))
+
+        monkeypatch.setattr(PackedSourceOwner, 'retire_decoded', tracked)
+
+        def inspect(*, summary):
+            original = owner(plan.output)
+            try:
+                authenticated = original.object(plan.output / 'manifest.json')
+                episodes, specs = inspect_game_manifest(original, authenticated, ACTIONS, 'train')
+                # The production dispatcher permits summary only for independent
+                # Eval6 owners. Here the actual packed training fixture isolates
+                # the shared data-only scorer and its per-episode lifetimes.
+                observations = _inspect_collection_content(original, ACTIONS, authenticated, episodes, specs,
+                    _game=True, packed=True, _summary_only=summary)
+                return observations, original.files.copy()
+            finally:
+                original.close()
+
+        if tamper:
+            with pytest.raises(ContractError, match='saved result differs'):
+                inspect(summary=True)
+            assert len(retirements) == 1
+        else:
+            complete, original_files = inspect(summary=False)
+            compact, compact_files = inspect(summary=True)
+            assert complete[0] and compact[0] == []
+            assert compact[1:] == complete[1:]
+            assert compact_files == original_files
+            assert len(retirements) == len(manifest['episodes'])
+        assert all(before > after for before, after in retirements)
+
+
 def test_external_disk_bytes_are_deduplicated_and_include_failed_wal(tmp_path: Path) -> None:
     from gf_training.ppo_run import owned_bytes
     parent, external = tmp_path / 'parent', tmp_path / 'external'

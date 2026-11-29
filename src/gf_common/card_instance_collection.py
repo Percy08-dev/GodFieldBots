@@ -264,8 +264,10 @@ def checked_hpo_evaluation_linkage(value: Any, *, role: HpoEvaluationRole, sched
         binding = closed(registry[parent['policy_label']], {'model_id', 'policy_options'})
         options = binding['policy_options']
         if (binding['model_id'] not in ('mlp', 'gru', 'transformer') or type(options) is not dict
-                or options.get('version') != '4' or options.get('expected_manifest_digest') != parent['inference_sha256']):
-            raise ContractError('evaluation parent differs from explicit model4 inference identity')
+                or options.get('version') not in ('4', '5')
+                or options.get('version') == '5' and options.get('model', {}).get('version') != '5'
+                or options.get('expected_manifest_digest') != parent['inference_sha256']):
+            raise ContractError('evaluation parent differs from explicit HPO inference identity')
     if raw['right_parent'] is None and registry['heuristic-card-instance-v2'] != {'model_id': 'heuristic', 'policy_options': None}:
         raise ContractError('evaluation requires the canonical fixed heuristic')
     return raw
@@ -274,7 +276,7 @@ def checked_hpo_evaluation_linkage(value: Any, *, role: HpoEvaluationRole, sched
 def _checked_evaluation_metadata(value: Json) -> Json:
     resident = value.get('schema_version') == 7
     integer(value['schema_version'], 7 if resident else 6, 7 if resident else 6)
-    if (value['collection_role'] != 'hpo-evaluation' or value['model_version'] != '4'
+    if (value['collection_role'] != 'hpo-evaluation' or value['model_version'] not in ('4', '5')
             or value['source_eligibility'] != 'not-authorized-by-collection-metadata'
             or value['config_hash'] != digest(value['config']) or value['config'].get('run', {}).get('split') != 'validation'
             or value['journal_schema_version'] != 6 or value['derived_schema_version'] != 6
@@ -283,6 +285,10 @@ def _checked_evaluation_metadata(value: Json) -> Json:
     raw = _evaluation_context(value['linkage'])
     checked_linkage(raw, role=hpo_evaluation_role(2 * len(raw['game_seeds'])),
         schedule=value['schedule'], registry=value['policy_bindings'])
+    versions = [binding['policy_options']['version'] for binding in value['policy_bindings'].values()
+                if binding['policy_options'] is not None]
+    if value['model_version'] != max(versions):
+        raise ContractError('Eval6 model version differs from its frozen neural policies')
     if resident:
         from gf_common.hpo_resident import checked_evaluation_runtime, checked_retirement
         checked_evaluation_runtime(value['execution_runtime'],raw,value['policy_bindings'])

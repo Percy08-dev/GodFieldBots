@@ -17,7 +17,7 @@ from gf_common.card_instance_collection import HPO_EVALUATION_STREAM_VERSION
 from gf_common.domain import ContractError, Json, canonical, closed, digest, integer
 from gf_common.group_pack import parse_json
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
-from gf_models.hpo_config import model_config_v4, model_defaults_v4
+from gf_models.hpo_config import hpo_model_config, model_config_v4, model_defaults_v4
 from gf_training.hpo_config import (
     MAX_VALIDATION_STATES,
     CoupledParameter,
@@ -69,6 +69,8 @@ def proposal_seed(seed: int, number: int) -> int:
 
 
 def canonical_control(config: HPOCampaignConfig) -> EffectiveSettings:
+    if config.model.version == "5":
+        return effective_settings(config.model, config.training, {}, layout=LAYOUT)
     return effective_settings(model_defaults_v4(config.model_id), HPOTrainingConfig(), {}, layout=LAYOUT)
 
 
@@ -528,7 +530,9 @@ class CampaignStudy:
         _, intent_sha = self._intent(number)
         if value['intent_sha256'] != intent_sha or value['trial_number'] != intent['expected_trial_number']:
             raise ContractError('saved proposal differs from original ask intent')
-        model = model_config_v4(value['effective_model'], layout=LAYOUT)
+        model = hpo_model_config(value['effective_model'], layout=LAYOUT)
+        if model.version != self.loaded.config.model.version:
+            raise ContractError('saved proposal model version differs from campaign')
         recipe = hpo_training_config(value['effective_training'])
         settings = effective_settings(model, recipe, {}, layout=LAYOUT)
         if settings.identity != value['effective_settings_sha256']:

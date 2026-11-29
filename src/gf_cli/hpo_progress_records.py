@@ -108,7 +108,11 @@ def _standalone_state(root: Path, operation: Json, scan: SealedScan) -> Json:
             or operation.get('run_id') != state['run_id'] or operation.get('config_sha256') != config_sha
             or digest(effective) != config_sha):
         raise ContractError('standalone progress Run5/operation identity differs')
-    validate_player_model(spec['runtime'], state['model_id'], hpo=True, encoder=spec['encoder'])
+    model = effective['model']
+    if state['model_version'] != model['version']:
+        raise ContractError('standalone progress model version differs')
+    validate_player_model(spec['runtime'], state['model_id'], hpo=True, encoder=spec['encoder'],
+                          model_version=model['version'], temporal_kind=model['temporal']['kind'])
     if state['status'] not in ('running', 'paused', 'complete', 'incomplete', 'failed'):
         raise ContractError('unrecognized standalone run status')
     integer(effective['training']['max_updates'], 1)

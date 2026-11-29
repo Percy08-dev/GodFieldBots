@@ -17,7 +17,7 @@ from gf_common.domain import ContractError, Json, canonical, digest, integer
 from gf_common.hpo import optimizer_delta
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT
 from gf_common.structured_tokens import tokenize_frame, tokenize_table
-from gf_models.hpo_config import validate_model_v4
+from gf_models.hpo_config import validate_hpo_model
 from gf_models.structured_binding import input_binding_game_v3
 from gf_models.structured_config import ModelConfigV4, aggregate_recipe
 from gf_training.hpo_config import HPOTrainingConfig, hpo_training_config
@@ -39,7 +39,7 @@ class HpoRollout(StructuredRollout):
                  selected_locations: tuple[tuple[int, int], ...], _reserved_bytes: int = 0) -> None:
         self.layout = CORRECTED_CARD_INSTANCE_LAYOUT
         self._context = _RolloutContext(actions, rules)
-        validate_model_v4(model, layout=self.layout)
+        validate_hpo_model(model, layout=self.layout)
         if type(training) is not HPOTrainingConfig:
             raise ContractError("closed HPO training recipe required")
         training = hpo_training_config(asdict(training))
@@ -157,7 +157,7 @@ def read_hpo_rollout(directory: Path, expected_digest: str, model: ModelConfigV4
                      expected_correspondence: Json | None = None, expected_snapshot_identity: str | None = None, **options: Any) -> HpoRollout:
     from gf_common.hpo import checked_selection
     from gf_training.structured_rollout import _hpo_semantics, _read_rollout
-    validate_model_v4(model, layout=CORRECTED_CARD_INSTANCE_LAYOUT)
+    validate_hpo_model(model, layout=CORRECTED_CARD_INSTANCE_LAYOUT)
     training = hpo_training_config(asdict(training))
     from gf_models.sharded_arrays import read_json, validate_bundle_metadata
     from gf_training.hpo_artifacts import checked_phase_limits

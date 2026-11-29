@@ -74,6 +74,7 @@ def collection_metadata(
         validate_runtime_receipt(value, require_executed=True) for value in runtime_evidence
     ]
     neural_fields: Json = {}
+    versions: set[str] = set()
     inputs = {"neural_inputs": neural_inputs, "tree_inputs": tree_inputs}
     supplied = {key: value for key, value in inputs.items() if value is not None}
     if policy_bindings is None and supplied:
@@ -109,8 +110,10 @@ def collection_metadata(
                 raise ContractError("missing retained own-policy metadata")
             validator = validate_tree_metadata if tree else validate_neural_metadata
             safe, expected = validator(raw, actions=actions, rules=card_instance_rules())
-            if _hpo and (tree or safe['version'] != '4'):
-                raise ContractError('Collection6 requires explicit neural4 registry')
+            if _hpo and (tree or safe['version'] not in ('4', '5')):
+                raise ContractError('Collection6 requires explicit HPO neural registry')
+            if _hpo:
+                versions.add(safe['version'])
             if expected != label or canonical(safe) != canonical(execution.policy_options) or safe["model"]["model_id"] != execution.model_id:
                 raise ContractError("collection retained policy binding mismatch")
         for key, labels in expected_by_type.items():
@@ -138,7 +141,7 @@ def collection_metadata(
         "derived_schema_version": 6,
         "participant_protocol_version": 3,
         "candidate_codec": "candidate-columns-v2",
-        "model_version": "4" if _hpo and supplied else "3" if supplied else "1",
+        "model_version": max(versions, default="4") if _hpo and supplied else "3" if supplied else "1",
         "input_recipe": CORRECTED_CARD_INSTANCE_LAYOUT.input_recipe,
         "token_signature": signature(128, layout=CORRECTED_CARD_INSTANCE_LAYOUT),
         "source_eligibility": "not-authorized-by-collection-metadata",

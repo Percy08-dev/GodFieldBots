@@ -1065,6 +1065,22 @@ impl EpisodeWriter {
         )?;
         for (i, (header, policy)) in headers.iter().zip(&policies).enumerate() {
             let kind = policy.require("kind")?.string()?;
+            let version = match (kind, policy.get("model_version")) {
+                ("mlp", Some(value)) if value == "5" => "5",
+                ("mlp", None) => "4",
+                (_, None) => "1",
+                _ => return Err(error("rollout writer policy version override requires Model5 MLP")),
+            };
+            if version == "5" {
+                let options = header.require("neural")?.require("policy_options")?;
+                ensure(
+                    options["version"] == version
+                        && options["model"]["version"] == version
+                        && options["model"]["model_id"] == kind
+                        && options["expected_manifest_digest"] == policy["checkpoint"],
+                    "rollout writer Model5 descriptor differs from the native policy",
+                )?;
+            }
             let model = if kind == "refresh" {
                 "heuristic_refresh"
             } else {
@@ -1078,7 +1094,7 @@ impl EpisodeWriter {
                     && header["purpose"] == "qualified_game"
                     && header["synthetic_capacity"] == false
                     && header["model_id"] == model
-                    && header["model_version"] == if kind == "mlp" { "4" } else { "1" }
+                    && header["model_version"] == version
                     && header["bank_episode"] == header["episode_id"]
                     && header["episode_id"] == headers[0]["episode_id"]
                     && header["run_id"] == headers[0]["run_id"]
@@ -1665,7 +1681,7 @@ impl EpisodeWriter {
                 "storage_accepted",
                 "inference_released",
             ],
-            &[],
+            &["shared_slot"],
         )?;
         ensure(
             report["episode"] == data["episode"]
@@ -1673,6 +1689,11 @@ impl EpisodeWriter {
                 && report["storage_accepted"] == false,
             "rollout terminal report identity differs",
         )?;
+        if let Some(receipt) = report.get("shared_slot") {
+            super::super::http::validate_committed_slot(
+                receipt, data["episode"].string()?, data["game"].string()?,
+            )?;
+        }
         if !report["error"].is_null() {
             report["error"].string()?;
         }

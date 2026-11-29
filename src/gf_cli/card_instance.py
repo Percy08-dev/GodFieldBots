@@ -279,6 +279,8 @@ async def _run_corrected(loaded: LoadedConfig, command: str,
                          _rust_evaluation_data: Any = None,
                          resident_pool: Any = None, progress: Any = None, _owned_collection: Any = None) -> tuple[Path, Any] | PackedRunResult:
     config = loaded.config
+    if command == "collect" and getattr(config.server, "shared_max_active_games", None) is not None:
+        raise ContractError("shared TestServer collection requires the Rust player runtime")
     from gf_cli.hpo_config import HPOExperimentConfig
     from gf_cli.hpo_evaluation import HpoEvaluationPlan, ResidentHpoEvaluationPlan
     eval_plan=cast(HpoEvaluationPlan,collection) if type(collection) in (HpoEvaluationPlan, ResidentHpoEvaluationPlan) else None
@@ -980,8 +982,8 @@ async def collect_hpo_evaluation(loaded: LoadedConfig, plan: HpoEvaluationPlan, 
 
 def _require_hpo_evaluation_policy(binding: RuntimePolicyBinding) -> None:
     options=binding.policy_options
-    if options is None or options['version']!='4' or options['inference']['device']!='cuda:0':
-        raise ContractError('HPO evaluation requires planned model4 CUDA neural inference')
+    if options is None or options['version'] not in ('4', '5') or options['inference']['device'] != 'cuda:0':
+        raise ContractError('HPO evaluation requires planned structured CUDA neural inference')
 
 
 async def _collect_hpo_evaluation(loaded: LoadedConfig,plan: HpoEvaluationPlan,*,gpu_job: GpuJob,

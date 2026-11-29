@@ -10,7 +10,11 @@ from typing import Any
 import gf_native
 
 from gf_common.domain import ContractError, canonical
-from gf_common.rust_player import LEARNED_POLICY_KINDS, SEQUENCE_MODEL_KINDS
+from gf_common.rust_player import (
+    BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE,
+    LEARNED_POLICY_KINDS,
+    SEQUENCE_MODEL_KINDS,
+)
 
 
 class RustPlayerRuntime:
@@ -39,9 +43,15 @@ class RustPlayerRuntime:
                 raise ContractError("runtime requires same immutable inference service identity")
 
         self._sequence = service is not None and service.sequence_enabled
+        self._parallel_window = (self._sequence
+            and service.inference_recipe == BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE)
+        if config.get("parallel_window_inference") and not self._parallel_window:
+            raise ContractError("finite-window dispatcher requires its actual Model5 service")
         if self._sequence:
             config = config | {"sequence_inference": True}
-        elif config.get("sequence_inference"):
+            if self._parallel_window:
+                config["parallel_window_inference"] = True
+        elif config.get("sequence_inference") or config.get("parallel_window_inference"):
             raise ContractError("sequence dispatcher requires its actual sequence service")
         self._native = gf_native.PlayerRuntime(canonical(config).encode())
         self.dispatcher = self._native.dispatcher
@@ -258,6 +268,7 @@ class RustPlayerRuntime:
                                 "learned descriptor requires actual same-service retain"
                             )
                         from gf_models.rust_player import serialized_torch
+                        from gf_models.structured_config import temporal_window_size
 
                         checkpoint = policy["checkpoint"]
                         with serialized_torch():
@@ -265,9 +276,17 @@ class RustPlayerRuntime:
                                 raise ContractError("unpublished native checkpoint reference")
                             network = self.service.registry.networks[checkpoint]
                             model, binding = network.config, network.binding
-                            sequence_model = model.model_id in SEQUENCE_MODEL_KINDS
+                            version = "5" if model.version == "5" else None
+                            if "model_version" in policy and policy["model_version"] != version:
+                                raise ContractError("native descriptor version differs from published model")
+                            if version is not None:
+                                policy["model_version"] = version
+                            finite = temporal_window_size(model) is not None
+                            sequence_model = model.model_id in SEQUENCE_MODEL_KINDS or finite
                             if model.model_id != policy["kind"] or sequence_model and not self._sequence:
                                 raise ContractError("native descriptor kind differs from published model")
+                            if finite and not self._parallel_window:
+                                raise ContractError("native finite-window checkpoint requires its exact dispatcher")
                             if (sequence_model and self.service.device != "cpu"
                                     and checkpoint not in self.service._sequence_groups):
                                 raise ContractError("native sequence descriptor lacks a funded collection envelope")
@@ -300,11 +319,19 @@ class RustPlayerRuntime:
                     from gf_simulator_client.http import EFFECTIVE_KEYS, validate_info
 
                     server = game["server"]
-                    info = validate_info(server["startup_info"])
-                    if {key: info[key] for key in EFFECTIVE_KEYS} != server[
-                        "expected_effective"
-                    ] or info["seed_fingerprint"] != server["expected_fingerprint"]:
-                        raise ContractError("managed startup/effective config mismatch")
+                    if "shared" in server:
+                        from gf_simulator_client.shared_testserver import validate_shared_info
+
+                        info = validate_shared_info(server["startup_info"])
+                        if (info["effective_config"] != server["expected_effective"]
+                                or server["shared"]["slot_id"] != game["episode"]):
+                            raise ContractError("Shared TestServer startup or planned slot mismatch")
+                    else:
+                        info = validate_info(server["startup_info"])
+                        if {key: info[key] for key in EFFECTIVE_KEYS} != server[
+                            "expected_effective"
+                        ] or info["seed_fingerprint"] != server["expected_fingerprint"]:
+                            raise ContractError("managed startup/effective config mismatch")
             if self.service is not None and self._service_thread is None:
                 self._service_thread = threading.Thread(
                     target=self._serve, name="gf-player-inference"

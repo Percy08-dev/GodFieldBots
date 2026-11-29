@@ -2,8 +2,53 @@
 
 ## Status and scope
 
-[ADR0079](adr/0079-simulator-v3-direct-defense.md) binds the Simulator v3 release
-for new HPO6 convergence runs. The acting player's `defense:direct` group
+[ADR0090](adr/0090-single-shared-testserver.md) adds explicitly selected
+single-process Simulator collection for native PPO and HPO with revision
+`2e8435e`. The collection owns one seed plan and one process.
+Independent actors create their exact slots within the existing concurrency
+budget. Healthy process stop confirms archive settlement before Source sealing.
+Episode pairing, inputs, and the evaluation workflow keep their original owners.
+
+[ADR0088](adr/0088-simulator-v3-startup-v2-adoption.md) chooses Simulator
+`2205363` for fresh V3 HPO runs. The new release uses startup v2 and HTTP
+`errors`. Both V3 releases share their gameplay input contract and bind their
+executables and source inventories independently. A resumed run uses its
+recorded preset and executable identities.
+
+[ADR0087](adr/0087-testserver-startup-v2.md) specifies the managed TestServer
+startup-v2 profile for compatible Simulator releases. The process owner
+checks the reported persistence policy. Python and Rust continue to attest
+the v1 HTTP lifecycle identity. New releases use the `errors` logging profile
+with Replay and Source persistence enabled. Existing presets use their
+recorded Simulator pins and startup-v1 settings.
+
+[ADR0086](adr/0086-model5-parallel-base.md) defines the single Model5 MLP
+base for current-frame and causal-window runs. State, hand, full visible
+event intervals and existing history aggregates enter the first position-aware
+state projection. Short event intervals reuse fixed contraction coefficients.
+The same bounded Source plan reconstructs windows with gradients during PPO,
+and the same acknowledged, per-seat input ownership bounds inference history.
+Current candidate and ordered-card terms are independent of the state projection.
+The Model5 selector and native capability reject prior experimental Model5
+descriptors. HPO6 fixes the architecture and window width within each study.
+[Design](design/model5-parallel-base.md) · [Model catalog](models/README.md)
+
+The CUDA Model5 service uses thread-local inference mode when every checkpoint
+bound to the collection is a W8 parallel-window MLP. The scoring thread enters
+the context under the existing Torch lock. The service retains acknowledged
+per-seat projections through its normal sequence owner and clears the mode
+selection during collection retirement. [Runtime design](design/model5-pytorch-runtime-experiments.md) ·
+[Verification](verification/model5-pytorch-runtime-experiments.md)
+
+[ADR0081](adr/0081-hpo6-checkpoint-evaluation-concurrency.md) adds an opt-in
+HPO6 evaluation width. The checkpoint and final evaluation projections use
+the same selector and existing fresh-worker admission. The training scheduler
+and its configured concurrency retain their original ownership.
+With an exclusive Eval6 reader, completed episode decoding retires before
+the next episode while the original identities and evidence stay bound.
+
+[ADR0079](adr/0079-simulator-v3-direct-defense.md) describes the initial
+Simulator v3 release for HPO6 convergence runs. The acting player's `defense:direct` group
 distinguishes direct response from CostCut support. The v3 event bank and
 Journal bind the full Action profile, including the Fogged target's raw events,
 and use the existing numerical layout.
@@ -79,6 +124,17 @@ the accepted learner operands. The original writer binds them to sealed
 Journal and Replay records before the local learner receives the arrays.
 New-mode training, completion, resume and evaluation use committed Pack
 SHA-256 evidence. Explicit diagnostics retain full Python reconstruction.
+The native MLP learner sizes complete padding groups before allocating them
+and uses ordered prefix planning when a group requires further subdivision.
+Full packed MLP groups use the original GPU operand views through backward.
+In the admitted native CUDA HPO MLP group, categorical inputs are generated
+directly in FP32 and a single candidate chunk retains its ordinary Autograd
+activations through backward. [ADR0076](adr/0076-packed-hpo-mlp-training-operands.md)
+records this scope and the capacity and numerical verification.
+The measured native HPO CUDA MLP also batches categorical expansion and
+uses an update-scoped width-16 Graph for the fixed state, card and hand
+prefix. [ADR0077](adr/0077-packed-hpo-fixed-frame-graph.md) records the
+original-group admission, exact CUDA scope and private pool retirement.
 The [verification record](verification/rust-ppo-training-data.md) records the
 parity, saved-state and matched CUDA results behind adoption.
 

@@ -5,13 +5,14 @@ Callers must already hold actual admission before constructing any CUDA tensor.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields
 from math import prod
 from typing import Any
 
 from gf_common.domain import ContractError, Json, closed, integer
 from gf_models.rust_player_cuda import NativeMlpRowCudaProfile
-from gf_models.structured_config import parameter_shapes
+from gf_models.structured_config import parameter_shapes, position_buffer_bytes
 from gf_models.torch_runtime import serialized_torch
 
 StorageKey = tuple[str, int, int, int]
@@ -46,7 +47,7 @@ def cuda_learner_storage(network: Any, optimizer: Any) -> tuple[dict[StorageKey,
 
 @dataclass(frozen=True)
 class CudaCheckpointProfile:
-    """Compile validated Model3/4 geometry once, independently of CUDA init."""
+    """Compile validated structured geometry once, independently of CUDA init."""
 
     model: Any
     binding: Any
@@ -58,7 +59,7 @@ class CudaCheckpointProfile:
     def __post_init__(self) -> None:
         shapes = parameter_shapes(self.model, layout=self.layout)
         object.__setattr__(self, 'parameter_bytes', 4 * sum(prod(shape) for shape in shapes.values()))
-        object.__setattr__(self, 'position_bytes', 4 * self.model.temporal.max_decisions * self.model.temporal.hidden_size)
+        object.__setattr__(self, 'position_bytes', position_buffer_bytes(self.model))
         object.__setattr__(self, 'row', NativeMlpRowCudaProfile(self.model, self.binding, layout=self.layout))
 
     @property
@@ -221,7 +222,7 @@ class DeviceOperation:
                     self._failed_frame_references.append(dict(frame.tb_frame.f_locals))
                 frame = frame.tb_next
 
-    def retire_failed(self, *, gpu_settled: bool) -> None:
+    def retire_failed(self, *, gpu_settled: bool, finalize: Callable[[], None] | None = None) -> None:
         """Caller proves its actual fence first; stopped aliases/nested closes follow.
 
         This data bookkeeping flag is not GPU allocation or termination authority.
@@ -256,9 +257,12 @@ class DeviceOperation:
             if isinstance(self.references, dict):
                 self.references.clear()
             self.references = None
-            for child in self._failure_cleanup_owners:
+            cleanups = tuple(child.close for child in self._failure_cleanup_owners)
+            if finalize is not None:
+                cleanups += (finalize,)
+            for close in cleanups:
                 try:
-                    child.close()
+                    close()
                 except BaseException as cleanup:
                     mark = len(self._failure_cleanup_owners)
                     self.retirement_errors.append(cleanup)
@@ -497,7 +501,7 @@ class RustPlayerDeviceAccount:
 
     def begin_graph_retirement(self, *, owner: Any) -> DeviceOperation:
         with serialized_torch():
-            self._idle(allow_collection_graph=True)
+            self._idle(allow_collection_graph=True, allow_sequence=True)
             self._active = DeviceOperation(self, 'collection-graph-retire', owner=owner)
             return self._active
 

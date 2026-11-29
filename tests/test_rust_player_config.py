@@ -14,9 +14,12 @@ import pytest
 from gf_cli.config import load_config, load_rust_player_effective
 from gf_cli.hpo_config import campaign_config, load_hpo_config, materialize_hpo_run
 from gf_common.card_instance import (
+    defense_v3_card_instance_contract,
+    parse_card_instance_contract,
     pestle_mirage_card_instance_contract,
     sacrifice_card_instance_contract,
 )
+from gf_common.card_instance_runtime import approved_runtime_build, validate_runtime_receipt
 from gf_common.domain import ContractError, canonical, digest
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
 from gf_training.hpo_config import effective_settings
@@ -76,7 +79,7 @@ def test_hpo_source_recipe_materializes_with_canonical_rust_encoder(tmp_path):
         campaign_config(raw | {"encoder": "canonical-python"}, origin=tmp_path)
 
 
-def test_default_convergence_preset_uses_defense_v3_and_keeps_archived_configs():
+def test_legacy_convergence_preset_uses_defense_v3_and_keeps_archived_configs():
     loaded = load_hpo_config(ROOT / "configs/hpo/mlp-256-convergence-1000.toml")
     archived = load_hpo_config(ROOT / "configs/hpo/mlp-256-convergence-1000-sacrifice.toml")
     pestle = load_config(ROOT / "configs/experiments/hpo-rust-mlp-pestle-mirage-base.toml")
@@ -94,12 +97,77 @@ def test_default_convergence_preset_uses_defense_v3_and_keeps_archived_configs()
     assert pestle.config.actions.action_contract == pestle_mirage_card_instance_contract()
 
 
-def test_defense_v3_release_inventories_match_in_both_languages():
-    python = json.loads((ROOT / "src/gf_common/contracts/simulator-defense-v3.json").read_bytes())
-    native = json.loads((ROOT / "native/assets/card-instance-defense-v3-release.json").read_bytes())
+def test_startup_v2_convergence_preset_uses_new_v3_release_and_separate_storage():
+    loaded = load_hpo_config(ROOT / "configs/hpo/mlp-256-convergence-1000-v3-startup-v2.toml")
+    legacy = load_hpo_config(ROOT / "configs/hpo/mlp-256-convergence-1000.toml")
+    server = loaded.base.config.server
+    contract = loaded.base.config.actions.action_contract
+    assert contract.profile_id == "card-instance-simulator-v3-shared-20261129-storage"
+    assert server.gameplay_api == contract.gameplay_api == "v3"
+    assert server.simulator_revision == contract.simulator_revision
+    assert server.simulator_revision != legacy.base.config.server.simulator_revision
+    assert Path(server.config).name == "test-server-startup-v2.toml"
+    managed = tomllib.loads(Path(server.config).read_text())
+    assert managed["logging"]["http"]["mode"] == "errors"
+    assert loaded.config.storage.parent_root != legacy.config.storage.parent_root
+    assert loaded.config.storage.originals_root != legacy.config.storage.originals_root
+    assert loaded.config.storage.optuna_path != legacy.config.storage.optuna_path
+    assert loaded.config.decision_budget == legacy.config.decision_budget
+    assert loaded.config.operating.max_updates == legacy.config.operating.max_updates
+
+
+@pytest.mark.parametrize("suffix", ["", "-storage"])
+def test_defense_v3_release_inventories_match_in_both_languages(suffix):
+    python = json.loads((ROOT / f"src/gf_common/contracts/simulator-defense-v3{suffix}.json").read_bytes())
+    native = json.loads((ROOT / f"native/assets/card-instance-defense-v3{suffix}-release.json").read_bytes())
     assert native == {key: value for key, value in python.items() if key not in (
         "contract", "simulator_revision",
     )}
+
+
+def test_defense_v3_storage_selects_exact_release_without_changing_wire_semantics():
+    from gf_training.native_backend import require_native_defense_v3
+
+    manifest = json.loads((ROOT / "src/gf_common/contracts/simulator-defense-v3-storage.json").read_bytes())
+    legacy = defense_v3_card_instance_contract()
+    profile = "card-instance-simulator-v3-shared-20261129-storage"
+    action = asdict(legacy) | {
+        "profile_id": profile,
+        "simulator_revision": manifest["simulator_revision"],
+        "spec_inventory_sha256": manifest["spec_inventory_sha256"],
+    }
+    storage = parse_card_instance_contract(action)
+    assert storage.requires_direct_defense
+    assert storage.requires_powder_weapon
+    assert storage.mirage_danger_requires_opponent
+    assert storage.protects_sacrifice_artifacts
+    assert storage.public_event_schema_version == legacy.public_event_schema_version == "3"
+    assert approved_runtime_build(storage)["binary_sha256"] == manifest["binary_sha256"]
+    assert approved_runtime_build(legacy)["binary_sha256"] != manifest["binary_sha256"]
+    with pytest.raises(ContractError, match="unknown card-instance contract pin"):
+        parse_card_instance_contract(action | {"simulator_revision": legacy.simulator_revision})
+
+    build = approved_runtime_build(storage)
+    receipt = {
+        "schema_version": 2,
+        "action_contract": action,
+        "build": build,
+        "binary": {"path": "/server", "sha256": build["binary_sha256"], "identity": [0] * 5},
+        "source": {
+            "path": "/source", "revision": storage.simulator_revision, "dirty": False,
+            "spec_files": build["spec_files"], "change_files": build["change_files"],
+        },
+        "executed": {"pid": 1, "start_time": 1, "sha256": build["binary_sha256"], "identity": [0] * 5},
+    }
+    assert validate_runtime_receipt(receipt, require_executed=True) == receipt
+    with pytest.raises(ContractError, match="unapproved runtime release"):
+        validate_runtime_receipt(receipt | {"build": approved_runtime_build(legacy)})
+
+    old_wheel = {"card_instance_defense_v3": legacy.profile_id}
+    require_native_defense_v3(old_wheel, legacy)
+    with pytest.raises(ContractError, match="matching native"):
+        require_native_defense_v3(old_wheel, storage)
+    require_native_defense_v3(old_wheel | {"card_instance_defense_v3_storage": profile}, storage)
 
 
 def test_normal_explicit_runtime_normalizes_wait_and_keeps_effective_hash():

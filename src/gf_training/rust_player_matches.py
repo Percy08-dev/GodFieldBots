@@ -8,12 +8,22 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from gf_common.domain import ContractError, EpisodeGroup, Json, clone, digest
+from gf_common.domain import (
+    ContractError,
+    EpisodeGroup,
+    Json,
+    clone,
+    digest,
+    group_health_failures,
+    integer,
+)
 from gf_common.hpo_progress import ProgressCallback, observe
 from gf_simulator_client.card_instance_runtime import CardInstanceRuntimeEvidence
+from gf_simulator_client.http import seed_fingerprint
 from gf_simulator_client.http_diagnostics import HttpFacts, HttpPairCapture
 from gf_simulator_client.process import ManagedServer
 from gf_simulator_client.rust_player import RustPlayerRuntime
+from gf_simulator_client.shared_testserver import seed_plan, validate_shared_slot
 from gf_training.group_pack_resources import remaining
 from gf_training.rust_player_storage import EpisodeEncodingContext, RustPlayerStorage
 
@@ -71,11 +81,17 @@ class RustMatchPump:
         receipts: dict[int, Json] = {}
         startups: dict[int, Json] = {}
         terminal_http: dict[str, tuple[int, int, int, bool]] = {}
+        shared_terminal_games: dict[str, str] = {}
         abnormal_pairs: set[int] = set()
         total = sum(len(group.episodes) for group in groups)
+        shared_limit = getattr(server, "shared_max_active_games", None)
+        shared = shared_limit is not None
+        if shared and not total:
+            raise ContractError("Shared TestServer needs an original episode plan")
         full_wave = 0 < total <= game_concurrency
+        prebind_all = shared or full_wave
         native_journal = writer._rollout is not None
-        if native_journal and not full_wave:
+        if native_journal and not prebind_all:
             raise ContractError("native Journal reader requires prebound full cohort")
         parallel_start = native_journal and player_worker_threads > 1
         next_group = 0
@@ -102,15 +118,28 @@ class RustMatchPump:
 
         def register_group(index: int) -> tuple[ManagedServer, Json]:
             group = groups[index]
+            scope = "shared-server" if shared else group.episodes[0].pair_id
+            count = total if shared else len(group.episodes)
             capture = (None if http_diagnostics is None else HttpPairCapture.configured(
                 http_diagnostics, operation_id=operation_id or run_id, collection_id=batch_id,
-                pair_id=group.episodes[0].pair_id, episode_count=len(group.episodes)))
-            managed = ManagedServer(server.binary, server.config, group.seed,
-                len(group.episodes), output / 'servers' / group.episodes[0].episode_id,
+                pair_id=scope, episode_count=count))
+            shared_options = {}
+            if shared:
+                capacity = min(integer(shared_limit, 1), total)
+                if min(game_concurrency, total) > capacity:
+                    raise ContractError("Native game concurrency exceeds Shared TestServer capacity")
+                shared_options = {
+                    "shared_plan": seed_plan(((ep.episode_id, pair.seed)
+                                              for pair in groups for ep in pair.episodes), capacity),
+                    "shared_max_active_games": capacity,
+                    "shared_tokio_workers": server.shared_tokio_workers,
+                }
+            managed = ManagedServer(server.binary, server.config, None if shared else group.seed,
+                count, output / 'servers' / ('shared-server' if shared else group.episodes[0].episode_id),
                 startup_seconds=min(server.startup_seconds, remaining(execution_deadline)),
                 shutdown_seconds=server.shutdown_seconds, cleanup_deadline=cleanup_deadline,
                 strict_cleanup_deadline=True,
-                **({} if capture is None else {"http_capture": capture}))
+                **({} if capture is None else {"http_capture": capture}), **shared_options)
             self.servers[index] = managed
             history: Json = {'server': managed, 'runtime_evidence': None}
             self.server_history.append(history)
@@ -158,25 +187,30 @@ class RustMatchPump:
         async def bind_group(index: int) -> None:
             group = groups[index]
             startup, receipt = startups[index], receipts[index]
+            managed = self.servers[0 if shared else index]
             real_contexts = tuple(EpisodeEncodingContext(**contexts[episode.episode_id],
                 runtime_evidence=receipt) for episode in group.episodes)
             await asyncio.to_thread(writer.bind_contexts, real_contexts)
             bound_contexts[index] = digest([asdict(context) for context in real_contexts])
+            info = startup['shared_test_server_info' if shared else 'test_server_info']
+            fingerprint = seed_fingerprint(group.seed) if shared else info['seed_fingerprint']
             for episode in group.episodes:
                 value = contexts[episode.episode_id]
+                native_server = {'base_url': startup['base_url'], 'expected_fingerprint': fingerprint,
+                    'expected_effective': managed.expected, 'startup_info': info,
+                    'request_seconds': server.request_seconds}
+                if shared:
+                    native_server['shared'] = {'slot_id': episode.episode_id,
+                        'token_path': str(managed.shared_token_path)}
                 current_specs[episode.episode_id] = {'episode': episode.episode_id, 'run': value['run_id'],
                     'trial': value['trial'], 'actions': asdict(actions),
                     'rules': asdict(value['rules']), 'numeric_costs': value['numeric_costs'],
                     'policies': [policy.native for policy in value['policies']],
                     'max_decisions': max_decisions, 'deadline': execution_deadline,
-                    'cleanup_deadline': cleanup_deadline, 'runtime_evidence': receipt,
-                    'server': {'base_url': startup['base_url'],
-                        'expected_fingerprint': startup['test_server_info']['seed_fingerprint'],
-                        'expected_effective': startup['test_server_config'], 'startup_info': startup['test_server_info'],
-                        'request_seconds': server.request_seconds}}
+                    'cleanup_deadline': cleanup_deadline, 'runtime_evidence': receipt, 'server': native_server}
                 if 'learner_viewer' in value:
                     current_specs[episode.episode_id]['learner_viewer'] = value['learner_viewer']
-            if not full_wave:
+            if not prebind_all:
                 start_games([current_specs[group.episodes[0].episode_id]])
 
         async def admit_group(index: int) -> None:
@@ -185,7 +219,16 @@ class RustMatchPump:
             await bind_group(index)
 
         initial_groups = min(len(groups), game_concurrency)
-        if parallel_start:
+        if shared:
+            managed, history = register_group(0)
+            await start_server(0, managed, history)
+            pending_http = self._pending_http.get(managed)
+            await managed.attest_shared(startups[0], deadline=execution_deadline,
+                request_seconds=server.request_seconds, facts=None if pending_http is None else pending_http[0])
+            for index in range(len(groups)):
+                startups[index], receipts[index], positions[index] = startups[0], receipts[0], 0
+                await bind_group(index)
+        elif parallel_start:
             for offset in range(0, initial_groups, player_worker_threads):
                 cohort = range(offset, min(offset + player_worker_threads, initial_groups))
                 owners = [(index, *register_group(index)) for index in cohort]
@@ -207,9 +250,9 @@ class RustMatchPump:
             while next_group < initial_groups:
                 await admit_group(next_group)
                 next_group += 1
-        if full_wave:
-            # Repeated-seed games have independent IDs and use the same seed.
-            # Submit only after the original writer contexts are bound.
+        if prebind_all:
+            # Native admission owns the game-concurrency semaphore, including
+            # when a Shared TestServer plan has more slots than concurrent games.
             writer._finish_rollout_registration()
             start_games([current_specs[episode.episode_id] for group in groups for episode in group.episodes])
         episode_group = {episode.episode_id: index for index, group in enumerate(groups) for episode in group.episodes}
@@ -293,7 +336,7 @@ class RustMatchPump:
                 index = episode_group[row['episode']]
                 positions[index] += 1
                 group = groups[index]
-                managed = self.servers[index]
+                managed = self.servers[0 if shared else index]
                 if http_diagnostics is not None:
                     responses, errors, network, abnormal = terminal_http.pop(row["episode"])
                     facts, _ = self._pending_http[managed]
@@ -302,6 +345,9 @@ class RustMatchPump:
                     facts.transport_errors += network
                     if abnormal:
                         abnormal_pairs.add(index)
+                if shared:
+                    shared_terminal_games[row["episode"]] = row["game"]
+                    continue
                 if positions[index] == len(group.episodes):
                     health = await managed.stop()
                     completed_groups[index] = {'runtime_evidence': receipts[index],
@@ -338,4 +384,36 @@ class RustMatchPump:
         await asyncio.to_thread(self.runtime.wait, execution_deadline)
         keys = [(run_id, batch_id, episode.episode_id) for group in groups for episode in group.episodes]
         reports = self.runtime.completed_reports(keys)
+        if shared:
+            managed = self.servers[0]
+            health = clone(await managed.stop())
+            diagnostic = await self.settle_http(managed, deadline=cleanup_deadline, abnormal=bool(abnormal_pairs))
+            if not managed.stopped or group_health_failures({"process": health}):
+                raise ContractError("Shared TestServer did not confirm graceful shutdown and durable storage")
+            if (diagnostic is not None
+                    and (diagnostic["status"] not in ("archived", "discarded") or "capture_error" in diagnostic)):
+                raise ContractError("Shared TestServer HTTP diagnostic custody is incomplete")
+            observed = iter(reports)
+            games = set()
+            for index, group in enumerate(groups):
+                slots = []
+                for episode in group.episodes:
+                    row = next(observed, None)
+                    if row is None or row.get("episode") != episode.episode_id:
+                        raise ContractError("Shared TestServer report differs from planned slot order")
+                    report = row["report"]
+                    game_id = report["game"]
+                    if shared_terminal_games[episode.episode_id] != game_id:
+                        raise ContractError("Shared TestServer report differs from accepted terminal GameId")
+                    slots.append(validate_shared_slot(report.get("shared_slot"), slot_id=episode.episode_id,
+                                                      game_id=game_id))
+                    if game_id in games:
+                        raise ContractError("Shared TestServer slots reused one GameId")
+                    games.add(game_id)
+                completed_groups[index] = {'runtime_evidence': receipts[index], 'startup': startups[index],
+                    'expected_effective': managed.expected, 'process': health, 'shared_slots': slots}
+                if diagnostic is not None:
+                    completed_groups[index]['http_diagnostics'] = diagnostic
+            if next(observed, None) is not None:
+                raise ContractError("unexpected Shared TestServer report")
         return RustMatchResult(accepted, bound_contexts, completed_groups, receipts, keys, reports, total)

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import sys
 import time
@@ -10,6 +11,7 @@ import pytest
 from gf_common.domain import ActionConfig, GroupResult
 from gf_models.baselines import make_policy
 from gf_simulator_client.environment import reconcile_replay
+from gf_simulator_client.http import seed_fingerprint
 from gf_simulator_client.process import ManagedServer, server_effective
 from gf_simulator_client.workers import ParticipantWorker
 from tests.worker_fixtures import audit_factory, slow_factory, stuck_reset_factory
@@ -56,6 +58,80 @@ def test_expected_lifecycle_config_validated_before_process(tmp_path):
     path.write_text((ROOT / "configs/test-server.toml").read_text().replace("max_game_turns = 2000", "max_game_turns = true"))
     with pytest.raises(ValueError):
         server_effective(path, 1)
+
+
+def _v2_server_config(tmp_path):
+    path = tmp_path / "server.toml"
+    path.write_text((ROOT / "configs/test-server.toml").read_text() + """
+[logging.http]
+mode = "errors"
+[persistence.game_history]
+enabled = true
+[persistence.archive]
+enabled = true
+[persistence.snapshots]
+enabled = true
+""")
+    return path
+
+
+@pytest.mark.parametrize("mismatch", [None, "schema", "storage", "data_dir", "http_log_path"])
+def test_managed_v2_startup_binds_storage_paths_and_v1_http_projection(tmp_path, mismatch):
+    directory = tmp_path / "server"
+    config = _v2_server_config(tmp_path)
+    effective = server_effective(ROOT / "configs/test-server.toml", 2)
+    payload = {
+        "base_url": "http://127.0.0.1:12345",
+        "data_dir": str(directory / "simulator-data"),
+        "http_log_path": str(directory / "http/http.jsonl"),
+        "test_server_config": {
+            **effective,
+            "schema_version": 2,
+            "storage": {
+                "http_log_mode": "errors", "game_history_enabled": True,
+                "archive_enabled": True, "snapshots_enabled": True,
+            },
+        },
+        "test_server_info": {
+            **effective, "server_kind": "test_server", "seed_mode": "repeated",
+            "server_instance_id": "00000000-0000-4000-8000-000000000001",
+            "seed_fingerprint": seed_fingerprint(SEED),
+        },
+    }
+    if mismatch == "schema":
+        payload["test_server_config"] = effective
+    elif mismatch == "storage":
+        payload["test_server_config"]["storage"]["archive_enabled"] = False
+    elif mismatch is not None:
+        payload[mismatch] = str(tmp_path / "foreign")
+    script = tmp_path / "fake-server"
+    script.write_text(
+        f"#!{sys.executable}\nimport sys\nprint({json.dumps(payload)!r}, flush=True)\nsys.stdin.read()\n"
+    )
+    script.chmod(0o755)
+
+    async def run():
+        server = ManagedServer(str(script), str(config), SEED, 2, directory)
+        if mismatch is None:
+            assert await server.start() == payload
+            assert server.expected == effective
+            assert (await server.stop())["exit_code"] == 0
+        else:
+            with pytest.raises(ValueError, match="startup"):
+                await server.start()
+            assert server.stopped and server.health["exit_code"] == 0
+
+    asyncio.run(run())
+
+
+def test_v2_config_requires_managed_startup_and_replay_storage(tmp_path):
+    config = _v2_server_config(tmp_path)
+    assert server_effective(config, 2) == server_effective(ROOT / "configs/test-server.toml", 2)
+    with pytest.raises(ValueError, match="managed"):
+        server_effective(config, 2, external=True)
+    config.write_text(config.read_text().replace("enabled = true", "enabled = false", 1))
+    with pytest.raises(ValueError, match="persistence"):
+        server_effective(config, 2)
 
 
 def test_replay_only_matches_actor_acceptances():

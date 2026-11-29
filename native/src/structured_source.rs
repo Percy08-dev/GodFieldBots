@@ -1474,7 +1474,7 @@ fn inspect_collection_inner(
                 require(
                     field(input.header_value(), "model_version")?
                         == if format.hpo() {
-                            "4"
+                            field(m, "model_version")?
                         } else if corrected {
                             "3"
                         } else {

@@ -6,7 +6,7 @@ from typing import Any
 
 from gf_common.domain import ContractError, Json, closed
 from gf_common.structured_tokens import validate_candidate_tokens, validate_frame_tokens
-from gf_models.structured_config import recorded_token_signature
+from gf_models.structured_config import recorded_token_signature, temporal_window_size
 from gf_models.structured_learning import BOOL_FIELDS, FRAME_FIELDS, LONG_FIELDS
 
 
@@ -48,8 +48,8 @@ def tensor_row(value: Json) -> Any:
 
 def score_numeric_row(network: Any,row: Any) -> tuple[Any,Any]:
     """Every operation uses this row's own geometry and original reduction order."""
-    if network.config.model_id != 'mlp':
-        raise ContractError('shared scoring requires MLP')
+    if network.config.model_id != 'mlp' or temporal_window_size(network.config) is not None:
+        raise ContractError('shared row scoring requires a current-frame MLP')
     context, cards = encode_numeric_frame(network, row)
     return score_numeric_heads(network, row, context, cards)
 

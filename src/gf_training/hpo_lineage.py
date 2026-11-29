@@ -168,7 +168,9 @@ def _checked_hpo_spec(state: Json) -> Json:
         normalized = player_runtime(spec["runtime"], game_concurrency=spec["operating"]["game_concurrency"])
         if normalized != spec["runtime"]:
             raise ContractError("normalized Rust player runtime declaration required")
-        validate_player_model(normalized, config["model"].get("model_id"), hpo=True, encoder=spec["encoder"])
+        model = config["model"]
+        validate_player_model(normalized, model.get("model_id"), hpo=True, encoder=spec["encoder"],
+                              model_version=model.get("version"), temporal_kind=model.get("temporal", {}).get("kind"))
         validate_sequence_numeric_budget(normalized, spec["operating"].get("numeric_budget_bytes"))
         if config["training"].get("device") != "cuda:0":
             raise ContractError("HPO6 requires CUDA learner execution")
@@ -222,7 +224,8 @@ def _checked_hpo_spec(state: Json) -> Json:
     if 'checkpoint_evaluation' in operating:
         persisted_checkpoint_evaluation(operating['checkpoint_evaluation'], schema_version=expected_schema,
             max_updates=operating['max_updates'], run_wall_seconds=timers['run_wall_seconds'],
-            finalization_seconds=timers['base_finalization_seconds'])
+            finalization_seconds=timers['base_finalization_seconds'],
+            training_concurrency=operating['game_concurrency'])
     if checksum(state.get("hpo_spec_sha256")) != digest(spec):
         raise ContractError("HPO immutable spec hash mismatch")
     return spec

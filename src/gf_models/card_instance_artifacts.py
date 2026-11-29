@@ -22,14 +22,14 @@ from gf_models.structured_binding import (
     ConfiguredNeuralModelV3,
     ConfiguredNeuralModelV4,
     child_cuda_visibility,
+    configured_model_hpo,
     configured_model_v3,
-    configured_model_v4,
     inference_model,
     input_binding_game_v3,
     policy_label_game_v3,
     policy_label_game_v4,
+    safe_options_game_hpo,
     safe_options_game_v3,
-    safe_options_game_v4,
 )
 from gf_models.structured_config import InferenceBindingV2
 from gf_models.structured_runtime import own_game_worker_settings_v3
@@ -51,8 +51,8 @@ def validate_neural_metadata(raw: Json, *, actions: ActionConfigV3, rules: CardI
     closed(raw, {"input_contract", "policy_options", "inference_manifest", "files"})
     if raw["input_contract"] != EXTERNAL_INPUT_CONTRACT:
         raise ContractError("retained external inference contract required")
-    v4 = type(raw["policy_options"]) is dict and raw["policy_options"].get("version") == "4"
-    safe_parser = safe_options_game_v4 if v4 else safe_options_game_v3
+    v4 = type(raw["policy_options"]) is dict and raw["policy_options"].get("version") in ("4", "5")
+    safe_parser = safe_options_game_hpo if v4 else safe_options_game_v3
     safe = safe_parser(raw["policy_options"], actions=actions, rules=rules)
     manifest = raw["inference_manifest"]
     metadata_parser = validate_game_inference_metadata_v4 if v4 else validate_game_inference_metadata
@@ -80,8 +80,8 @@ def validate_neural_metadata(raw: Json, *, actions: ActionConfigV3, rules: CardI
         raise ContractError("own inference CUDA visibility differs from child execution")
     own_game_worker_settings_v3(model.model_id, actions, safe, rules=rules)
     if v4:
-        from gf_models.hpo_config import model_config_v4
-        model = model_config_v4(safe["model"], layout=layout_for_contract(actions.action_contract))
+        from gf_models.hpo_config import hpo_model_config
+        model = hpo_model_config(safe["model"], layout=layout_for_contract(actions.action_contract))
     labeler = policy_label_game_v4 if v4 else policy_label_game_v3
     label = labeler(model, binding, safe["expected_manifest_digest"],
         action_contract=actions.action_contract, rules=rules, action_config_hash=digest(asdict(actions)),
@@ -140,11 +140,11 @@ class RetainedGameArtifacts:
                 if value.model_id not in ('random', 'heuristic') or label != value.model_id + '-card-instance-v2':
                     raise ContractError('noncanonical registry baseline binding')
                 continue
-            v4 = type(value.policy_options) is dict and value.policy_options.get("version") == "4"
+            v4 = type(value.policy_options) is dict and value.policy_options.get("version") in ("4", "5")
             if _hpo_pool_size is not None and not v4:
                 raise ContractError('HPO registry requires explicit model4 policies')
-            safe_parser = safe_options_game_v4 if v4 else safe_options_game_v3
-            configure = configured_model_v4 if v4 else configured_model_v3
+            safe_parser = safe_options_game_hpo if v4 else safe_options_game_v3
+            configure = configured_model_hpo if v4 else configured_model_v3
             safe = safe_parser(value.policy_options, actions=actions, rules=rules)
             configured = configure({**safe['model'], 'checkpoint': safe['checkpoint'],
                 'inference': safe['inference'], 'cuda_visible_devices': safe['cuda_visible_devices']}, layout=layout)
@@ -221,7 +221,7 @@ class RetainedGameArtifacts:
                 actions=actions, rules=rules, scan=self._scan)
             if canonical(manifest["model"]) != canonical(inference_model(model)):
                 raise ContractError("external artifact differs from configured Model3")
-            options = {"version": "4" if v4 else "3", "checkpoint": str(directory), "expected_manifest_digest": manifest_digest,
+            options = {"version": configured.version, "checkpoint": str(directory), "expected_manifest_digest": manifest_digest,
                 "model": asdict(model), "inference": asdict(configured.inference),
                 "cuda_visible_devices": child_cuda_visibility(configured.inference.device, configured.cuda_visible_devices),
                 **input_binding_game_v3(actions.action_contract, rules), "action_config_hash": digest(asdict(actions))}

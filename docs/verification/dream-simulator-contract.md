@@ -107,3 +107,9 @@ and wheel are under `runs/dream-compat/venv` and `runs/dream-compat/wheels`.
 | `sealed-audit.json` | `13cafbb6581b8d27e0184245af138f296842fa83a5f79250ce3cdc805598a100` |
 | `full-audit-by-batch.json` | `f3b5e5216075a00ee09df4e154d69580574925fedb209575416fd4abbe67b9b0` |
 | `audit-by-batch.py` | `133ebdef3eba376037715e05e4c36a4f7efe8625fd1d20d01da9a853829c2389` |
+
+The subsequent resume restored generation 7 and started the eighth collection.
+It then failed on the public redacted draw case recorded in
+[issue 0015](../issues/0015-hpo-concealed-dream-draw.md). The table above
+records the earlier seven-update acceptance. The run's current state is failed
+and quarantined.

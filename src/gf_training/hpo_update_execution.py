@@ -5,9 +5,21 @@ from typing import Any
 
 from gf_common.domain import ContractError, Json
 from gf_common.hpo_owned_tokens import _OwnedFrameTokens, _require_owned_endpoint
-from gf_models.structured_learning import StreamedLearningWindow, pack_candidates, pack_window
+from gf_models.structured_config import temporal_window_size
+from gf_models.structured_learning import (
+    StreamedLearningWindow,
+    pack_candidates,
+    pack_frames,
+    pack_window,
+)
 from gf_training.hpo_training_execution import TrainingExecutionSpec
-from gf_training.hpo_update_planning import UpdateGroup, execution_plan, group_frames, plan_groups
+from gf_training.hpo_update_planning import (
+    ExecutionPlan,
+    UpdateGroup,
+    execution_plan,
+    group_frames,
+    plan_groups,
+)
 
 METRICS = ('policy_loss','value_mse','entropy','approx_kl','total_loss')
 
@@ -37,6 +49,29 @@ def execution_groups(learner: Any, rollout: Any, logical: list[int], spec: Train
         device_bytes=learner._training_device_bytes if _device_bytes is None else _device_bytes, **native_options)
 
 
+def finite_window_forward(learner: Any, rollout: Any, indices: tuple[int, ...], endpoints: list[Any],
+                          plan: ExecutionPlan, *, native: bool, packed: bool) -> tuple[Any, Any, Any]:
+    history = plan.history
+    assert history is not None and plan.staging is not None
+    if native:
+        candidates = rollout.pack(learner.network, indices, 'candidates')
+    else:
+        candidates = pack_candidates(learner.network, [tokens for _, tokens in endpoints],
+                                     [rollout.vector(index) for index in indices])
+    window = StreamedLearningWindow(candidates, history.frames, plan.staging, [],
+                                    len(history.frames), candidates.transfer_count)
+
+    def pack_history(chunk: tuple[int, ...]) -> Any:
+        if native:
+            return rollout.pack_history_frames(learner.network, indices, history, chunk)
+        return pack_frames(learner.network, [history.frames[index] for index in chunk])
+
+    logs, values = learner.network._learning_finite_window(
+        window, history.indices, pack_history, _packed_hpo_mlp=packed,
+    )
+    return logs, values, window
+
+
 def group_forward(learner: Any, rollout: Any, group: UpdateGroup, spec: TrainingExecutionSpec,
                   forward: Any, *, _device_bytes: int | None = None) -> tuple[Any, Any, Any, Any, int, int]:
     from gf_training.rust_ppo_rollout import _RustTrainingRollout
@@ -58,7 +93,10 @@ def group_forward(learner: Any, rollout: Any, group: UpdateGroup, spec: Training
         selected_t = torch.tensor([selected],dtype=torch.int64,device=learner.binding.device)
         targets=[torch.tensor([number],dtype=torch.float32,device=learner.binding.device) for number in (old,advantage,target)]
         loss,metrics=endpoint_terms(logs[None],value[None],mask,selected_t,*targets,training=learner.training)
-        return loss,metrics,None,None,(1 if learner.model.model_id=='mlp' else lengths[0]),4
+        window_size = temporal_window_size(learner.model)
+        frames_encoded = (min(lengths[0], window_size) if window_size is not None else
+                          1 if learner.model.model_id == 'mlp' else lengths[0])
+        return loss,metrics,None,None,frames_encoded,4
     plan=group.plan or execution_plan(endpoints,learner.model,learner.binding,learner.training.tbptt_length,
         layout=learner.network.layout,reservation_bytes=learner._training_reservation_bytes,
         resident_bytes=rollout.resident_bytes,shared=group.shared,device_bytes=device_bytes)
@@ -66,10 +104,41 @@ def group_forward(learner: Any, rollout: Any, group: UpdateGroup, spec: Training
         from gf_training.hpo_update_planning import admit_execution_plan
         admit_execution_plan(plan,learner.model,learner.binding,reservation_bytes=learner._training_reservation_bytes,
             resident_bytes=rollout.resident_bytes,device_bytes=device_bytes)
+    if plan.history is not None:
+        logs, values, finite_window = finite_window_forward(
+            learner, rollout, group.indices, endpoints, plan, native=native,
+            packed=native and learner.binding.device != 'cpu' and spec.variant == 'microbatch',
+        )
+        raw = finite_window.operands
+        loss, metrics = endpoint_terms(logs, values, raw['mask'], raw['selected'], *raw['vectors'],
+                                       training=learner.training)
+        return loss, metrics, finite_window, None, finite_window.frame_count, finite_window.transfer_count
     frames=group_frames(endpoints,learner.model,group.shared)
     window: Any
     if native:
         scalar = learner.binding.device == 'cpu' or spec.variant in ('metrics', 'packed')
+        graph = getattr(learner.network, '_packed_hpo_frame_graph', None)
+        if graph is not None:
+            packed = not scalar and plan.staging is None
+            rows = len(group.indices)
+            fits = False
+            if graph.needs_admission(rows, packed=packed):
+                from gf_training.hpo_update_planning import UpdateCapacityError
+
+                assert device_bytes is not None
+                charge = graph.charge_bytes
+                if device_bytes > charge:
+                    limit = min(learner._training_reservation_bytes,
+                                learner.model.resources.max_owned_bytes, learner.binding.managed_budget_bytes)
+                    try:
+                        admit_execution_plan(plan, learner.model, learner.binding,
+                            reservation_bytes=limit - charge, resident_bytes=rollout.resident_bytes,
+                            device_bytes=device_bytes - charge)
+                    except UpdateCapacityError:
+                        pass  # The original eager plan has already been admitted.
+                    else:
+                        fits = True
+            graph.prepare(rows, packed=packed, fits=fits)
         if plan.staging is not None and not scalar:
             candidates = rollout.pack(learner.network, group.indices, 'candidates')
             window = StreamedLearningWindow(candidates, tuple(frames), plan.staging, [], len(frames), candidates.transfer_count)
@@ -83,8 +152,13 @@ def group_forward(learner: Any, rollout: Any, group: UpdateGroup, spec: Training
                     layout=learner.network.layout, reservation_bytes=learner._training_reservation_bytes,
                     device_bytes=device_bytes)
             window = rollout.pack(learner.network, group.indices)
-            logs, values = (learner.network._learning_serial(window, *endpoints[0], suffix) if scalar else
-                learner.network._learning_forward(window, lengths, suffix))
+            if scalar:
+                logs, values = learner.network._learning_serial(window, *endpoints[0], suffix)
+            else:
+                # The packed MLP plan covers FP32 one-hot tensors and one retained candidate chunk.
+                logs, values = learner.network._learning_forward(
+                    window, lengths, suffix, _packed_hpo_mlp=learner.model.model_id == 'mlp',
+                )
     elif plan.staging is not None and spec.variant!='packed':
         vectors = [rollout.vector(index) for index in group.indices]
         candidates=pack_candidates(learner.network,[tokens for _,tokens in endpoints],vectors)

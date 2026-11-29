@@ -1,0 +1,46 @@
+# Official Simulator v3 with the managed startup-v2 errors profile.
+# This HPO base supplies the server, model reference, and phase budgets.
+schema_version = 1
+kind = "experiment"
+
+[references]
+actions = "../actions/card-instance-v3-shared-defense-storage.toml"
+model = "../models/card-instance-mlp.toml"
+opponent = "../models/random.toml"
+preprocessing = "../preprocessing/card-instance-python.toml"
+
+[run]
+name = "hpo-rust-mlp-defense-v3-storage-base"
+output_dir = "/mnt/gf_data/ppo-hpo/defense-v3-startup-v2/parents"
+split = "train"
+wall_seconds = 3600
+admission_seconds = 2400
+execution_seconds = 2700
+finalization_seconds = 900
+sampling_seeds = [17]
+
+[server]
+gameplay_api = "v3"
+simulator_revision = "22053632b9c5f051a2c6c14408b15190d2e7a60d"
+source_dir = "/mnt/gf_data/simulator-releases/2205363/simulator"
+binary = "/mnt/gf_data/simulator-releases/2205363/simulator/target/release/gf-test-server"
+config = "../test-server-startup-v2.toml"
+fixed_seed_experiment = true
+
+[model.inference]
+device = "cuda:0"
+
+[training]
+algorithm = "ppo"
+device = "cuda:0"
+seeds = [17]
+
+[storage]
+budget_mib = 8192
+db_root = "/mnt/gf_data/ppo-hpo/defense-v3-startup-v2/originals"
+ram_root = "/dev/shm/godfieldbots/pack-work"
+# 収集中の原本SQLiteとSimulator作業領域を置くtmpfsです。
+collection_work_root = "/dev/shm/godfieldbots/collections"
+
+[preprocessing]
+memory_budget_mib = 12288

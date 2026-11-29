@@ -489,7 +489,7 @@ class SimulatorEnvironment:
                 expected = server.expected
             else:
                 url = self.settings.external_url
-                expected = server_effective(self.settings.server_config, None)
+                expected = server_effective(self.settings.server_config, None, external=True)
             health["expected_effective"] = expected
             client = self._new_client(url, expected_fingerprint=self.settings.expected_fingerprint or seed_fingerprint(group.seed),
                                     fixed_seed_experiment=self.settings.fixed_seed_experiment,

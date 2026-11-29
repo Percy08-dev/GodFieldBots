@@ -15,6 +15,7 @@ from gf_common.action_contract import engineering_contract, parse_action_contrac
 from gf_common.card_instance import (
     CARD_INSTANCE_SIMULATOR_REVISION,
     CORRECTED_SIMULATOR_REVISION,
+    SHARED_TESTSERVER_REVISION,
     ActionConfigV3,
     action_config_v3,
     card_instance_contract,
@@ -157,6 +158,22 @@ class ServerConfigV2(ServerConfig):
 class CorrectedServerConfigV2(ServerConfigV2):
     binary: str = "../GodFieldSimurator/target/release/gf-test-server"
     simulator_revision: str = CORRECTED_SIMULATOR_REVISION
+
+
+@dataclass(frozen=True)
+class SharedTestServerConfig(CorrectedServerConfigV2):
+    simulator_revision: str = SHARED_TESTSERVER_REVISION
+    shared_max_active_games: int = 512
+    shared_tokio_workers: int = 1
+
+
+_SHARED_TESTSERVER_KEYS = {"shared_max_active_games", "shared_tokio_workers"}
+
+
+def _card_server_type(values: Json, *, corrected: bool) -> type[ServerConfigV2]:
+    if values.keys() & _SHARED_TESTSERVER_KEYS:
+        return SharedTestServerConfig
+    return CorrectedServerConfigV2 if corrected else ServerConfigV2
 
 
 @dataclass(frozen=True)
@@ -375,7 +392,8 @@ def _validate_table(name: str, values: Json, *, context: Json | None = None) -> 
     elif name == "actions" and values.get("version") == "3":
         defaults = asdict(ActionConfigV3(action_contract=card_instance_contract()))
     elif name == "server" and values.get("gameplay_api") in ("v2", "v3"):
-        defaults = asdict(CorrectedServerConfigV2() if values.get("simulator_revision") == CORRECTED_SIMULATOR_REVISION else ServerConfigV2())
+        defaults = asdict(_card_server_type(
+            values, corrected=values.get("simulator_revision") == CORRECTED_SIMULATOR_REVISION)())
     elif name == "run" and context.get("actions", {}).get("version") in ("2", "3"):
         defaults = asdict(RunConfigV2())
         if "player_runtime" in values:
@@ -519,8 +537,7 @@ def load_config(path: str | Path, overrides: Json | None = None) -> LoadedConfig
         card_revision = selected_contract.simulator_revision
         if data["server"].get("simulator_revision") != card_revision or gameplay_api != selected_contract.gameplay_api:
             raise ContractError("Gameplay API and simulator revision must match the explicit pinned profile")
-        if is_corrected_contract(selected_contract):
-            card_server_cls = CorrectedServerConfigV2
+        card_server_cls = _card_server_type(data["server"], corrected=is_corrected_contract(selected_contract))
         base["actions"] = asdict(ActionConfigV3(action_contract=selected_contract))
         base["server"] = asdict(card_server_cls(gameplay_api=selected_contract.gameplay_api))
         base["run"] = asdict(RunConfigV2())
@@ -581,8 +598,7 @@ def _normalized_config(effective: Json, *, data: Json, inputs: tuple[Json, ...])
         if gameplay_api != selected_contract.gameplay_api:
             raise ContractError("Gameplay API must match the explicit pinned profile")
         card_revision = selected_contract.simulator_revision
-        if is_corrected_contract(selected_contract):
-            card_server_cls = CorrectedServerConfigV2
+        card_server_cls = _card_server_type(effective["server"], corrected=is_corrected_contract(selected_contract))
     for name in _TABLES:
         _validate_table(name, effective[name], context=effective)
     run = effective["run"]
@@ -769,7 +785,14 @@ def _validate_server_controls(server: Json, run: Json, *, revision: str) -> None
     if server["simulator_revision"] != revision:
         raise ContractError("unsupported simulator contract revision")
     if not server["fixed_seed_experiment"]:
-        raise ContractError("repeated server requires explicit fixed_seed_experiment")
+        raise ContractError("fixed-seed collection requires explicit fixed_seed_experiment")
+    if server.keys() & _SHARED_TESTSERVER_KEYS:
+        if (server["simulator_revision"] != SHARED_TESTSERVER_REVISION
+                or server.get("gameplay_api") != "v3"
+                or server["external_url"] is not None or server["expected_fingerprint"] is not None):
+            raise ContractError("shared TestServer requires its pinned managed V3 release")
+        integer(server.get("shared_max_active_games"), 1, 2**32 - 1)
+        integer(server.get("shared_tokio_workers"), 1, 2**32 - 1)
     if server["external_url"] is not None:
         from urllib.parse import urlsplit
         parts = urlsplit(server["external_url"])
@@ -789,8 +812,11 @@ def _validate_rust_player_profile(*, run: Json, server: Json, actions: Any,
                                   preprocessing: Any, hpo: bool = False,
                                   runtime: Json | None = None) -> None:
     expected_model = ConfiguredNeuralModelV4 if hpo else ConfiguredNeuralModelV3
+    from gf_common.rust_ppo_source import source_encoder
+
     validate_player_model(run.get("player_runtime", {}) if runtime is None else runtime,
-                          model.model_id, hpo=hpo)
+                          model.model_id, hpo=hpo, encoder=source_encoder({"run": run}),
+                          model_version=model.version, temporal_kind=model.temporal.kind)
     if not ((type(opponent) is ConfiguredNeuralModelV3 and opponent.model_id == "mlp")
             or (type(opponent) is ModelConfig and opponent.model_id in ("random", "heuristic"))
             or type(opponent) is RefreshHeuristicConfig):

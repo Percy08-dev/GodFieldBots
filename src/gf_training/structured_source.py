@@ -12,6 +12,7 @@ import math
 import os
 import re
 import stat
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -501,11 +502,19 @@ def _component_source_snapshot(directory: Path, *, actions: ActionConfigV2, sett
 
 def _inspect_component_collection(owner: _SourceOwner, actions: Any,
                                   expected_split: str | None, *, _game: bool = False,
-                                  _game_role: Any = None, _game_pending: Any = None) -> ComponentCollection:
+                                  _game_role: Any = None, _game_pending: Any = None,
+                                  _summary_only: bool = False) -> ComponentCollection:
     from gf_training.group_pack_game_source import PackedSourceOwner
     packed = type(owner) is PackedSourceOwner
     if packed and not _game:
         raise ContractError('packed original owner requires corrected game Source')
+    if _summary_only:
+        from gf_common.card_instance_collection import HpoEvaluationRole
+
+        if (not _game or not packed or not cast(PackedSourceOwner, owner)._owns_pool
+                or type(_game_role) is not HpoEvaluationRole or expected_split != 'validation'
+                or _game_pending is not None):
+            raise ContractError('summary verification requires independent Eval6 originals')
     manifest_name = 'manifest.json'
     if _game_pending is not None:
         from gf_common.card_instance_collection import FINAL_VALIDATION
@@ -514,6 +523,8 @@ def _inspect_component_collection(owner: _SourceOwner, actions: Any,
             raise ContractError('actual final-only pending collection token required')
         manifest_name = _game_pending.manifest_name()
     manifest = owner.object(owner.root / manifest_name)
+    if _summary_only and (manifest.get('schema_version') != 6 or 'execution_runtime' in manifest):
+        raise ContractError('summary verification requires independent Eval6 originals')
     if not _game and _game_role is not None:
         raise ContractError('corrected role cannot cross the engineering Source boundary')
     if _game:
@@ -524,7 +535,7 @@ def _inspect_component_collection(owner: _SourceOwner, actions: Any,
     else:
         episodes, specs = _manifest(manifest, actions, expected_split)
     outputs, accepted_count, closure_counts, missing_replays = _inspect_collection_content(
-        owner, actions, manifest, episodes, specs, _game=_game, packed=packed)
+        owner, actions, manifest, episodes, specs, _game=_game, packed=packed, _summary_only=_summary_only)
     from gf_common.card_instance_rules import card_instance_rules
     from gf_models.structured_binding import input_binding_game_v3
     proof = {'schema_version': 1, 'kind': 'card-instance-original-source-proof' if _game else 'structured-component-source-proof',
@@ -540,18 +551,10 @@ def _inspect_component_collection(owner: _SourceOwner, actions: Any,
 
 def _inspect_collection_content(owner: Any, actions: Any, manifest: Json,
                                 episodes: Json, specs: Any, *, _game: bool,
-                                packed: bool) -> tuple[list[ComponentEpisode], int, Json, list[str]]:
+                                packed: bool, _summary_only: bool = False) -> tuple[list[ComponentEpisode], int, Json, list[str]]:
     """Data-only Journal/candidate/Replay correspondence, no Source/proof issuance."""
-    if _game:
-        from gf_common.candidate_columns import validate_descriptor_v2
-        from gf_common.card_instance_rules import card_instance_rules
-        from gf_common.card_instance_validation import reconcile_replay as game_reconcile
-        from gf_common.card_instance_validation import replay_closure as game_closure
-        from gf_training.card_instance_journal import read_card_instance_journal
-        from gf_training.card_instance_source import _game_header
-        from gf_training.structured_rollout import game_episode_records
     from gf_training.group_pack_game_source import PackedSourceOwner
-    settings, deadline = owner.settings, owner.deadline
+
     report = owner.object(owner.root / 'report.json')
     if (type(report.get('schema_version')) is not int or report['schema_version'] != 1
             or type(report.get('planned_games')) is not int or type(report.get('natural_denominator')) is not int
@@ -580,128 +583,180 @@ def _inspect_collection_content(owner: Any, actions: Any, manifest: Json,
     closure_counts: Json = {}
     accepted_count = 0
     missing_replays = []
+    del expected_journals, replays
+    if _summary_only:
+        # The archive owns the decoded index and already pins its manifest and
+        # report exports. Count additional live containers and shared objects once.
+        assert type(owner) is PackedSourceOwner and owner.artifacts is not None
+        funded: set[int] = set()
+        _owned_bytes(owner.artifacts._index, funded)
+        pinned_base = owner.extra_owned_bytes + 65536 + sys.getsizeof(owner._entries)
+        for name, control in (('manifest.json', manifest), ('report.json', report)):
+            size = _owned_bytes(control, funded)
+            if name not in owner.artifacts._controls:
+                pinned_base += size
+        pinned_base += sys.getsizeof(funded) + sum(map(sys.getsizeof, funded))
     for group, spec in specs:
-        name, policies = spec['episode_id'], spec.get('policies')
-        episode = episodes[name]
-        if (not isinstance(policies, list) or len(policies) != 2 or episode.get('policies') != policies
-                or episode.get('seed') != group.get('seed') or episode.get('pair_id') != spec.get('pair_id')):
-            raise ContractError('original schedule/result identity mismatch')
-        if episode.get('end_kind') not in ('natural', 'truncated', 'aborted', 'cancelled', 'incomplete'):
-            raise ContractError('unknown original episode closure')
-        result = owner.object(owner.root / name / 'result.json')
-        if any(canonical(result.get(key)) != canonical(value) for key, value in episode.items()):
-            raise ContractError('original saved result differs from collection manifest')
-        groups = ([manifest['groups'][next(index for index, item in enumerate(manifest['schedule']) if any(row['episode_id'] == name for row in item['episodes']))]] if _game else
-                  [item for item in manifest.get('groups', []) if name in item.get('episode_ids', [])])
-        if len(groups) != 1:
-            raise ContractError('original episode group health missing/duplicated')
-        if episode['end_kind'] == 'natural' and (episode.get('failure') or any(episode.get('health', {}).values()) or group_health_failures(groups[0])):
-            raise ContractError('natural original episode has failure evidence')
-        closures = []
-        for viewer in (1, 2):
-            path = owner.root / name / f'player-{viewer}.jsonl'
-            if packed:
-                # One logical parser owns all journal JSON/table graph admission.
-                # Validate its original header against this collection before
-                # projecting any participant records.
-                data = read_card_instance_journal(path, actions=actions, deadline=deadline,
-                    artifacts=cast(PackedSourceOwner, owner).reader, artifact_prefix=name,
-                    max_jsonl_bytes=settings.max_source_file_mib * 1024**2,
-                    max_record_bytes=settings.max_record_mib * 1024**2)
-                _game_header(data.header, manifest, episode, spec, actions, viewer)
-            else:
-                raw = owner.read(path)
-                lines = raw.splitlines()
-                if any(len(line) > settings.max_record_mib * 1024**2 for line in lines):
-                    raise ResourceLimit('original journal record bound exceeded before parse')
-                rows = [_json(line) for line in lines]
-                if any(not isinstance(row, dict) for row in rows):
-                    raise ContractError('original journal objects required')
-                if not rows or rows[0].get('kind') != 'header':
-                    raise ContractError('original journal header required')
-                if _game:
-                    _game_header(rows[0], manifest, episode, spec, actions, viewer)
-                else:
-                    _header_identity(rows[0], manifest, episode, spec, actions, viewer)
-                for row in rows:
-                    if row.get('kind') == 'decision':
-                        descriptor = row.get('table', {})
-                        options: dict[str, Any] = {'expected_file': candidate_basename(viewer, row['decision']),
-                            'expected_frame_hash': row.get('frame', {}).get('frame_hash'), 'action_contract': actions.action_contract,
-                            'purpose': 'qualified_game' if _game else 'component', 'synthetic_capacity': False}
-                        if _game:
-                            _, size = validate_descriptor_v2(descriptor, layout=CORRECTED_CARD_INSTANCE_LAYOUT, **options)
-                        else:
-                            _, size = validate_descriptor(descriptor, **options)
-                        owner.charge(32 * size + 4096 * descriptor['count'] + 128 * descriptor['elements'] + 65536)
-                if _game:
-                    data = read_card_instance_journal(path, actions=actions, records=rows, deadline=deadline,
-                        max_jsonl_bytes=settings.max_source_file_mib * 1024**2, max_record_bytes=settings.max_record_mib * 1024**2)
-                else:
-                    data = read_structured_journal(path, records=rows, deadline=deadline,
-                        max_jsonl_bytes=settings.max_source_file_mib * 1024**2, max_record_bytes=settings.max_record_mib * 1024**2,
-                        action_contract=actions.action_contract, purpose='component', synthetic_capacity=False)
-            if data.logical_sidecars and not packed:
-                raise ContractError("filesystem Source rejects logical candidate byte evidence")
-            if packed and data.sidecars:
-                raise ContractError('packed Source rejects physical candidate evidence')
-            for logical in data.logical_sidecars:
-                relative = logical.name
-                if relative in referenced:
-                    raise ContractError('candidate sidecar referenced more than once')
-                referenced.add(relative)
-                cast(PackedSourceOwner, owner).remember(owner.root / relative, cast(PackedSourceOwner, owner).member_identity(relative), logical.sha256)
-            header = data.header
-            if data.end['end_kind'] != episode['end_kind'] or data.end['outcome'] != episode.get('outcome') or data.end['simulator_abort_reason'] != episode.get('simulator_abort_reason'):
-                raise ContractError('original closure/result mismatch')
-            for item in data.sidecars:
-                target = Path(item['path'])
-                owner._safe(target)
-                relative = target.relative_to(owner.root).as_posix()
-                if relative in referenced:
-                    raise ContractError('candidate sidecar referenced more than once')
-                referenced.add(relative)
-                owner.remember(target, tuple(item['identity']), item['sha256'])
-            decisions = [data.decisions[index] for index in data.accepted]
-            replay_path = owner.root / name / f'replay-player-{viewer}.json'
-            if (cast(PackedSourceOwner, owner).contains(replay_path) if packed else replay_path.exists() or replay_path.is_symlink()):
-                replay = owner.object(replay_path)
-                accepted_actions = [item.command['action'] for item in decisions]
-                if _game:
-                    game_reconcile(replay, viewer, accepted_actions, episode.get('outcome'),
-                                   action_contract=actions.action_contract)
-                    closure = game_closure(replay, header['game_id'], viewer, action_contract=actions.action_contract)
-                else:
-                    reconcile_replay(replay, viewer, accepted_actions, episode.get('outcome'))
-                    closure = replay_closure(replay, header['game_id'], viewer)
-                if closure is not None and closure['type'] == 'terminal' and episode.get('outcome') is None:
-                    raise ContractError('Replay cannot invent unknown natural outcome')
-                closures.append((True, closure))
-            elif episode['end_kind'] == 'natural' or not episode.get('health', {}).get('replay_or_finalization_failure'):
-                raise ContractError('missing original participant Replay')
-            else:
-                closures.append((False, None))
-                missing_replays.append(f'{name}/replay-player-{viewer}.json')
-            reason = None if episode['end_kind'] == 'natural' else episode.get('simulator_abort_reason') or episode.get('failure') or episode['end_kind']
-            parts = (data.bank, tuple(item.frame for item in decisions), tuple(item.generated.table for item in decisions),
-                tuple(item.selection for item in decisions), episode['end_kind'], episode.get('outcome'), reason)
-            records = (game_episode_records(*parts, actions=actions, rules=card_instance_rules()) if _game else
-                EpisodeRecords(*parts, action_contract=actions.action_contract, purpose='component', synthetic_capacity=False))
-            outputs.append(ComponentEpisode(name, viewer, header['model_id'], header['model_version'], records))
-            accepted_count += len(decisions)
-        present = [closure for exists, closure in closures if exists]
-        if len(present) == 2 and present[0] != present[1]:
-            raise ContractError('participant Replay closure conflict')
-        surviving = present[0] if present else None
-        if surviving is not None and surviving['type'] == 'aborted' and episode.get('simulator_abort_reason') is None:
-            raise ContractError('original abort Replay lacks projected diagnostic cause')
-        if episode.get('simulator_abort_reason') is not None and present and (surviving is None or surviving.get('reason') != episode['simulator_abort_reason'] or projected_abort_kind(surviving['reason']) != episode['end_kind']):
-            raise ContractError('original abort cause/Replay projection conflict')
+        episode = episodes[spec['episode_id']]
+        inspected, accepted, missing = _inspect_collection_episode(
+            owner, actions, manifest, episode, group, spec, referenced,
+            _game=_game, packed=packed, _summary_only=_summary_only,
+        )
+        outputs.extend(inspected)
+        accepted_count += accepted
+        missing_replays.extend(missing)
         closure_counts[episode['end_kind']] = closure_counts.get(episode['end_kind'], 0) + 1
+        if _summary_only:
+            # Only explicit facts escape the one-episode function boundary.
+            # A failed episode never reaches this retirement.
+            seen = funded.copy()
+            remaining = pinned_base + _owned_bytes((episodes, specs, owner.files, owner.inventories,
+                                                     closure_counts, missing_replays), seen)
+            for names in (all_columns, referenced):
+                remaining += sys.getsizeof(names) + sum(_owned_bytes(name, seen) for name in names)
+            del seen
+            owner.retire_decoded(retained_bytes=remaining)
     if referenced != all_columns:
         raise ContractError('missing/extra original candidate sidecars')
     owner.finalize()
     return outputs, accepted_count, closure_counts, missing_replays
+
+
+def _inspect_collection_episode(owner: Any, actions: Any, manifest: Json, episode: Json,
+                                group: Json, spec: Json, referenced: set[str], *, _game: bool,
+                                packed: bool, _summary_only: bool) -> tuple[list[ComponentEpisode], int, list[str]]:
+    """Verify both viewers, with no decoded episode aliases escaping summary mode."""
+    if _game:
+        from gf_common.candidate_columns import validate_descriptor_v2
+        from gf_common.card_instance_rules import card_instance_rules
+        from gf_common.card_instance_validation import reconcile_replay as game_reconcile
+        from gf_common.card_instance_validation import replay_closure as game_closure
+        from gf_training.card_instance_journal import read_card_instance_journal
+        from gf_training.card_instance_source import _game_header
+        from gf_training.structured_rollout import game_episode_records
+    from gf_training.group_pack_game_source import PackedSourceOwner
+    settings, deadline = owner.settings, owner.deadline
+    outputs: list[ComponentEpisode] = []
+    accepted_count = 0
+    missing_replays: list[str] = []
+    name, policies = spec['episode_id'], spec.get('policies')
+    if (not isinstance(policies, list) or len(policies) != 2 or episode.get('policies') != policies
+            or episode.get('seed') != group.get('seed') or episode.get('pair_id') != spec.get('pair_id')):
+        raise ContractError('original schedule/result identity mismatch')
+    if episode.get('end_kind') not in ('natural', 'truncated', 'aborted', 'cancelled', 'incomplete'):
+        raise ContractError('unknown original episode closure')
+    read_object = (lambda path: _SourceOwner.object(owner, path)) if _summary_only else owner.object
+    result = read_object(owner.root / name / 'result.json')
+    if any(canonical(result.get(key)) != canonical(value) for key, value in episode.items()):
+        raise ContractError('original saved result differs from collection manifest')
+    groups = ([manifest['groups'][next(index for index, item in enumerate(manifest['schedule']) if any(row['episode_id'] == name for row in item['episodes']))]] if _game else
+              [item for item in manifest.get('groups', []) if name in item.get('episode_ids', [])])
+    if len(groups) != 1:
+        raise ContractError('original episode group health missing/duplicated')
+    if episode['end_kind'] == 'natural' and (episode.get('failure') or any(episode.get('health', {}).values()) or group_health_failures(groups[0])):
+        raise ContractError('natural original episode has failure evidence')
+    closures = []
+    for viewer in (1, 2):
+        path = owner.root / name / f'player-{viewer}.jsonl'
+        if packed:
+            # One logical parser owns all journal JSON/table graph admission.
+            # Validate its original header against this collection before
+            # projecting any participant records.
+            data = read_card_instance_journal(path, actions=actions, deadline=deadline,
+                artifacts=cast(PackedSourceOwner, owner).reader, artifact_prefix=name,
+                max_jsonl_bytes=settings.max_source_file_mib * 1024**2,
+                max_record_bytes=settings.max_record_mib * 1024**2)
+            _game_header(data.header, manifest, episode, spec, actions, viewer)
+        else:
+            raw = owner.read(path)
+            lines = raw.splitlines()
+            if any(len(line) > settings.max_record_mib * 1024**2 for line in lines):
+                raise ResourceLimit('original journal record bound exceeded before parse')
+            rows = [_json(line) for line in lines]
+            if any(not isinstance(row, dict) for row in rows):
+                raise ContractError('original journal objects required')
+            if not rows or rows[0].get('kind') != 'header':
+                raise ContractError('original journal header required')
+            if _game:
+                _game_header(rows[0], manifest, episode, spec, actions, viewer)
+            else:
+                _header_identity(rows[0], manifest, episode, spec, actions, viewer)
+            for row in rows:
+                if row.get('kind') == 'decision':
+                    descriptor = row.get('table', {})
+                    options: dict[str, Any] = {'expected_file': candidate_basename(viewer, row['decision']),
+                        'expected_frame_hash': row.get('frame', {}).get('frame_hash'), 'action_contract': actions.action_contract,
+                        'purpose': 'qualified_game' if _game else 'component', 'synthetic_capacity': False}
+                    if _game:
+                        _, size = validate_descriptor_v2(descriptor, layout=CORRECTED_CARD_INSTANCE_LAYOUT, **options)
+                    else:
+                        _, size = validate_descriptor(descriptor, **options)
+                    owner.charge(32 * size + 4096 * descriptor['count'] + 128 * descriptor['elements'] + 65536)
+            if _game:
+                data = read_card_instance_journal(path, actions=actions, records=rows, deadline=deadline,
+                    max_jsonl_bytes=settings.max_source_file_mib * 1024**2, max_record_bytes=settings.max_record_mib * 1024**2)
+            else:
+                data = read_structured_journal(path, records=rows, deadline=deadline,
+                    max_jsonl_bytes=settings.max_source_file_mib * 1024**2, max_record_bytes=settings.max_record_mib * 1024**2,
+                    action_contract=actions.action_contract, purpose='component', synthetic_capacity=False)
+        if data.logical_sidecars and not packed:
+            raise ContractError("filesystem Source rejects logical candidate byte evidence")
+        if packed and data.sidecars:
+            raise ContractError('packed Source rejects physical candidate evidence')
+        for logical in data.logical_sidecars:
+            relative = logical.name
+            if relative in referenced:
+                raise ContractError('candidate sidecar referenced more than once')
+            referenced.add(relative)
+            cast(PackedSourceOwner, owner).remember(owner.root / relative, cast(PackedSourceOwner, owner).member_identity(relative), logical.sha256)
+        header = data.header
+        if data.end['end_kind'] != episode['end_kind'] or data.end['outcome'] != episode.get('outcome') or data.end['simulator_abort_reason'] != episode.get('simulator_abort_reason'):
+            raise ContractError('original closure/result mismatch')
+        for item in data.sidecars:
+            target = Path(item['path'])
+            owner._safe(target)
+            relative = target.relative_to(owner.root).as_posix()
+            if relative in referenced:
+                raise ContractError('candidate sidecar referenced more than once')
+            referenced.add(relative)
+            owner.remember(target, tuple(item['identity']), item['sha256'])
+        decisions = [data.decisions[index] for index in data.accepted]
+        replay_path = owner.root / name / f'replay-player-{viewer}.json'
+        if (cast(PackedSourceOwner, owner).contains(replay_path) if packed else replay_path.exists() or replay_path.is_symlink()):
+            replay = read_object(replay_path)
+            accepted_actions = [item.command['action'] for item in decisions]
+            if _game:
+                game_reconcile(replay, viewer, accepted_actions, episode.get('outcome'),
+                               action_contract=actions.action_contract)
+                closure = game_closure(replay, header['game_id'], viewer, action_contract=actions.action_contract)
+            else:
+                reconcile_replay(replay, viewer, accepted_actions, episode.get('outcome'))
+                closure = replay_closure(replay, header['game_id'], viewer)
+            if closure is not None and closure['type'] == 'terminal' and episode.get('outcome') is None:
+                raise ContractError('Replay cannot invent unknown natural outcome')
+            closures.append((True, closure))
+        elif episode['end_kind'] == 'natural' or not episode.get('health', {}).get('replay_or_finalization_failure'):
+            raise ContractError('missing original participant Replay')
+        else:
+            closures.append((False, None))
+            missing_replays.append(f'{name}/replay-player-{viewer}.json')
+        reason = None if episode['end_kind'] == 'natural' else episode.get('simulator_abort_reason') or episode.get('failure') or episode['end_kind']
+        parts = (data.bank, tuple(item.frame for item in decisions), tuple(item.generated.table for item in decisions),
+            tuple(item.selection for item in decisions), episode['end_kind'], episode.get('outcome'), reason)
+        records = (game_episode_records(*parts, actions=actions, rules=card_instance_rules()) if _game else
+            EpisodeRecords(*parts, action_contract=actions.action_contract, purpose='component', synthetic_capacity=False))
+        if not _summary_only:
+            outputs.append(ComponentEpisode(name, viewer, header['model_id'], header['model_version'], records))
+        accepted_count += len(decisions)
+    present = [closure for exists, closure in closures if exists]
+    if len(present) == 2 and present[0] != present[1]:
+        raise ContractError('participant Replay closure conflict')
+    surviving = present[0] if present else None
+    if surviving is not None and surviving['type'] == 'aborted' and episode.get('simulator_abort_reason') is None:
+        raise ContractError('original abort Replay lacks projected diagnostic cause')
+    if episode.get('simulator_abort_reason') is not None and present and (surviving is None or surviving.get('reason') != episode['simulator_abort_reason'] or projected_abort_kind(surviving['reason']) != episode['end_kind']):
+        raise ContractError('original abort cause/Replay projection conflict')
+    return outputs, accepted_count, missing_replays
 
 
 def component_episode_records(collection: ComponentCollection, *, learner_seats: dict[str, int]) -> tuple[EpisodeRecords, ...]:

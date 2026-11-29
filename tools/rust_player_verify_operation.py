@@ -162,6 +162,7 @@ def metric_data(row: Json, *, observation_id: str, boot_id: str, run_id: str,
 def _validate_inference_totals(value: Json) -> None:
     from gf_common.rust_player import (
         BATCHED_TORCH_INFERENCE,
+        BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE,
         BATCHED_TORCH_SEQUENCE_INFERENCE,
         RUST_BATCHED_TORCH_GRAPH_RECIPE,
     )
@@ -178,13 +179,14 @@ def _validate_inference_totals(value: Json) -> None:
         integer(reserved, allocated)
     width = row['batch_width']
     if row['recipe'] in (BATCHED_TORCH_INFERENCE, RUST_BATCHED_TORCH_GRAPH_RECIPE,
-                         BATCHED_TORCH_SEQUENCE_INFERENCE):
+                         BATCHED_TORCH_SEQUENCE_INFERENCE, BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE):
         integer(width, 1)
         if allocated is None or any(size > width for size in counts):
             raise ContractError('batched CUDA inference totals require device peaks and fixed geometry')
     elif row['recipe'] != 'scalar-torch-v1' or width is not None or counts or groups or useful or dummy:
         raise ContractError('invalid scalar inference totals')
-    if row['recipe'] == RUST_BATCHED_TORCH_GRAPH_RECIPE:
+    if (row['recipe'] == RUST_BATCHED_TORCH_GRAPH_RECIPE
+            or row['recipe'] == BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE and 'graph_replays' in row):
         if integer(row.get('graph_replays'), 0, groups) and width != 32:
             raise ContractError('CUDA Graph replay totals require fixed width 32')
     elif 'graph_replays' in row:
@@ -512,7 +514,8 @@ def _configuration(path: Path, lane: str, *, run_id: str | None, learning_seed: 
     if lane == 'native-hpo':
         from gf_common.rust_player import validate_player_model
         spec = cfg.hpo_spec
-        validate_player_model(spec['runtime'], cfg.model.model_id, hpo=True, encoder=spec['encoder'])
+        validate_player_model(spec['runtime'], cfg.model.model_id, hpo=True, encoder=spec['encoder'],
+                              model_version=cfg.model.version, temporal_kind=cfg.model.temporal.kind)
     return loaded
 
 
@@ -1054,7 +1057,7 @@ def _telemetry(directory: Path | None, *, observer: Json, audit: Json, observati
     measurement_scope = audit.get('measurement_scope')
     operations = ({measurement_scope['operation_id']} if measurement_scope is not None
         and measurement_scope['operation_id'] is not None else set())
-    metrics, events, profiles = [], [], []
+    metrics, events, profiles, learner_graphs = [], [], [], []
     trace_paths = set()
     trace_files = {path for path in directory.glob('*.trace.json')}
     current_updates = _measurement_updates(audit)
@@ -1104,6 +1107,15 @@ def _telemetry(directory: Path | None, *, observer: Json, audit: Json, observati
                 trace_paths.add(trace)
             profiles.append({'record': row, 'gpu_event_metrics': None,
                 'limitation': 'exact trace event parser not pinned; host sums are not GPU event durations'})
+        elif kind == 'rust-player-hpo-frame-graph-v1':
+            closed(row, {'schema_version', 'kind', 'observation_id', 'owner', 'clock',
+                         'scope', 'monotonic_ns', 'groups', 'replays'})
+            _pairing(row, **options)
+            if row['scope']['phase'] != 'update' or row['owner']['role'] != 'host':
+                raise ContractError('learner frame Graph diagnostics require their update host')
+            integer(row['monotonic_ns'], interval[0], interval[1])
+            integer(row['replays'], 0, integer(row['groups'], 1))
+            learner_graphs.append(row)
         else:
             raise ContractError('unsupported diagnostics record; no guessed interpretation')
         if (row['owner']['pid'], row['owner']['start_ticks']) not in identities:
@@ -1203,7 +1215,8 @@ def _telemetry(directory: Path | None, *, observer: Json, audit: Json, observati
         'collection_coverage': collection_coverage,
         'complete': bool(metrics) and not errors and all(row['complete'] for row in metrics)
             and all(row['record']['complete'] for row in profiles),
-        'errors': errors, 'limitations': ['owner/scope phases remain distinct; host stages are not CUDA event times']}
+        'errors': errors, 'limitations': ['owner/scope phases remain distinct; host stages are not CUDA event times']
+    } | ({'learner_frame_graph': learner_graphs} if learner_graphs else {})
 
 
 def verify_operation(*, config_path: Path, parent: Path, observer_directory: Path,

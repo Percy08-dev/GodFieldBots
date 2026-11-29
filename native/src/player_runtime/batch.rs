@@ -98,6 +98,10 @@ impl Drop for Admission<'_> {
     }
 }
 impl Dispatcher {
+    pub(super) fn requires_retirement_ack(&self) -> bool {
+        self.sequence
+    }
+
     pub fn new(
         capacity: usize,
         max_batch: usize,

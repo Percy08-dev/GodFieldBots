@@ -286,7 +286,7 @@ class RustRestoredPolicy:
                 maximum=MAX_BANK_BYTES, budget=audit.budget, scan=audit.scan,
                 partial_banks=audit._partial_banks, decodes=audit._decodes)
             audit._partial_banks.remove(self.inference)
-            if self.model.version == '4':
+            if self.model.version in ('4', '5'):
                 from gf_models.hpo_owned_inference import _validate_inference_content
                 _validate_inference_content(self.inference,
                     {key: value for key, value in self.manifest.items() if key != 'weights'},

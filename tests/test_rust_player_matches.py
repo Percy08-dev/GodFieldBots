@@ -1,7 +1,9 @@
 """Managed pump ordering/ownership fixtures; no game or Source authority."""
 import asyncio
+import json
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -17,12 +19,16 @@ class Controls:
 
 
 def pump_fixture(tmp_path, monkeypatch, *, failure=None, concurrency=2, http_diagnostics=None,
-                 native_rollout=False, player_worker_threads=None):
+                 native_rollout=False, player_worker_threads=None, startup_v2=False, shared_capacity=None):
     from gf_training import rust_player_matches as module
     events, servers = [], []
     execution, cleanup = time.monotonic()+30, time.monotonic()+40
-    groups = tuple(EpisodeGroup(f'seed-{i}', tuple(EpisodeSpec(f'e{i}{j}', ('p1', 'p2'), (1, 2),
+    shared = shared_capacity is not None
+    groups = tuple(EpisodeGroup(str(uuid.UUID(int=i+1)) if shared else f'seed-{i}',
+        tuple(EpisodeSpec(f'e{i}{j}', ('p1', 'p2'), (1, 2),
         f'pair-{i}', 1) for j in range(2))) for i in range(3))
+    game_ids = {ep.episode_id: f"{i:026d}" if shared else f"game-{ep.episode_id}"
+                for i, ep in enumerate(ep for group in groups for ep in group.episodes)}
     policies = (PolicyJournalContext({'kind': 'random'}, {'policy': 'p1'}),
         PolicyJournalContext({'kind': 'heuristic'}, {'policy': 'p2'}))
     actions, rules = Controls(1), Controls(2)
@@ -33,7 +39,7 @@ def pump_fixture(tmp_path, monkeypatch, *, failure=None, concurrency=2, http_dia
         ('terminal', 'e11'), ('terminal', 'e20'), ('terminal', 'e01'), ('terminal', 'e21')]
     class Runtime:
         def __init__(self):
-            self.bundles = [SimpleNamespace(id=i, kind=kind, episode=ep, game='game-'+ep,
+            self.bundles = [SimpleNamespace(id=i, kind=kind, episode=ep, game=game_ids[ep],
                 transport_sha256=str(i), reserved_bytes=i+1, written=False) for i, (kind, ep) in enumerate(arrivals)]
             for bundle in self.bundles:
                 bundle._http_diagnostics = lambda: (1, 0, 1, False)
@@ -70,16 +76,31 @@ def pump_fixture(tmp_path, monkeypatch, *, failure=None, concurrency=2, http_dia
             events.append(('wait',))
         def completed_reports(self, keys):
             events.append(('reports', tuple(keys)))
-            return [{'run': run, 'trial': trial, 'episode': ep} for run, trial, ep in keys]
+            rows = [{'run': run, 'trial': trial, 'episode': ep} for run, trial, ep in keys]
+            if shared:
+                for row in rows:
+                    episode = row['episode']
+                    game = game_ids[episode]
+                    row['report'] = {'game': game, 'shared_slot': {
+                        'slot_id': 'wrong-slot' if failure == 'shared-slot' else episode,
+                        'state': 'created', 'game_id': game}}
+            return rows
     runtime = Runtime()
     pump = module.RustMatchPump(runtime)
     class Server:
         def __init__(self, binary, config, seed, count, directory, **kwargs):
             self.index, self.stopped = len(servers), False
             self.process, self.expected = object(), {'seed': seed}
-            self.health = {'exit_code': 0}
+            self.health = ({'exit_code': 0, 'shutdown': 'exited_before_stop' if failure == 'shared-stop'
+                           else 'stdin_eof'} if shared else {'exit_code': 0})
             self.http_capture = kwargs.pop('http_capture', None)
-            assert binary == 'binary' and config == 'config' and count == 2
+            if shared:
+                assert count == 6 and seed is None and directory.name == 'shared-server'
+                self.plan = kwargs.pop('shared_plan')
+                assert kwargs.pop('shared_max_active_games') == min(shared_capacity, 6)
+                assert kwargs.pop('shared_tokio_workers') == 3
+                self.shared_token_path = directory / 'management-token'
+            assert binary == 'binary' and config == 'config' and count == (6 if shared else 2)
             assert kwargs == {'startup_seconds': 5., 'shutdown_seconds': 7.,
                 'cleanup_deadline': cleanup, 'strict_cleanup_deadline': True}
             servers.append(self); events.append(('acquire', self.index))
@@ -87,14 +108,27 @@ def pump_fixture(tmp_path, monkeypatch, *, failure=None, concurrency=2, http_dia
             assert self in pump.servers.values()
             assert pump.server_history[self.index] == {'server': self, 'runtime_evidence': None}
             if failure == 'start': raise OSError('original server start failure')
+            effective = self.expected
+            if shared:
+                return {'base_url': 'http://actual', 'shared_test_server_info': {
+                    'effective_config': effective}}
+            if startup_v2:
+                effective = {**effective, 'schema_version': 2, 'storage': {'http_log_mode': 'errors'}}
             return {'base_url': 'http://actual', 'test_server_info': {'seed_fingerprint': 'fingerprint'},
-                'test_server_config': self.expected}
+                'test_server_config': effective}
+        async def attest_shared(self, startup, *, deadline, request_seconds, facts):
+            assert shared and startup['shared_test_server_info']['effective_config'] == self.expected
+            assert deadline == execution and request_seconds == 9.
+            if facts is not None:
+                facts.observe_response(200)
+            events.append(('attest-shared', self.index))
         async def stop(self):
             self.stopped = True; events.append(('stop', self.index))
             return self.health
         async def settle_http(self, **facts):
             assert self.stopped and facts == {'deadline': cleanup, 'abnormal': False,
-                'responses': 2, 'error_responses': 0, 'transport_errors': 2}
+                'responses': 7 if shared else 2, 'error_responses': 0,
+                'transport_errors': 6 if shared else 2}
             events.append(('http-settle', self.index))
             return {'status': 'archived'}
     class Evidence:
@@ -139,6 +173,9 @@ def pump_fixture(tmp_path, monkeypatch, *, failure=None, concurrency=2, http_dia
     writer = Writer()
     monkeypatch.setattr(module, 'ManagedServer', Server)
     server_config = SimpleNamespace(binary='binary', config='config', startup_seconds=5., shutdown_seconds=7., request_seconds=9.)
+    if shared:
+        server_config.shared_max_active_games = shared_capacity
+        server_config.shared_tokio_workers = 3
     def execute(*, batch_id='batch', output=tmp_path):
         return pump.execute(groups, contexts, writer, server=server_config, actions=actions,
             max_decisions=11, output=output, execution_deadline=execution, cleanup_deadline=cleanup,
@@ -146,6 +183,70 @@ def pump_fixture(tmp_path, monkeypatch, *, failure=None, concurrency=2, http_dia
             **({} if player_worker_threads is None else {'player_worker_threads': player_worker_threads}),
             **({} if http_diagnostics is None else {'http_diagnostics': http_diagnostics}))
     return pump, runtime, writer, contexts, servers, events, execute
+
+
+def test_shared_testserver_owns_whole_plan_and_stops_after_native_drain(tmp_path, monkeypatch):
+    from gf_common.hpo_storage import HPODiagnosticsConfig
+    from gf_simulator_client.http import seed_fingerprint
+
+    pump, runtime, writer, _, servers, events, execute = pump_fixture(
+        tmp_path, monkeypatch, concurrency=2, shared_capacity=2,
+        http_diagnostics=HPODiagnosticsConfig(str(tmp_path / 'ram'), str(tmp_path / 'archive')))
+    execution = asyncio.run(execute())
+
+    assert list(pump.servers.values()) == servers and len(servers) == 1
+    assert runtime.start_batches == [('e00', 'e01', 'e10', 'e11', 'e20', 'e21')]
+    plan = json.loads(servers[0].plan)
+    assert plan['max_active_games'] == 2
+    assert [s['slot_id'] for s in plan['slots']] == list(runtime.start_batches[0])
+    assert len(writer.contexts) == 3 and len({s['seed'] for s in plan['slots']}) == 3
+    for slot, spec in zip(plan['slots'], runtime.started, strict=True):
+        native_server = spec['server']
+        assert native_server['shared']['slot_id'] == slot['slot_id']
+        assert native_server['shared']['token_path'] == str(servers[0].shared_token_path)
+        assert native_server['expected_fingerprint'] == seed_fingerprint(slot['seed'])
+    assert events.index(('receipt', 0)) < events.index(('attest-shared', 0)) < events.index(('start', 'e00'))
+    assert all(events.index(('ack', i)) < events.index(('stop', 0)) for i in range(7))
+    assert events.index(('wait',)) < events.index(('stop', 0))
+    assert events.index(('stop', 0)) < events.index(('http-settle', 0))
+    assert servers[0].http_capture.pair_id == 'shared-server'
+    assert len({id(group['runtime_evidence']) for group in execution.completed_groups.values()}) == 1
+    assert [s['slot_id'] for group in execution.completed_groups.values()
+            for s in group['shared_slots']] == list(runtime.start_batches[0])
+
+
+def test_shared_native_journal_accepts_plan_larger_than_concurrent_games(tmp_path, monkeypatch):
+    _, runtime, writer, _, _, events, execute = pump_fixture(
+        tmp_path, monkeypatch, concurrency=2, shared_capacity=2, native_rollout=True)
+    runtime.bundles = [bundle for bundle in runtime.bundles if bundle.kind == "terminal"]
+
+    def next_terminal(deadline):
+        terminal = runtime.next_storage(deadline)
+        return SimpleNamespace(prior_receipts=lambda: b"[]", bundle=lambda: terminal)
+
+    writer._rollout = SimpleNamespace(next_terminal=next_terminal)
+    writer.accept_rollout = lambda bundle, _: writer.accept(bundle)
+    writer._finish_rollout_read = lambda *, failed: events.append(("finish", failed))
+
+    matches = asyncio.run(execute())
+    assert matches.total == 6
+    assert len(runtime.start_batches) == 1 and len(runtime.start_batches[0]) == 6
+    assert events.index(("finish", False)) < events.index(("stop", 0))
+    assert {event[1] for event in events if event[0] == "ack"} == set(range(1, 7))
+
+
+@pytest.mark.parametrize(("condition", "message"), (
+    ("shared-stop", "graceful shutdown"),
+    ("shared-slot", "slot receipt"),
+))
+def test_shared_testserver_requires_stop_and_matching_slot_receipts(tmp_path, monkeypatch, condition, message):
+    from gf_common.domain import ContractError
+
+    _, _, _, _, servers, _, execute = pump_fixture(
+        tmp_path, monkeypatch, concurrency=2, shared_capacity=2, failure=condition)
+    with pytest.raises(ContractError, match=message):
+        asyncio.run(execute())
+    assert len(servers) == 1 and servers[0].stopped
 
 
 def test_parallel_native_startup_joins_bounded_groups_before_planned_bind_and_wave(tmp_path, monkeypatch):
@@ -302,6 +403,16 @@ def test_parallel_native_attestation_drains_original_readers_through_repeat_canc
     second = None if failure else {'executed': {'pid': 101}}
     assert pump.server_history[1]['runtime_evidence'] == second
     assert not runtime.started and not writer.contexts
+
+
+def test_match_pump_uses_v1_http_projection_and_keeps_v2_startup_evidence(tmp_path, monkeypatch):
+    _, runtime, _, _, servers, _, execute = pump_fixture(tmp_path, monkeypatch, startup_v2=True)
+    result = asyncio.run(execute())
+    for spec in runtime.started:
+        expected = servers[int(spec['episode'][1])].expected
+        assert spec['server']['expected_effective'] == expected
+    for group in result.completed_groups.values():
+        assert group['startup']['test_server_config']['schema_version'] == 2
 
 
 def test_match_pump_preserves_slots_write_ack_arrival_and_plan_report_order(tmp_path, monkeypatch):

@@ -38,11 +38,12 @@ def policy_binding_data(*, model: Any, binding: Any, directory: Path, manifest_d
         input_binding_game_v3,
         policy_label_game_v3,
         policy_label_game_v4,
+        safe_options_game_hpo,
         safe_options_game_v3,
-        safe_options_game_v4,
     )
-    parser = safe_options_game_v4 if model.version == '4' else safe_options_game_v3
-    labeler = policy_label_game_v4 if model.version == '4' else policy_label_game_v3
+    modern = model.version in ('4', '5')
+    parser = safe_options_game_hpo if modern else safe_options_game_v3
+    labeler = policy_label_game_v4 if modern else policy_label_game_v3
     visibility = child_cuda_visibility(binding.device, os.environ.get('CUDA_VISIBLE_DEVICES'))
     options = parser({'version': model.version, 'checkpoint': str(directory),
         'expected_manifest_digest': manifest_digest, 'model': asdict(model),

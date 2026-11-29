@@ -31,7 +31,7 @@ def validate_run(value: Json, *, hpo: bool = False) -> Json:
     raw = closed(value, set(_RUN) | extra, set(_RUN_OBSERVATIONS))
     if (type(raw['schema_version']) is not int or raw['schema_version'] != 5
             or raw['run_variant'] != ('hpo-ppo-owned-rust-player-v1' if hpo else 'ppo-rust-player-v1') or raw['algorithm'] != 'ppo'
-            or raw['model_version'] != ('4' if hpo else '3')
+            or raw['model_version'] not in (('4', '5') if hpo else ('3',))
             or raw['status'] not in ('running', 'paused', 'complete', 'incomplete', 'failed')
             or raw['host_result'] not in (None, 'awaiting-supervised-finalization')
             or type(raw['invocations']) is not dict):
@@ -44,7 +44,11 @@ def validate_run(value: Json, *, hpo: bool = False) -> Json:
     effective = raw['effective_config']
     if raw['model_id'] != effective['model']['model_id']:
         raise ContractError('Run5 model identity differs from its effective config')
-    validate_player_model(bound['runtime'], raw['model_id'], hpo=hpo, encoder=source_encoder(effective))
+    model = effective['model']
+    if raw['model_version'] != model['version']:
+        raise ContractError('Rust player state model version differs from effective config')
+    validate_player_model(bound['runtime'], raw['model_id'], hpo=hpo, encoder=source_encoder(effective),
+                          model_version=model['version'], temporal_kind=model['temporal']['kind'])
     for name in ('updates', 'accepted_decisions', 'optimizer_steps'):
         integer(raw[name], 0)
     if hpo:

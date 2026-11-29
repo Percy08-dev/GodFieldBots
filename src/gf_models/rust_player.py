@@ -20,6 +20,7 @@ import numpy as np
 from gf_common.domain import ContractError, digest
 from gf_common.rust_player import (
     BATCHED_TORCH_INFERENCE,
+    BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE,
     BATCHED_TORCH_SEQUENCE_INFERENCE,
     RUST_BATCHED_TORCH_GRAPH_RECIPE,
 )
@@ -30,9 +31,15 @@ from gf_models.rust_player_sequence import (
     SequenceState,
     cache_bytes,
     grouped_step,
+    pending_step_bytes,
     temporal_scratch,
 )
-from gf_models.structured_config import MAX_TENSOR_BYTES
+from gf_models.structured_config import (
+    MAX_TENSOR_BYTES,
+    temporal_window_size,
+    uses_padded_event_lengths,
+    uses_parallel_window,
+)
 from gf_models.torch_runtime import serialized_torch
 
 if TYPE_CHECKING:
@@ -149,13 +156,14 @@ class RustPlayerInference:
         if device_account is not None and device_account.serving_device != device:
             raise ContractError('actual inference/account serving role differs')
         if inference_recipe not in (None, BATCHED_TORCH_INFERENCE, RUST_BATCHED_TORCH_GRAPH_RECIPE,
-                                     BATCHED_TORCH_SEQUENCE_INFERENCE):
+                                     BATCHED_TORCH_SEQUENCE_INFERENCE, BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE):
             raise ContractError("unknown Rust player inference recipe")
         if inference_recipe is not None and device != 'cpu' and device_account is None:
             raise ContractError("batched CUDA inference needs the actual device account")
         self.device, self.device_account = device, device_account
         self.inference_recipe = inference_recipe
         self._sequence = SequenceState() if self.sequence_enabled else None
+        self._sequence_inference_mode = False
         self._collection: dict[str, tuple[BatchGeometry, dict[BatchShape, BatchEstimate | None]]] = {}
         self._sequence_groups: dict[str, tuple[BatchGeometry, dict[BatchShape, tuple[BatchEstimate, int]]]] = {}
         self._collection_graph: CollectionCudaGraph | None = None
@@ -237,19 +245,23 @@ class RustPlayerInference:
 
     def retire_device_failure(self, *, dispatcher: Any = None) -> None:
         """Only after the original producer stopped; actual GPU fence precedes credit."""
+        self._retire_stopped_service(dispatcher, joined_sequence=False)
+
+    def _retire_stopped_service(self, dispatcher: Any, *, joined_sequence: bool) -> None:
         from tensordict import NonTensorData, TensorDict
 
         with serialized_torch():
             account = getattr(self, 'device_account', None)
             hold = account._active if account is not None else None
-            if self.collection_graph_active and (dispatcher is None
-                    or dispatcher.checkpoint_references() or any(self.references.values())):
+            retire_collection = self.collection_graph_active or joined_sequence
+            if retire_collection and (dispatcher is None or dispatcher.checkpoint_references()
+                    or not joined_sequence and any(self.references.values())):
                 raise ContractError('actual collection graph consumers must retire before device cleanup')
             if account is None or hold is None or hold.owner is not self:
-                if self.collection_graph_active:
+                if retire_collection:
                     if hold is not None:
                         raise ContractError('another actual operation still holds the device')
-                    self.end_collection()
+                    self._retire_collection()
                 return
             if hold.state != 'FAILED_HELD':
                 raise ContractError('inference device operation has not stopped')
@@ -268,10 +280,10 @@ class RustPlayerInference:
                     if checkpoint in self.registry.networks:
                         raise ContractError('failed provisional network removal remains uncertain')
                     account.discard_failed_cache(checkpoint)
-            hold.retire_failed(gpu_settled=True)
+            hold.retire_failed(gpu_settled=True, finalize=(
+                self._release_collection_storage if retire_collection else None
+            ))
             self._failed_publication = None
-            if self.collection_graph_active:
-                self.end_collection()
 
     def retain(self, checkpoint: str) -> None:
         with serialized_torch():
@@ -333,8 +345,9 @@ class RustPlayerInference:
         if self.sequence_enabled:
             if scheduled_sequence_seats is None or scheduled_sequence_seats < 0:
                 raise ContractError("sequence collection needs its public scheduled seat count")
-            self._bind_sequence_collection(checkpoints, game_concurrency=game_concurrency,
-                max_batch_size=max_batch_size, scheduled_sequence_seats=scheduled_sequence_seats)
+            with serialized_torch():
+                self._bind_sequence_collection(checkpoints, game_concurrency=game_concurrency,
+                    max_batch_size=max_batch_size, scheduled_sequence_seats=scheduled_sequence_seats)
             return
         if self.inference_recipe is None or self.device == "cpu":
             return
@@ -394,12 +407,12 @@ class RustPlayerInference:
             rows = min(game_concurrency, max_batch_size)
             seats = min(2 * game_concurrency, scheduled_sequence_seats)
             retained = seats * max((cache_bytes(p.model) for p in profiles.values()), default=0)
-            pending_gru = min(rows, seats) * max(
-                (cache_bytes(p.model) for p in profiles.values() if p.model.model_id == "gru"), default=0)
-            available = (account.serving_tensor_allowance() - retained - pending_gru
+            pending = min(rows, seats) * max((pending_step_bytes(p.model) for p in profiles.values()), default=0)
+            available = (account.serving_tensor_allowance() - retained - pending
                          if account is not None else 2**63 - 1)
             if available < 0:
                 raise ContractError("CUDA collection sequence cache exceeds allowance")
+            finite_recipe = self.inference_recipe == BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE
             plans = {}
             for checkpoint, profile in profiles.items():
                 model, binding = profile.model, profile.binding
@@ -418,7 +431,11 @@ class RustPlayerInference:
                 if frame.peak_bytes + temporal > allowance or max(cache_tensor, temporal_tensor) > tensor_limit:
                     raise ContractError("sequence collection cannot admit its configured scalar serving envelope")
 
-                geometry = BatchGeometry(rows, binding.max_candidates, model.event.max_interval)
+                # The Model5 profiles use the public minimums from the
+                # collection Graph recipe. Each row derives its own key.
+                # The empty-event bucket still has an exact width of zero.
+                geometry = BatchGeometry(rows, binding.max_candidates, model.event.max_interval,
+                    candidate_floor=64 if finite_recipe else 1, event_floor=16 if finite_recipe else 1)
                 shapes = {}
                 group_tensor_limit = (_CUDA_BATCH_TEMPORARY_TENSOR_BYTES
                     if tensor_limit == MAX_TENSOR_BYTES else tensor_limit)
@@ -440,8 +457,12 @@ class RustPlayerInference:
                         shapes[shape] = estimate, allowed
                 plans[checkpoint] = geometry, shapes
             if account is not None:
-                account.reserve_sequence_collection(cache_bytes=retained, pending_bytes=pending_gru)
+                account.reserve_sequence_collection(cache_bytes=retained, pending_bytes=pending)
             self._sequence_groups = plans
+            self._sequence_inference_mode = (
+                self.device == "cuda:0" and finite_recipe and bool(profiles)
+                and all(temporal_window_size(profile.model) == 8 for profile in profiles.values())
+            )
 
     def _prepare_collection_graph(self, checkpoint: str, available: int) -> None:
         import torch
@@ -452,7 +473,8 @@ class RustPlayerInference:
             expected_collection_pool,
         )
 
-        estimate = self._collection[checkpoint][1].get(COLLECTION_GRAPH_SHAPE)
+        plans = self._collection
+        estimate = plans[checkpoint][1].get(COLLECTION_GRAPH_SHAPE)
         if estimate is None:
             return
         account = self.device_account
@@ -463,8 +485,8 @@ class RustPlayerInference:
         model_limit = (min(profile.model.resources.max_owned_bytes, profile.binding.managed_budget_bytes)
                        - profile.fixed_bytes - profile.network_bytes)
         graph = CollectionCudaGraph(checkpoint, estimate, self.device)
-        host_peak = checkpoint_peak = graph.replay_bytes
-        for candidate, (_, shapes) in self._collection.items():
+        host_peak = checkpoint_peak = graph.replay_peak_bytes
+        for candidate, (_, shapes) in plans.items():
             candidate_profile = account.cached_profile(candidate)
             for shape, eager in shapes.items():
                 if eager is None:
@@ -476,24 +498,25 @@ class RustPlayerInference:
                     leaf_bytes = sum(schema.bank_bytes) - shape.candidates - 8
                     peak = candidate_profile.row.estimate(interval_events=shape.events,
                         candidates=shape.candidates, input_leaf_bytes=leaf_bytes).peak_bytes
-                    host_peak = max(host_peak, peak)
-                    if candidate == checkpoint:
-                        checkpoint_peak = max(checkpoint_peak, peak)
                 elif candidate != checkpoint or shape != COLLECTION_GRAPH_SHAPE:
-                    host_peak = max(host_peak, eager.peak_bytes)
-                    if candidate == checkpoint:
-                        checkpoint_peak = max(checkpoint_peak, eager.peak_bytes)
+                    peak = eager.peak_bytes
+                else:
+                    continue
+                host_peak = max(host_peak, peak)
+                if candidate == checkpoint:
+                    checkpoint_peak = max(checkpoint_peak, peak)
 
         ceiling = min(available - host_peak, model_limit - checkpoint_peak)
         expected = estimate.input_bytes + expected_pool
         if expected > ceiling:
             return
-        preflight = max(estimate.peak_bytes, expected + graph.replay_bytes)
+        preflight = max(estimate.peak_bytes, expected + graph.replay_peak_bytes)
+        network = self.registry.networks[checkpoint]
         hold = account.begin_batch(preflight, owner=self)
         self._collection_graph = graph
         hold.references = graph
         try:
-            measured = graph.capture(torch, self.registry.networks[checkpoint])
+            measured = graph.capture(torch, network)
             if measured <= ceiling:
                 account.retain_collection_graph(hold, measured)
             else:
@@ -515,49 +538,57 @@ class RustPlayerInference:
                 assert self._sequence is not None
                 if self._sequence.seats:
                     raise ContractError("actual sequence consumers must retire before collection end")
-                self._settle_sequence_storage()
-                return
-            if self.device != "cpu":
-                import torch
-
-                graph = self._collection_graph
-                account = self.device_account
-                if graph is not None and (account._active is not None or any(self.references.values())):
-                    raise ContractError("actual collection graph consumers must retire before device cleanup")
-                # A terminal retry on a poisoned account has already retired
-                # the failed operation's stopped traceback and temporary aliases.
-                hold = (account.begin_graph_retirement(owner=self)
-                        if graph is not None and not account._poisoned else None)
-                if hold is not None:
-                    hold.references = graph
-                try:
-                    torch.cuda.synchronize(self.device)
-                    if graph is not None:
-                        self._drop_collection_graph(graph, torch)
-                    if hold is not None:
-                        hold.references = None
-                        hold.complete()
-                except BaseException as error:
-                    if hold is not None:
-                        hold.fail(error, references=graph)
-                    raise
-            self._collection.clear()
+            if self.collection_graph_active and any(self.references.values()):
+                raise ContractError("actual collection graph consumers must retire before device cleanup")
+            self._retire_collection()
 
     def settle_joined_sequence_service(self, *, dispatcher: Any) -> None:
         """Called only after original native actors and service thread joined."""
-        self.retire_device_failure(dispatcher=dispatcher)
-        self._settle_sequence_storage()
+        self._retire_stopped_service(dispatcher, joined_sequence=True)
 
-    def _settle_sequence_storage(self) -> None:
-        assert self._sequence is not None
-        with serialized_torch():
+    def _retire_collection(self) -> None:
+        graph = self._collection_graph
+        hold = None
+        if self.device != "cpu":
+            account = self.device_account
+            if graph is not None:
+                if account._active is not None:
+                    raise ContractError("actual collection graph consumers must retire before device cleanup")
+                if not account._poisoned:
+                    hold = account.begin_graph_retirement(owner=self)
+                    hold.references = graph
+        try:
             if self.device != "cpu":
                 import torch
+
                 torch.cuda.synchronize(self.device)
+            self._release_collection_storage()
+            if hold is not None:
+                hold.references = None
+                hold.complete()
+        except BaseException as error:
+            if hold is not None:
+                hold.fail(error, references=graph)
+            raise
+
+    def _release_collection_storage(self) -> None:
+        # A fence and any stopped-operation alias cleanup precede this call.
+        # Refund both owners only after the original Graph pool has retired.
+        graph = self._collection_graph
+        if graph is not None:
+            import torch
+
+            graph.retire(torch)
+        if self._sequence is not None:
             self._sequence.seats.clear()
             self._sequence_groups.clear()
             if self.device != "cpu":
                 self.device_account.clear_sequence_collection()
+        if graph is not None:
+            self.device_account.clear_collection_graph()
+            self._collection_graph = None
+        self._collection.clear()
+        self._sequence_inference_mode = False
 
     def begin_collection_metrics(self) -> None:
         with serialized_torch():
@@ -593,7 +624,7 @@ class RustPlayerInference:
                     "dummy_rows": (width or 0) * groups - useful, "scalar_rows": self._scalar_rows,
                     "useful_size_counts": {str(size): count for size, count in counts.items()},
                     "cuda_peak_allocated_bytes": allocated, "cuda_peak_reserved_bytes": reserved}
-            if recipe == RUST_BATCHED_TORCH_GRAPH_RECIPE:
+            if recipe in (RUST_BATCHED_TORCH_GRAPH_RECIPE, BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE):
                 totals["graph_replays"] = self._graph_replays
             return totals
 
@@ -643,14 +674,18 @@ class RustPlayerInference:
 
     @property
     def sequence_enabled(self) -> bool:
-        return getattr(self, "inference_recipe", None) == BATCHED_TORCH_SEQUENCE_INFERENCE
+        return getattr(self, "inference_recipe", None) in (
+            BATCHED_TORCH_SEQUENCE_INFERENCE, BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE,
+        )
 
     def evaluate_sequence(self, batch: dict[str, Any]) -> tuple[list[dict[str, Any]], list[PendingStep | None]]:
         import torch
 
         if self._sequence is None or batch["runtime"] != self.runtime:
             raise ContractError("native sequence mode or batch runtime mismatch")
-        with serialized_torch(), torch.no_grad():
+        with serialized_torch(), (
+            torch.inference_mode() if self._sequence_inference_mode else torch.no_grad()
+        ):
             answers: list[dict[str, Any]] = []
             steps: list[PendingStep | None] = []
             groups: dict[tuple[str, BatchShape, int], list[int]] = {}
@@ -663,7 +698,10 @@ class RustPlayerInference:
                     raise ContractError("unpublished native checkpoint")
                 network = self.registry.networks[checkpoint]
                 kind = network.config.model_id
-                step = None if kind == "mlp" else self._sequence.stage(row, identity, network)
+                if kind == "mlp" and temporal_window_size(network.config) is None:
+                    step = None
+                else:
+                    step = self._sequence.stage(row, identity, network)
                 steps.append(step)
                 position = step.state.position if kind == "transformer" and step is not None else 0
                 if checkpoint in self._sequence_groups:
@@ -693,7 +731,9 @@ class RustPlayerInference:
     def retire_sequence_game(self, key: GameKey) -> None:
         assert self._sequence is not None
         with serialized_torch():
-            if self.device != "cpu":
+            # Finite-window pending vectors are produced before the blocking
+            # row/group return. Acceptance only moves references between owners.
+            if self.device != "cpu" and self.inference_recipe != BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE:
                 import torch
                 torch.cuda.synchronize(self.device)
             self._sequence.retire_game(key)
@@ -808,19 +848,27 @@ class RustPlayerInference:
         def score(inputs: dict[str, Any]) -> tuple[Any, Any, Any]:
             if steps is None:
                 return score_numeric_batch(network, inputs)
+            parallel = uses_parallel_window(network.config)
+            if parallel and len(steps) != len(inputs["last_event"]):
+                # Ordinary eager serving has no consumer for dummy rows.
+                inputs = {name: value[:len(steps)] for name, value in inputs.items()}
             encoded, cards = network._encode_frame_operands(None, inputs.__getitem__,
                 fixed_event_indices=inputs["last_event"])
+            if parallel:
+                actor_operands = network._prepare_batched_actor(inputs, cards, project_single_chunk=True)
+                return score_batch_heads(network, inputs, grouped_step(network, encoded, steps), cards,
+                                         actor_operands=actor_operands)
             return score_batch_heads(network, inputs, grouped_step(network, encoded, steps), cards)
 
         at = time.perf_counter()
-        packed = pack_native_rows(rows, estimate.inputs)
+        packed = pack_native_rows(rows, estimate.inputs, pooling=uses_padded_event_lengths(network.config))
         self.timings["cpu_share"] += time.perf_counter() - at
         graph = self._collection_graph
         if graph is not None and (graph.checkpoint != checkpoint or graph.estimate is not estimate):
             graph = None
         account = self.device_account if self.device != "cpu" else None
         hold = (account.begin_batch(estimate.peak_bytes + temporal_bytes if graph is None
-                                    else graph.replay_bytes, owner=self) if account is not None else None)
+                                    else graph.replay_peak_bytes, owner=self) if account is not None else None)
         roots: dict[np.dtype[Any], Any] = {}
         if hold is not None:
             hold.references = roots if graph is None else graph

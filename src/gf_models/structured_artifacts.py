@@ -92,7 +92,7 @@ def producer_identity(code_revision: str | None = None) -> Json:
 
 
 def semantics(model: ModelConfigV2) -> Json:
-    if type(model) in (ModelConfigV3, ModelConfigV4):
+    if isinstance(model, (ModelConfigV3, ModelConfigV4)):
         raise ContractError("legacy semantics requires its original model identity")
     return {"input_recipe": INPUT_RECIPE, "generator_version": GENERATOR_V2,
             "policy_input_version": POLICY_INPUT_VERSION, "end_projection_version": END_PROJECTION_VERSION,
@@ -241,7 +241,7 @@ def adam_recipe(learning_rate: float, beta1: float, beta2: float, epsilon: float
 def _optimizer_descriptor(model: Any, value: Json | None) -> Json:
     if value is None:
         return ADAM_RECIPE
-    if type(model) is not ModelConfigV4:
+    if not isinstance(model, ModelConfigV4):
         raise ContractError("custom optimizer descriptor requires model4")
     raw = closed(value, set(ADAM_RECIPE))
     betas = raw["betas"]
@@ -269,7 +269,7 @@ def validate_save_context(network: Any, model: ModelConfigV2 | ModelConfigV3 | M
                           layout: StructuredLayout = LEGACY_LAYOUT,
                           _optimizer_recipe: Json | None = None) -> Json | None:
     """Validate actual owned execution settings before copies or file creation."""
-    expected_type = ModelConfigV2 if layout is LEGACY_LAYOUT else ModelConfigV4 if type(model) is ModelConfigV4 else ModelConfigV3
+    expected_type = ModelConfigV2 if layout is LEGACY_LAYOUT else type(model) if isinstance(model, ModelConfigV4) else ModelConfigV3
     if (type(model) is not expected_type or type(network.config) is not expected_type
             or layout is not LEGACY_LAYOUT and network.layout is not layout
             or canonical(asdict(network.config)) != canonical(asdict(model))):

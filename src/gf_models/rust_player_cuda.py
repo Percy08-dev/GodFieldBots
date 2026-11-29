@@ -20,7 +20,11 @@ from gf_models.structured_config import (
     InferenceBindingV2,
     ModelConfigV3,
     ModelConfigV4,
+    ModelConfigV5,
     dimensions,
+    packed_frame_tensor_bytes,
+    temporal_window_size,
+    uses_parallel_window,
 )
 
 NATIVE_MLP_ROW_CUDA_RECIPE = 'native-mlp-row-cuda-storage-v1'
@@ -73,16 +77,17 @@ class _Geometry:
     max_interval: int
     max_candidates: int
     candidate_chunk: int
+    packed_prepare: tuple[int, int] | None
 
 
 def _compile(model: ModelConfigV3 | ModelConfigV4, binding: InferenceBindingV2,
              layout: StructuredLayout) -> _Geometry:
     # The caller owns full model validation. Check only this integration's closed
     # model/binding support and exact layout pairing (through dimensions).
-    if (type(model) not in (ModelConfigV3, ModelConfigV4)
+    if (type(model) not in (ModelConfigV3, ModelConfigV4, ModelConfigV5)
             or type(model) is ModelConfigV3 and model.model_id != 'mlp'
-            or model.model_id != model.temporal.kind):
-        raise ContractError('native row CUDA profile requires Model3 MLP or Model4')
+            or type(model) is not ModelConfigV5 and model.model_id != model.temporal.kind):
+        raise ContractError('native row CUDA profile requires a supported structured model')
     if type(binding) is not InferenceBindingV2:
         raise ContractError('native row CUDA profile requires InferenceBindingV2')
     d = dimensions(model, layout=layout)
@@ -155,7 +160,8 @@ def _compile(model: ModelConfigV3 | ModelConfigV4, binding: InferenceBindingV2,
         event_numeric + event_categories + event_input)
     context = 4 * model.temporal.hidden_size
     temporal_scratch = (_mlp_scratch((model.temporal.hidden_size,) * model.temporal.num_layers)
-                        if model.model_id == 'mlp' and model.temporal.num_layers > 1 else 0)
+                        if model.model_id == 'mlp' and model.temporal.num_layers > 1
+                        and temporal_window_size(model) is None else 0)
     shared = context + actor_cards
     actor = model.heads.actor_hidden_sizes
     first = actor[0]
@@ -167,6 +173,10 @@ def _compile(model: ModelConfigV3 | ModelConfigV4, binding: InferenceBindingV2,
     tail = x + max(_mlp_scratch((*actor, 1)),
                    4 * (first + (actor[1] if len(actor) > 1 else 1)))
     chunk = max(4 * model.max_positions * first + 2 * x, 3 * x, tail)
+    packed = None
+    if uses_parallel_window(model):
+        fixed = sum(packed_frame_tensor_bytes(model, layout, 1, 0).values())
+        packed = (fixed, sum(packed_frame_tensor_bytes(model, layout, 1, 1).values()) - fixed)
     return _Geometry(
         fixed_phases=tuple(phases.items()), hand_retained=hand_retained, hand_kv=hand_kv,
         event_input_per_event=event_input, event_pack_per_event=event_pack,
@@ -185,7 +195,7 @@ def _compile(model: ModelConfigV3 | ModelConfigV4, binding: InferenceBindingV2,
         chunk_per_candidate=chunk,
         critic_scratch=_mlp_scratch((model.temporal.hidden_size, *model.heads.critic_hidden_sizes, 1)),
         max_interval=model.event.max_interval, max_candidates=binding.max_candidates,
-        candidate_chunk=binding.candidate_chunk,
+        candidate_chunk=binding.candidate_chunk, packed_prepare=packed,
     )
 
 
@@ -216,8 +226,12 @@ class NativeMlpRowCudaProfile:
         integer(candidates, 1, g.max_candidates)
         if type(input_leaf_bytes) is not int or input_leaf_bytes < 0:
             raise ContractError('input leaf bytes must be a nonnegative integer')
-        phases = dict(g.fixed_phases)
-        if interval_events:
+        phases = dict(g.fixed_phases) if g.packed_prepare is None else {}
+        if g.packed_prepare is not None:
+            fixed, per_event = g.packed_prepare
+            phases['frame_packed_features'] = fixed + per_event * interval_events
+            frame_base = 0
+        elif interval_events:
             event_input = interval_events * g.event_input_per_event
             sequence = interval_events * g.event_sequence_per_event
             # Pinned CUDA GRU: no full precomputed CPU input gates. Retain
@@ -234,12 +248,13 @@ class NativeMlpRowCudaProfile:
             # No GRU tuple assignment: `_` still retains the hand attention KV.
             frame_base = g.hand_retained + g.event_hidden_bytes
             phases['frame_events_zero'] = frame_base
-        phases['frame_history'] = frame_base + 3 * g.history_bytes
-        phases['frame_concat'] = frame_base + g.history_bytes + g.frame_bytes
-        phases['frame_projection'] = frame_base + g.frame_bytes + 2 * g.context_bytes
-        if g.temporal_dense_scratch:
-            phases['frame_temporal_dense'] = (frame_base + g.frame_bytes + g.context_bytes
-                                               + g.temporal_dense_scratch)
+        if g.packed_prepare is None:
+            phases['frame_history'] = frame_base + 3 * g.history_bytes
+            phases['frame_concat'] = frame_base + g.history_bytes + g.frame_bytes
+            phases['frame_projection'] = frame_base + g.frame_bytes + 2 * g.context_bytes
+            if g.temporal_dense_scratch:
+                phases['frame_temporal_dense'] = (frame_base + g.frame_bytes + g.context_bytes
+                                                   + g.temporal_dense_scratch)
         # Only context + actor cards survive the frame call (U).
         kind = candidates * g.kind_per_candidate
         target = candidates * g.target_per_candidate

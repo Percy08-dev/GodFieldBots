@@ -781,19 +781,19 @@ def _policy_binding(state: Json, metadata: Json) -> tuple[str, Any]:
     from gf_common.domain import RuntimePolicyBinding, digest
     from gf_common.structured_layout import layout_for_contract
     from gf_models.structured_binding import (
-        configured_model_v4,
+        configured_model_hpo,
         input_binding_game_v3,
         policy_label_game_v4,
-        safe_options_game_v4,
+        safe_options_game_hpo,
     )
     from gf_models.structured_config import InferenceBindingV2
     actions, rules = action_config_v3(state['effective_config']['actions']), card_instance_rules()
-    configured = configured_model_v4(state['effective_config']['model'], layout=layout_for_contract(actions.action_contract))
+    configured = configured_model_hpo(state['effective_config']['model'], layout=layout_for_contract(actions.action_contract))
     model = configured.architecture(layout=layout_for_contract(actions.action_contract))
     execution = state['execution']['inference']
     inference = InferenceBindingV2(**execution['binding'])
     path = Path(metadata['run_path']) / 'artifacts' / f"{metadata['generation']:06}"
-    options = safe_options_game_v4({'version': '4', 'checkpoint': str(path),
+    options = safe_options_game_hpo({'version': model.version, 'checkpoint': str(path),
         'expected_manifest_digest': metadata['inference_sha256'], 'model': asdict(model),
         'inference': asdict(inference), 'cuda_visible_devices': execution['cuda_visible_devices'],
         'action_config_hash': digest(asdict(actions)), **input_binding_game_v3(actions.action_contract, rules)},

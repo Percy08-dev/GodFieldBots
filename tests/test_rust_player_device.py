@@ -622,3 +622,52 @@ def test_supported_default_model3_endpoint_guard_has_no_new_false_refusal(servin
     actual = resource_estimate(profile.model, replace(profile.binding, device='cuda:0'), layout=layout)['total_bytes']
     assert actual + profile.position_bytes <= operation.device_bytes
     operation.complete()
+
+
+def test_failed_frame_graph_pool_and_nested_owner_retire_after_fence(monkeypatch):
+    from types import SimpleNamespace
+
+    from gf_common.domain import ContractError
+    from gf_models.rust_player_device import RustPlayerDeviceAccount
+    from gf_training import _packed_hpo_frame_graph as graphs
+    from gf_training.group_pack_resources import retain_cleanup
+
+    events = []
+    borrowed = SimpleNamespace(grad=object())
+
+    def release_pool():
+        assert borrowed.grad is None
+        events.append("pool")
+
+    cuda = SimpleNamespace(
+        memory_snapshot=lambda **kwargs: [{"total_size": 24 * 1024**2}] if "pool" not in events else [],
+        empty_cache=release_pool,
+    )
+    monkeypatch.setattr(graphs.gc, "collect", lambda: None)
+    network = SimpleNamespace(_packed_hpo_category_offsets=None, **{
+        name: SimpleNamespace(parameters=lambda: ()) for name in graphs._PREFIX_MODULES
+    })
+    graph = graphs.PackedHpoFrameGraph(network, SimpleNamespace(cuda=cuda), "cuda:0")
+    graph._pool = (1, 2)
+    graph._call = object()
+    graph._new_grad_owners = (borrowed,)
+    profile = checkpoint_profile()
+    account = RustPlayerDeviceAccount(global_bytes=10**9, learner_device="cuda:0", serving_device="cpu",
+        learner_profile=profile, admitted_profiles=(profile,))
+    hold = account.begin_update(logical_bytes=10**9, operation_id="graph", generation=1)
+
+    def stopped_update():
+        try:
+            raise ValueError("post-capture failure")
+        except ValueError as error:
+            error.cleanup_owner = SimpleNamespace(close=lambda: events.append("nested"))
+            retain_cleanup(graph, error)
+            hold.fail(error)
+
+    stopped_update()
+    with pytest.raises(ContractError, match="positive GPU settlement"):
+        hold.retire_failed(gpu_settled=False)
+    assert graph.has_pool and borrowed.grad is not None and not events
+    hold.retire_failed(gpu_settled=True)
+    assert events == ["pool", "nested"]
+    assert not graph.has_pool and hold.state == "FAILED_RETIRED"

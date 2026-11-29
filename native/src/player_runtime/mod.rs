@@ -18,7 +18,9 @@ use crate::{
     error::{Error, Result},
     json::{self, Value, ValueExt},
     structured_controls::digest,
-    structured_journal::card_instance::{DEFENSE_V3_PROFILE, WireProfile, defense_v3_card_instance_contract, defense_v3_release},
+    structured_journal::card_instance::{
+        DEFENSE_V3_PROFILE, DEFENSE_V3_SHARED_SERVER_PROFILE, DEFENSE_V3_STORAGE_PROFILE, WireProfile,
+    },
 };
 use rules::{Card, Incoming};
 use serde::{Deserialize, Serialize};
@@ -122,7 +124,16 @@ pub(crate) fn is_shared_card_instance_contract(contract: &Value) -> bool {
         || contract == moon_dream_card_instance_contract()
         || contract == pestle_mirage_card_instance_contract()
         || contract == sacrifice_card_instance_contract()
-        || contract == defense_v3_card_instance_contract()
+        || WireProfile::from_v3_contract(contract).is_some()
+}
+
+fn known_wire_profile(contract: &Value) -> WireProfile {
+    match contract["profile_id"].as_str() {
+        Some(DEFENSE_V3_PROFILE) => WireProfile::DefenseV3,
+        Some(DEFENSE_V3_STORAGE_PROFILE) => WireProfile::DefenseV3Storage,
+        Some(DEFENSE_V3_SHARED_SERVER_PROFILE) => WireProfile::DefenseV3SharedServer,
+        _ => WireProfile::V2,
+    }
 }
 
 fn wire_profile_for_runtime(contract: &Value) -> Result<WireProfile> {
@@ -130,11 +141,7 @@ fn wire_profile_for_runtime(contract: &Value) -> Result<WireProfile> {
         is_shared_card_instance_contract(contract),
         "approved shared action contract required",
     )?;
-    Ok(if contract["profile_id"] == DEFENSE_V3_PROFILE {
-        WireProfile::DefenseV3
-    } else {
-        WireProfile::V2
-    })
+    Ok(known_wire_profile(contract))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -205,8 +212,9 @@ impl Config {
             "invalid channel weight",
         )?;
         let profile = c.action_contract["profile_id"].as_str();
-        let uses_pestle_build = matches!(profile, Some(PESTLE_MIRAGE_PROFILE | SACRIFICE_PROFILE | DEFENSE_V3_PROFILE));
-        c.protects_sacrifice_artifacts = matches!(profile, Some(SACRIFICE_PROFILE | DEFENSE_V3_PROFILE));
+        let v3 = c.wire_profile().is_v3();
+        let uses_pestle_build = v3 || matches!(profile, Some(PESTLE_MIRAGE_PROFILE | SACRIFICE_PROFILE));
+        c.protects_sacrifice_artifacts = v3 || profile == Some(SACRIFICE_PROFILE);
         c.mirage_danger_requires_opponent = uses_pestle_build;
         c.requires_powder_weapon = uses_pestle_build
             || c.action_contract == *strength_powder_card_instance_contract()
@@ -215,15 +223,11 @@ impl Config {
         Ok(c)
     }
     pub(crate) fn wire_profile(&self) -> WireProfile {
-        if self.action_contract["profile_id"] == DEFENSE_V3_PROFILE {
-            WireProfile::DefenseV3
-        } else {
-            WireProfile::V2
-        }
+        known_wire_profile(&self.action_contract)
     }
     fn simulator_binary_sha256(&self) -> &'static str {
-        if self.wire_profile() == WireProfile::DefenseV3 {
-            defense_v3_release()["binary_sha256"].as_str().unwrap()
+        if let Some(release) = self.wire_profile().v3_release() {
+            release["binary_sha256"].as_str().unwrap()
         } else if matches!(
             self.action_contract["profile_id"].as_str(),
             Some(PESTLE_MIRAGE_PROFILE | SACRIFICE_PROFILE)
@@ -389,7 +393,7 @@ impl Input {
         for slot in slots("usable_cards") {
             usable[slot] = true;
         }
-        let defense_direct = (config.wire_profile() == WireProfile::DefenseV3
+        let defense_direct = (config.wire_profile().is_v3()
             && obs["required_choice"] == "defense").then(|| {
             hints["candidate_groups"]["defense:direct"].as_array().unwrap().iter().fold(0u32, |mask, row| {
                 mask | (1 << refs[row["card_ref"].as_str().unwrap()])

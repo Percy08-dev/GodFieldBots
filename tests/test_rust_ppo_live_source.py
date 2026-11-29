@@ -148,6 +148,70 @@ def test_exact_native_capacity_refines_only_an_overflowing_gpu_group(headroom):
     assert [group.indices for group in tight] == [(3, 1), (0, 2)]
 
 
+def test_native_mlp_estimates_complete_packed_padding_bins_once(monkeypatch):
+    pytest.importorskip('torch')
+    from gf_training import hpo_update_planning as planning
+    from tests.test_hpo_numeric import learner_for, rollout_for
+
+    learner = learner_for()
+    reference = rollout_for(learner)
+    widths = [2] * 18 + [20, 19, 20, 22]
+
+    def endpoint(index):
+        frames, tokens = reference.endpoint(index % len(reference))
+        fields = {name: np.asarray(getattr(tokens, name))
+                  for name in ('kinds', 'targets', 'numerics', 'present')}
+        return frames, SimpleNamespace(**{
+            name: np.resize(field, (widths[index], *field.shape[1:])) for name, field in fields.items()
+        })
+
+    rollout = SimpleNamespace(endpoint=endpoint, resident_bytes=reference.resident_bytes)
+    logical = list(reversed(range(len(widths))))
+    args = (rollout, logical, learner.model, learner.binding, learner.training.tbptt_length)
+    settings = {'variant': 'microbatch', 'reservation_bytes': learner.binding.managed_budget_bytes,
+                'layout': learner.network.layout}
+    expected = planning.plan_groups(*args, **settings)
+    assert [len(group.indices) for group in expected] == [16, 2, 4]
+
+    calls = []
+    estimate = planning.joint_estimate
+
+    def count_estimate(endpoints, *args, **kwargs):
+        calls.append(len(endpoints))
+        return estimate(endpoints, *args, **kwargs)
+
+    monkeypatch.setattr(planning, 'joint_estimate', count_estimate)
+    actual = planning.plan_groups(*args, **settings, _native_pack_fits=lambda indices, staging: True)
+    assert actual == expected
+    assert calls == [16, 2, 4]
+
+    logical.append(logical[0])
+    assert planning.plan_groups(*args, **settings, _native_pack_fits=lambda indices, staging: True) == (
+        planning.plan_groups(*args, **settings)
+    )
+
+
+def test_native_packed_bin_over_device_allowance_uses_original_staging():
+    pytest.importorskip('torch')
+    from gf_training.hpo_update_planning import joint_estimate, plan_groups
+    from tests.test_hpo_numeric import learner_for, rollout_for
+
+    learner = learner_for()
+    reference = rollout_for(learner)
+    endpoint = reference.endpoint(0)
+    rollout = SimpleNamespace(endpoint=lambda _: endpoint, resident_bytes=reference.resident_bytes)
+    model, binding, layout = learner.model, learner.binding, learner.network.layout
+    tbptt = learner.training.tbptt_length
+    packed = joint_estimate([endpoint] * 3, model, binding, tbptt, layout=layout)
+    position_bytes = 4 * model.temporal.max_decisions * model.temporal.hidden_size
+    args = (rollout, [4, 5, 6, 3, 2, 0, 1], model, binding, tbptt)
+    settings = {'variant': 'microbatch', 'reservation_bytes': binding.managed_budget_bytes,
+                'layout': layout, 'device_bytes': packed['total_bytes'] + position_bytes}
+    expected = plan_groups(*args, **settings)
+    assert expected[0].plan.staging is not None
+    assert plan_groups(*args, **settings, _native_pack_fits=lambda indices, staging: True) == expected
+
+
 @pytest.mark.parametrize('model_version', ['3', '4'])
 def test_small_native_singleton_budget_refuses_before_shuffle_or_adam(model_version, monkeypatch):
     pytest.importorskip('torch')

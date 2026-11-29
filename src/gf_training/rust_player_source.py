@@ -212,6 +212,8 @@ class RustPlayerOriginals:
         groups = {row['group_id']: row for row in index['groups']}
         episodes = {row['episode_id']: row for row in index['episodes']}
         results = {row['episode_id']: row for row in manifest['episodes']}
+        slots = {row["slot_id"]: row for group in manifest["groups"]
+                 for row in group.get("shared_slots", ())}
         if (set(groups) != {group['episodes'][0]['episode_id'] for group in manifest['schedule']}
                 or set(episodes) != set(results)):
             raise ContractError('actual Rust writer index differs from complete plan')
@@ -229,6 +231,7 @@ class RustPlayerOriginals:
                 if (row['group_id'] != gid or row['game_id'] != result['game_id']
                         or row['record'] != terminal or terminal['episode'] != name
                         or terminal['game'] != result['game_id']
+                        or terminal.get("shared_slot") != slots.get(name)
                         or terminal['end_kind'] != result['end_kind']
                         or terminal['error'] != result['failure']
                         or terminal['outcome'] != result['outcome']):

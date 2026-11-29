@@ -316,12 +316,14 @@ def _project_fresh_config(loaded: Any, settings: Any, training: Json, *, output:
     from gf_cli.config import LoadedConfig
     from gf_cli.hpo_config import materialize_hpo_run
     from gf_common.domain import clone
+    from gf_common.hpo_checkpoint_evaluation import checkpoint_evaluation_concurrency
     if (type(started) not in (int, float) or not math.isfinite(started)
             or type(hard_finish) not in (int, float) or not math.isfinite(hard_finish)):
         raise ContractError('finite original evaluation/session deadline required')
     base = materialize_hpo_run(loaded, settings, learning_seed=training['training_seed'], run_id=training['run_id'])
     run = replace(base.config.run, split='validation', name=evaluation_id, output_dir=str(output.parent),
-        seeds=loaded.config.evaluation_game_seeds, sampling_seeds=(loaded.config.sampler_seed,), pairs_per_seed=1)
+        seeds=loaded.config.evaluation_game_seeds, sampling_seeds=(loaded.config.sampler_seed,), pairs_per_seed=1,
+        concurrency=checkpoint_evaluation_concurrency(loaded.config.checkpoint_evaluation, base.config.run.concurrency))
     if started + run.wall_seconds > hard_finish:
         raise TimeoutError('original hard session finish cannot fit the full evaluation wall')
     config = replace(base.config, run=run)

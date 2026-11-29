@@ -121,7 +121,7 @@ class _Context:
     ) -> tuple[WorkerCaps, EventBank]:
         refresh = header.get("model_id") == "heuristic_refresh"
         tree = header.get("model_id") == "lightgbm" and header.get("model_version") == "3"
-        neural = header.get("model_version") in ("3", "4") and not tree
+        neural = header.get("model_version") in ("3", "4", "5") and not tree
         learned = neural or tree
         closed(
             header,

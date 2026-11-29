@@ -23,6 +23,8 @@ NEURAL_SLUGS = (
     "mlp-v4-event-gru",
     "gru-v4-event-gru",
     "transformer-v4-event-gru",
+    "mlp-v5-position-temporal",
+    "mlp-v5-current",
 )
 OTHER_SLUGS = (
     "lightgbm-v1-observation",
@@ -234,10 +236,11 @@ def test_structured_trace_adapter_agrees_with_public_forward(
     torch = pytest.importorskip("torch")
     from tools import model_docs
 
-    trace = model_docs._structured_trace(torch, model_docs.NEURAL_MODELS[slug])
+    entry = model_docs.NEURAL_MODELS[slug]
+    trace = model_docs._structured_trace(torch, entry, history_width=model_docs.TEMPORAL_WIDTHS.get(slug))
     network = trace.module.network
-    length = 1 if slug.startswith("mlp-") else 2
-    if length == 1:
+    length = trace.profile["frames"]
+    if length == 1 and entry[1] < 5:
 
         def unavailable(*_args: object) -> None:
             pytest.fail("The structured MLP trace should use the indexed CPU path explicitly")

@@ -20,6 +20,7 @@ const PAD_SLOT: i64 = 18;
 pub(super) enum Part {
     All,
     Frames,
+    HistoryFrames,
     Candidates,
 }
 impl Part {
@@ -27,12 +28,13 @@ impl Part {
         match name {
             "all" => Ok(Self::All),
             "frames" => Ok(Self::Frames),
+            "history-frames" => Ok(Self::HistoryFrames),
             "candidates" => Ok(Self::Candidates),
             _ => Err(Error::contract("unknown PPO group part")),
         }
     }
     fn frames(self) -> usize {
-        if matches!(self, Self::All | Self::Frames) {
+        if matches!(self, Self::All | Self::Frames | Self::HistoryFrames) {
             FRAME_OPERANDS
         } else {
             0
@@ -44,6 +46,51 @@ impl Part {
         } else {
             0
         }
+    }
+}
+
+pub(super) struct History {
+    endpoints: Vec<Location>,
+    window: usize,
+}
+
+impl History {
+    pub(super) fn for_part(
+        part: Part,
+        endpoints: Option<Vec<Location>>,
+        window: Option<usize>,
+    ) -> Result<Option<Self>> {
+        match (part, endpoints, window) {
+            (Part::HistoryFrames, Some(endpoints), Some(window))
+                if !endpoints.is_empty() && matches!(window, 1 | 4 | 8 | 16 | 32) =>
+            {
+                Ok(Some(Self { endpoints, window }))
+            }
+            (Part::All | Part::Frames | Part::Candidates, None, None) => Ok(None),
+            _ => Err(Error::contract(
+                "explicit selected PPO endpoints and supported history window required",
+            )),
+        }
+    }
+
+    fn validate_endpoints(&self, batch: &PlayerPpoBatch) -> Result<()> {
+        let selected = batch
+            .selected
+            .as_ref()
+            .ok_or_else(|| Error::contract("PPO history pack requires endpoint selection"))?;
+        for endpoint in &self.endpoints {
+            ensure(
+                selected.binary_search(endpoint).is_ok(),
+                "PPO history endpoint was not selected",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn allows(&self, (episode, decision): Location) -> bool {
+        self.endpoints.iter().any(|&(ep, end)| {
+            ep == episode && end.checked_sub(decision).is_some_and(|delta| delta < self.window)
+        })
     }
 }
 
@@ -192,8 +239,12 @@ impl GroupPlan {
         mut locations: impl ExactSizeIterator<Item = Result<Location>>,
         location_capacity: usize,
         part: Part,
+        history: Option<&History>,
     ) -> Result<Self> {
         wait_duration(batch.deadline)?;
+        if let Some(history) = history {
+            history.validate_endpoints(batch)?;
+        }
         let n = locations.len();
         let first = locations
             .next()
@@ -205,19 +256,27 @@ impl GroupPlan {
         let scratch = total_bytes([
             capacity_bytes::<usize>(length_count)?,
             capacity_bytes::<Location>(location_capacity)?,
+            capacity_bytes::<Location>(history.map_or(0, |plan| plan.endpoints.capacity()))?,
         ])?;
         let mut events = 0;
         let mut candidates = 0;
         for location in std::iter::once(Ok(first)).chain(locations) {
             let location = location?;
             let (_, row) = batch.row(location)?;
-            ensure(
-                batch
-                    .selected
-                    .as_ref()
-                    .is_none_or(|s| s.binary_search(&location).is_ok()),
-                "PPO group includes an unused decision",
-            )?;
+            if let Some(history) = history {
+                ensure(
+                    history.allows(location),
+                    "PPO history frame outside the selected endpoint windows",
+                )?;
+            } else {
+                ensure(
+                    batch
+                        .selected
+                        .as_ref()
+                        .is_none_or(|s| s.binary_search(&location).is_ok()),
+                    "PPO group includes an unused decision",
+                )?;
+            }
             events = events.max(row.events);
             candidates = candidates.max(row.count);
         }
@@ -250,35 +309,49 @@ fn total_bytes(sizes: impl IntoIterator<Item = usize>) -> Result<usize> {
 #[derive(Default)]
 pub(super) struct PackingPeak {
     last: Option<Part>,
-    held_candidates: usize,
+    held_slabs: usize,
     bytes: usize,
+    hold_frame_slabs: bool,
 }
 impl PackingPeak {
+    pub(super) fn new(hold_frame_slabs: bool) -> Self {
+        Self {
+            hold_frame_slabs,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn include(&mut self, plan: &GroupPlan, part: Part) -> Result<()> {
         ensure(
             matches!(
                 (self.last, part),
                 (None, Part::All | Part::Candidates)
                     | (Some(Part::Candidates | Part::Frames), Part::Frames)
+                    | (Some(Part::Candidates | Part::HistoryFrames), Part::HistoryFrames)
             ),
             "invalid PPO packing sequence",
         )?;
         self.bytes = self.bytes.max(total_bytes([
-            self.held_candidates,
+            self.held_slabs,
             plan.slab_bytes,
             plan.scratch,
         ])?);
-        if matches!(part, Part::Candidates) {
-            self.held_candidates = plan.slab_bytes;
+        // Candidate backing stays live. CPU history tensors also alias their
+        // host slabs, while synchronous CUDA transfers release frame slabs.
+        if matches!(part, Part::Candidates)
+            || self.hold_frame_slabs && matches!(part, Part::HistoryFrames)
+        {
+            self.held_slabs = total_bytes([self.held_slabs, plan.slab_bytes])?;
         }
-        // The candidate window keeps its host backing. Synchronous CUDA
-        // transfers retire each staged frame's host backing before the next.
         self.last = Some(part);
         Ok(())
     }
     pub(super) fn finish(self) -> Result<usize> {
         ensure(
-            matches!(self.last, Some(Part::All | Part::Frames)),
+            matches!(
+                self.last,
+                Some(Part::All | Part::Frames | Part::HistoryFrames)
+            ),
             "incomplete PPO packing sequence",
         )?;
         Ok(self.bytes)
@@ -336,7 +409,12 @@ pub(super) struct Packed {
     event_lengths: Vec<usize>,
     _lease: Reservation,
 }
-pub(super) fn pack(batch: &PlayerPpoBatch, locations: Vec<Location>, part: Part) -> Result<Packed> {
+pub(super) fn pack(
+    batch: &PlayerPpoBatch,
+    locations: Vec<Location>,
+    part: Part,
+    history: Option<&History>,
+) -> Result<Packed> {
     let n = locations.len();
     let GroupPlan {
         layouts,
@@ -350,6 +428,7 @@ pub(super) fn pack(batch: &PlayerPpoBatch, locations: Vec<Location>, part: Part)
         locations.iter().copied().map(Ok),
         locations.capacity(),
         part,
+        history,
     )?;
     let account = &batch.episodes[0].account;
     let scratch = account.reserve_training(scratch)?;
@@ -690,9 +769,28 @@ mod tests {
             batch.targets[0].advantage.as_slice(),
             Some(&[-normalized, 0.0, normalized][..])
         );
-        assert!(pack(&batch, vec![(0, 1)], Part::All).is_err());
+        assert!(pack(&batch, vec![(0, 1)], Part::All, None).is_err());
+        assert!(pack(&batch, vec![(0, 1)], Part::Frames, None).is_err());
+        assert!(pack(&batch, vec![(0, 1)], Part::Candidates, None).is_err());
 
-        let packed = pack(&batch, vec![(0, 2), (0, 0)], Part::All).unwrap();
+        let history_part = Part::parse("history-frames").unwrap();
+        assert!(History::for_part(history_part, None, None).is_err());
+        assert!(History::for_part(history_part, Some(vec![(0, 2)]), Some(2)).is_err());
+        assert!(History::for_part(Part::All, Some(vec![(0, 2)]), Some(4)).is_err());
+        let history = History::for_part(history_part, Some(vec![(0, 2)]), Some(4)).unwrap().unwrap();
+        let history_rows = pack(&batch, vec![(0, 1), (0, 2)], history_part, Some(&history)).unwrap();
+        assert_eq!(history_rows.layouts.fields().len(), FRAME_OPERANDS);
+        assert_eq!(history_rows.event_lengths, [batch.row((0, 1)).unwrap().1.events,
+            batch.row((0, 2)).unwrap().1.events]);
+        let invalid = History::for_part(history_part, Some(vec![(0, 1)]), Some(4)).unwrap().unwrap();
+        assert!(pack(&batch, vec![(0, 0)], history_part, Some(&invalid)).is_err());
+        let singleton = History::for_part(history_part, Some(vec![(0, 2)]), Some(1)).unwrap().unwrap();
+        assert!(pack(&batch, vec![(0, 1)], history_part, Some(&singleton)).is_err());
+        let first = History::for_part(history_part, Some(vec![(0, 0)]), Some(4)).unwrap().unwrap();
+        assert!(pack(&batch, vec![(0, 1)], history_part, Some(&first)).is_err());
+        drop(history_rows);
+
+        let packed = pack(&batch, vec![(0, 2), (0, 0)], Part::All, None).unwrap();
         let slots = packed
             .layouts
             .fields()
@@ -731,17 +829,46 @@ mod tests {
             );
         }
 
-        let frames = pack(&batch, vec![(0, 2)], Part::Frames).unwrap();
-        let candidates = pack(&batch, vec![(0, 2)], Part::Candidates).unwrap();
+        let frames = pack(&batch, vec![(0, 2)], Part::Frames, None).unwrap();
+        let candidates = pack(&batch, vec![(0, 2)], Part::Candidates, None).unwrap();
         assert_eq!(frames.layouts.fields().len(), FRAME_OPERANDS);
         assert_eq!(candidates.layouts.fields().len(), CANDIDATE_OPERANDS);
         assert!(candidates.event_lengths.is_empty());
         assert!(bank.used() > batch.resident_bytes);
-        let plan = GroupPlan::new(&batch, [(0, 2)].into_iter().map(Ok), 1, Part::Frames).unwrap();
+        let plan = GroupPlan::new(&batch, [(0, 2)].into_iter().map(Ok), 1, Part::Frames, None).unwrap();
         assert_eq!(plan.scratch, frames._lease.bytes());
         assert_eq!(plan.slab_bytes, frames.slabs._lease.bytes());
         let candidate =
-            GroupPlan::new(&batch, [(0, 2)].into_iter().map(Ok), 1, Part::Candidates).unwrap();
+            GroupPlan::new(&batch, [(0, 2)].into_iter().map(Ok), 1, Part::Candidates, None).unwrap();
+        let history_plan = GroupPlan::new(&batch, [(0, 1), (0, 2)].into_iter().map(Ok), 2,
+            history_part, Some(&history)).unwrap();
+        let mut history_peak = PackingPeak::default();
+        history_peak.include(&candidate, Part::Candidates).unwrap();
+        history_peak.include(&history_plan, history_part).unwrap();
+        assert_eq!(history_peak.finish().unwrap(),
+            (candidate.slab_bytes + history_plan.scratch + history_plan.slab_bytes)
+            .max(candidate.scratch + candidate.slab_bytes));
+        let early_history = GroupPlan::new(&batch, [(0, 1)].into_iter().map(Ok), 1,
+            history_part, Some(&history)).unwrap();
+        let late_history = GroupPlan::new(&batch, [(0, 2)].into_iter().map(Ok), 1,
+            history_part, Some(&history)).unwrap();
+        let mut cpu_peak = PackingPeak::new(true);
+        let mut cuda_peak = PackingPeak::new(false);
+        for peak in [&mut cpu_peak, &mut cuda_peak] {
+            peak.include(&candidate, Part::Candidates).unwrap();
+            peak.include(&early_history, history_part).unwrap();
+            peak.include(&late_history, history_part).unwrap();
+        }
+        let cpu_required = cpu_peak.finish().unwrap();
+        let cuda_required = cuda_peak.finish().unwrap();
+        assert_eq!(
+            cpu_required,
+            candidate.slab_bytes
+                + early_history.slab_bytes
+                + late_history.slab_bytes
+                + late_history.scratch
+        );
+        assert!(cpu_required > cuda_required);
         let mut peak = PackingPeak::default();
         peak.include(&candidate, Part::Candidates).unwrap();
         peak.include(&plan, Part::Frames).unwrap();
@@ -755,6 +882,12 @@ mod tests {
         drop(packed);
         assert_eq!(bank.used(), batch.resident_bytes);
         let account = &batch.episodes[0].account;
+        let cuda_only = account
+            .reserve_training(64 * 1024 * 1024 - bank.used() - cuda_required)
+            .unwrap();
+        assert!(account.training_fits(cuda_required));
+        assert!(!account.training_fits(cpu_required));
+        drop(cuda_only);
         let exact = account
             .reserve_training(64 * 1024 * 1024 - bank.used() - required)
             .unwrap();

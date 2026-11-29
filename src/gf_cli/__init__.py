@@ -411,7 +411,12 @@ async def _run_experiment(loaded: LoadedConfig, command: str, *, collection: Col
         _check_budget(preflight_deadline)
         atomic_json(directory / "manifest.json", manifest)
         _check_budget(preflight_deadline)
-        manifest["effective_server_config"] = server_effective(config.server.config, max(len(group.episodes) for group in collection.groups) if collection is not None else count if config.server.external_url is None else None)
+        manifest["effective_server_config"] = server_effective(
+            config.server.config,
+            max(len(group.episodes) for group in collection.groups) if collection is not None
+            else count if config.server.external_url is None else None,
+            external=config.server.external_url is not None,
+        )
         _check_budget(preflight_deadline)
         if config.server.external_url is None:
             manifest["binary_sha256"] = _file_hash(config.server.binary, preflight_deadline)
@@ -725,7 +730,11 @@ def main(argv: list[str] | None = None) -> int:
         from gf_cli.config import require_storage_command
         require_storage_command(loaded.config, args.command)
         if args.command == "validate":
-            server_effective(loaded.config.server.config, len(loaded.config.run.sampling_seeds) * loaded.config.run.pairs_per_seed * 2)
+            server_effective(
+                loaded.config.server.config,
+                len(loaded.config.run.sampling_seeds) * loaded.config.run.pairs_per_seed * 2,
+                external=loaded.config.server.external_url is not None,
+            )
             print(canonical({"valid": True, "config_sha256": loaded.sha256, "effective_config": loaded.effective,
                              "inputs": loaded.inputs}))
             return 0

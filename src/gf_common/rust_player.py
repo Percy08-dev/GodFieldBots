@@ -42,6 +42,9 @@ DEADLINE_KEYS = ("admission_bits", "execution_bits", "term_bits", "kill_bits", "
 PLAYER_RUNTIME_MODE = "rust-player-runtime-v1"
 BATCHED_TORCH_INFERENCE = "batched-torch-v1"
 BATCHED_TORCH_SEQUENCE_INFERENCE = "batched-torch-sequence-v1"
+BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE = "batched-torch-parallel-window-v1"
+PARALLEL_WINDOW_MLP = "parallel-window-mlp"
+POSITION_FEATURE_POOLING = "position-feature-pooling"
 SEQUENCE_MODEL_KINDS = frozenset(("gru", "transformer"))
 LEARNED_POLICY_KINDS = SEQUENCE_MODEL_KINDS | {"mlp"}
 RUST_BATCHED_TORCH_GRAPH_RECIPE = "batched-torch-graph-v1"
@@ -64,7 +67,7 @@ def player_runtime(value: Any, *, game_concurrency: int) -> Json:
         raise ContractError("explicit Rust player mode and tokio|fixed scheduler required")
     if "inference_recipe" in raw and raw["inference_recipe"] not in (
             BATCHED_TORCH_INFERENCE, RUST_BATCHED_TORCH_GRAPH_RECIPE,
-            BATCHED_TORCH_SEQUENCE_INFERENCE):
+            BATCHED_TORCH_SEQUENCE_INFERENCE, BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE):
         raise ContractError("unknown Rust player inference recipe")
     if "player_worker_threads" not in raw:
         if raw["scheduler"] == "fixed":
@@ -86,8 +89,17 @@ def player_runtime(value: Any, *, game_concurrency: int) -> Json:
 
 
 def validate_player_model(runtime: Json, model_id: Any, *, hpo: bool,
-                          encoder: str = "canonical-python") -> None:
-    if runtime.get("inference_recipe") == BATCHED_TORCH_SEQUENCE_INFERENCE:
+                          encoder: str = "canonical-python", model_version: Any = "4",
+                          temporal_kind: Any = None) -> None:
+    recipe = runtime.get("inference_recipe")
+    if model_version == "5":
+        if (hpo and model_id == "mlp" and encoder == "canonical-rust"
+                and temporal_kind == PARALLEL_WINDOW_MLP and recipe == BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE):
+            return
+        raise ContractError("Model5 requires explicit parallel-window-mlp, matching HPO6 inference and canonical-rust Source")
+    if recipe == BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE:
+        raise ContractError("parallel-window inference requires the explicit Model5 descriptor")
+    if recipe == BATCHED_TORCH_SEQUENCE_INFERENCE:
         if hpo and type(model_id) is str and model_id in SEQUENCE_MODEL_KINDS and encoder == "canonical-python":
             return
         raise ContractError("sequence inference requires HPO6 GRU/Transformer and canonical-python Source")

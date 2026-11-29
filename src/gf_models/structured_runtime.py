@@ -13,8 +13,8 @@ from gf_common.structured import ActionConfigV2
 from gf_common.structured_layout import LEGACY_LAYOUT, StructuredLayout, layout_for_contract
 from gf_models.structured_binding import (
     input_binding_game_v3,
+    safe_options_game_hpo,
     safe_options_game_v3,
-    safe_options_game_v4,
     safe_options_v2,
     safe_options_v3,
 )
@@ -143,12 +143,12 @@ def own_game_worker_settings_v3(model_id: str, actions: ActionConfigV3, options:
         return game_tree_settings(options, actions=actions, rules=rules)
     if model_id not in ("mlp", "gru", "transformer") or options is None:
         raise ContractError("neural game worker requires explicit safe options")
-    v4 = type(options) is dict and options.get("version") == "4"
-    safe_parser = safe_options_game_v4 if v4 else safe_options_game_v3
+    hpo = type(options) is dict and options.get("version") in ("4", "5")
+    safe_parser = safe_options_game_hpo if hpo else safe_options_game_v3
     safe = safe_parser(options, actions=actions, rules=rules)
     layout = layout_for_contract(actions.action_contract)
-    from gf_models.hpo_config import model_config_v4
-    parser = model_config_v4 if v4 else model_config_v3
+    from gf_models.hpo_config import hpo_model_config
+    parser = hpo_model_config if hpo else model_config_v3
     model, binding = parser(safe["model"], layout=layout), InferenceBindingV2(**safe["inference"])
     if model.model_id != model_id or actions.max_sequence_length > model.max_positions or actions.max_candidates > binding.max_candidates:
         raise ContractError("game model/actions capacity mismatch")
@@ -192,8 +192,8 @@ def admit_hpo_game_workers(actions: ActionConfigV3,roles: tuple[RuntimePolicyBin
     if type(roles) is not tuple or len(roles)!=2:
         raise ContractError('HPO admission requires both atomic player roles')
     for role in roles:
-        if type(role) is not RuntimePolicyBinding or role.model_id != 'heuristic_refresh' and role.policy_options is not None and role.policy_options.get('version')!='4':
-            raise ContractError('HPO runtime admits exact model4 or canonical baseline roles')
+        if type(role) is not RuntimePolicyBinding or role.model_id != 'heuristic_refresh' and role.policy_options is not None and role.policy_options.get('version') not in ('4', '5'):
+            raise ContractError('HPO runtime admits exact HPO neural or canonical baseline roles')
     return _admit_game_workers(actions,roles,rules=rules,game_concurrency=game_concurrency,
         global_cuda_bytes=global_cuda_bytes,max_workers=max_workers,learner_cuda_bytes=learner_cuda_bytes)
 

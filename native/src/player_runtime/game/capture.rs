@@ -200,6 +200,7 @@ mod tests {
             limits: None,
             attack_threshold: json!(12),
             numeric_costs: None,
+            model_version: None,
         };
         for (logprob, value) in [
             (-0.1f32, 0.1f32),
@@ -281,6 +282,7 @@ mod tests {
             limits: None,
             attack_threshold: json!(12),
             numeric_costs: None,
+            model_version: None,
         };
         let policies = [policy.clone(), policy];
         let seats = [
@@ -290,6 +292,7 @@ mod tests {
         let report = GameReport {
             episode: "planned".into(),
             game: Some("actual".into()),
+            shared_slot: None,
             end_kind: "truncated".into(),
             outcome: Value::Null,
             simulator_abort_reason: None,

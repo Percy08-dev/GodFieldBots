@@ -5,6 +5,7 @@ use std::io::{Cursor, Read};
 
 pub(crate) const SELECTION_VERSION: &str = "hpo-endpoint-selection-v1";
 pub(crate) const CAPABILITY: &str = "model4;collection6;proof3;numeric5;selection1;provider1";
+pub(crate) const MODEL5_PARALLEL_BASE_CAPABILITY: &str = "model5;parallel-base1;history-frames1";
 pub(crate) const UPDATE_DIAGNOSTICS_CAPABILITY: &str = "ppo-update-diagnostics-v1";
 const OPERATING: &[&str] = &[
     "managed_ram_bytes",
@@ -500,7 +501,11 @@ pub(crate) fn run(state: &Value, b: &Arc<Budget>, c: &Control) -> Result<Value> 
         ],
         &["binary_build_revision", "source_dirty"],
     )?;
-    if state.require("action_contract")? == crate::structured_journal::card_instance::defense_v3_card_instance_contract() {
+    if crate::structured_journal::card_instance::WireProfile::from_v3_contract(
+        state.require("action_contract")?,
+    )
+    .is_some()
+    {
         eq(integration.require("source_dirty")?, &Value::Bool(false), "HPO v3 requires clean source")?;
     }
     let server = cfg.require("server")?;
@@ -748,7 +753,7 @@ pub(crate) fn run(state: &Value, b: &Arc<Budget>, c: &Control) -> Result<Value> 
 }
 
 pub(crate) fn architecture(model: &Value, b: &Arc<Budget>, c: &Control) -> Result<String> {
-    model4(model, b, c)?;
+    hpo_model(model, b, c)?;
     let mut pure = json::copy(model, c)?;
     pure.as_object_mut().unwrap().remove("resources");
     digest(
@@ -821,7 +826,7 @@ pub(crate) fn inference(
             ("workspace_bytes", json::integer(256i128 << 20)),
         ]),
     );
-    let shapes = model4(&model, b, c)?;
+    let shapes = hpo_model(&model, b, c)?;
     n(&model, "max_positions", 1, 18)?;
     semantic_corrected(value, &model, b, c, true)?;
     is(value, "architecture_identity", &architecture(&model, b, c)?)?;
@@ -3026,7 +3031,7 @@ mod tests {
 
     #[test]
     fn defense_v3_inference_requires_the_v3_rule_and_catalog_signatures() {
-        use crate::structured_journal::card_instance::{WireProfile, defense_v3_release};
+        use crate::structured_journal::card_instance::WireProfile;
         let b = Budget::new(128 << 20);
         let c = Control::new(crate::budget::monotonic() + 30.).unwrap();
         let all = json::parse(include_bytes!("../tests/fixtures/hpo_metadata5_rules_v2.json"), &b, &c).unwrap();
@@ -3041,7 +3046,7 @@ mod tests {
         manifest["action_config_hash"] = json::text(&digest(&actions, &b, &c).unwrap());
         manifest["catalog"] = profile.catalog_metadata();
         manifest["rule_signature"] = profile.rule_signature().clone();
-        manifest["reviewed_spec_hashes"] = defense_v3_release()["spec_files"].clone();
+        manifest["reviewed_spec_hashes"] = profile.v3_release().unwrap()["spec_files"].clone();
         for key in ["simulator_revision", "spec_inventory_sha256"] {
             manifest[key] = action[key].clone();
         }

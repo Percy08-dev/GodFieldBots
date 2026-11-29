@@ -4,6 +4,8 @@
 
 model_id は mlp、モデル版は 4、入力レシピは participant-structured-v2。訂正後の CardInstance 入力を処理する HPO 用の構造化 PPO。図は HPO 試行の上書き前の既定構成。
 
+位置付き区間イベント Pooling と有限窓を使う構成は [Model5](mlp-v5-position-temporal.md) を参照。
+
 ## 構造と入出力
 
 ~~~mermaid

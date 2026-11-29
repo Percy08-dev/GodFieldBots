@@ -8,7 +8,7 @@ use super::{
     batch::Dispatcher,
     ensure, error,
     history::History,
-    http::{Http, Server},
+    http::{Http, Server, SharedCredentials, SharedSlotReceipt},
     numeric::ServingRow,
     training::Trajectory,
     requests::Identity,
@@ -51,6 +51,8 @@ pub struct PolicySpec {
     pub attack_threshold: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numeric_costs: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model_version: Option<String>,
 }
 impl PolicySpec {
     fn learned(&self) -> bool {
@@ -107,12 +109,14 @@ pub struct GameSpec {
     pub clock: Value,
     #[serde(skip)]
     pub(super) shared_catalog: Option<SharedCatalog>,
+    #[serde(skip)]
+    shared_authorization: Option<reqwest::header::HeaderValue>,
 }
 impl GameSpec {
     pub fn has_sequence(&self) -> bool {
         self.policies.iter().any(|policy| matches!(policy.kind.as_str(), "gru" | "transformer"))
     }
-    pub fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&mut self, credentials: &mut SharedCredentials) -> Result<()> {
         let config = Config::parse(&self.actions, &self.rules)?;
         ensure(
             !self.episode.is_empty()
@@ -133,6 +137,12 @@ impl GameSpec {
                 "PPO learner route requires an explicit MLP seat")?;
         }
         for p in &self.policies {
+            ensure(
+                p.model_version
+                    .as_deref()
+                    .is_none_or(|version| p.kind == "mlp" && version == "5"),
+                "native policy version override requires Model5 MLP",
+            )?;
             if let Some(costs) = &p.numeric_costs {
                 Costs::parse(costs)?;
             }
@@ -175,7 +185,7 @@ impl GameSpec {
             }
             baselines::comparison_threshold(&p.attack_threshold)?;
         }
-        let _: Server =
+        let server: Server =
             serde_json::from_value(self.server.clone()).map_err(|e| error(e.to_string()))?;
         // Full schema2 receipt validation belongs to the existing Python live
         // process owner/facade. Never reinterpret it as historical schema1.
@@ -196,6 +206,11 @@ impl GameSpec {
                     .is_some_and(|p| p > 0),
             "actual executed shared Simulator receipt required",
         )?;
+        if self.server.get("shared").is_some() {
+            let profile = super::wire_profile_for_runtime(&config.action_contract)?;
+            self.shared_authorization = server.shared_authorization(&self.episode, profile, credentials)?;
+            ensure(self.shared_authorization.is_some(), "invalid shared TestServer binding")?;
+        }
         Ok(())
     }
 }
@@ -283,6 +298,8 @@ impl Participant {
 pub struct GameReport {
     pub episode: String,
     pub game: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_slot: Option<SharedSlotReceipt>,
     pub end_kind: String,
     pub outcome: Value,
     pub simulator_abort_reason: Option<String>,
@@ -376,13 +393,14 @@ pub(super) fn action_from_parts(
     Ok(a)
 }
 impl Actor {
-    fn new(spec: GameSpec, client: reqwest::Client) -> Result<Self> {
+    fn new(mut spec: GameSpec, client: reqwest::Client) -> Result<Self> {
         let profile = super::wire_profile_for_runtime(spec.actions.require("action_contract")?)?;
         let http = Http::new(
             client,
             serde_json::from_value(spec.server.clone()).map_err(|e| error(e.to_string()))?,
             spec.deadline,
             profile,
+            spec.shared_authorization.take(),
         )?;
         let seats = [
             Participant::new(1, spec.episode.clone(), spec.policies[0].clone(), profile)?,
@@ -391,6 +409,7 @@ impl Actor {
         let report = GameReport {
             episode: spec.episode.clone(),
             game: None,
+            shared_slot: None,
             end_kind: "incomplete".into(),
             outcome: Value::Null,
             simulator_abort_reason: None,
@@ -422,9 +441,10 @@ impl Actor {
         } else {
             Arc::new(self.http.catalog().await?)
         };
-        let game = self.http.create().await?;
+        let (game, receipt) = self.http.create().await?;
         self.game = Some(game.clone());
         self.report.game = Some(game.clone());
+        self.report.shared_slot = receipt;
         self.http.attest().await?; // Required post-Create-before-Join fence.
         for viewer in [1, 2] {
             self.http.join(&game, &command_id()?, viewer).await?;
@@ -782,7 +802,7 @@ impl Actor {
         if let Err(e) = self.http.delete(&game).await {
             self.report.cleanup_errors.push(format!("Delete: {e}"));
         }
-        let sequence = self.spec.has_sequence();
+        let sequence = dispatcher.requires_retirement_ack();
         let (run, trial, deadline) = (&self.spec.run, &self.spec.trial, self.http.deadline);
         let release = if sequence {
             dispatcher.release_game_sequence(run, trial, &game, deadline).await
@@ -818,6 +838,7 @@ pub async fn run(
             return GameReport {
                 episode,
                 game: None,
+                shared_slot: None,
                 end_kind: "incomplete".into(),
                 outcome: Value::Null,
                 simulator_abort_reason: None,

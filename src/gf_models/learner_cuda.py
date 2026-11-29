@@ -2,7 +2,7 @@
 
 These retain configured context/workspace, and bound the supported canonical
 Adam foreach and single-tensor paths. They are managed estimates, not measured
-process memory. Logical update geometry remains a separate unchanged ceiling.
+process memory. Logical update groups have their own admission.
 """
 from __future__ import annotations
 
@@ -14,11 +14,24 @@ from gf_models.structured_config import (
     InferenceBindingV2,
     ModelConfigV3,
     ModelConfigV4,
+    ModelConfigV5,
     parameter_shapes,
+    position_buffer_bytes,
     resource_estimate,
+    uses_parallel_window,
 )
 
 OWNED_LEARNER_RECIPE = 'owned-cuda-learner-admission-v1'
+
+
+def native_hpo_update_logical_bytes(model: ModelConfigV4, binding: InferenceBindingV2,
+                                    tbptt_length: int, *, layout: StructuredLayout) -> int:
+    """Bound the native HPO update before per-group and actual device admission."""
+    if uses_parallel_window(model):
+        # The packed update separately sizes each physical group (including
+        # its optional unique history frames) and charges resident Source.
+        return min(model.resources.max_owned_bytes, binding.managed_budget_bytes)
+    return resource_estimate(model, binding, suffix_decisions=tbptt_length, layout=layout)['total_bytes']
 
 
 def learner_group_fixed_bytes(model: ModelConfigV3 | ModelConfigV4, binding: InferenceBindingV2, *,
@@ -35,13 +48,13 @@ def learner_group_metadata_bytes(frames: int, endpoints: int) -> int:
 
 def learner_cuda_minima(model: ModelConfigV4, binding: InferenceBindingV2, *,
                         layout: StructuredLayout) -> Json:
-    """Position buffer is absent from parameter_shapes but live in every network."""
-    if type(model) is not ModelConfigV4 or binding.device != 'cuda:0':
-        raise ContractError('owned CUDA minima require exact Model4 CUDA binding')
+    """Account for the position buffer outside parameter_shapes when present."""
+    if type(model) not in (ModelConfigV4, ModelConfigV5) or binding.device != 'cuda:0':
+        raise ContractError('owned CUDA minima require a structured HPO CUDA binding')
     shapes = parameter_shapes(model,layout=layout)
     weights = 4 * sum(prod(shape) for shape in shapes.values())
     largest = 4 * max(prod(shape) for shape in shapes.values())
-    positions = 4 * model.temporal.max_decisions * model.temporal.hidden_size
+    positions = position_buffer_bytes(model)
     fixed = model.resources.cuda_context_bytes + model.resources.workspace_bytes
     # Canonical Adam has CPU FP32 steps; CUDA RNG is exported to CPU bytes.
     # Five FP64 metric accumulators, grad norms/list+stack, norm/check scalars.

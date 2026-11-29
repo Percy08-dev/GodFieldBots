@@ -105,6 +105,18 @@ enter selection, entropy or loss. Smaller staging storage may not reduce learnin
 targets, candidate population, history length or TBPTT. grad=None and Adam
 state-presence/parameter steps remain correct for empty branches.
 
+[ADR0076](../adr/0076-packed-hpo-mlp-training-operands.md) allows one admitted,
+non-streamed native CUDA HPO MLP candidate chunk to retain its ordinary
+Autograd activations through backward and encode its fixed-width categorical
+operands directly in FP32. The same planner and device owner cover both
+allocations.
+
+[ADR0077](../adr/0077-packed-hpo-fixed-frame-graph.md) scopes a single
+fixed-frame prefix Graph to the tested native HPO CUDA MLP update. Admission
+charges the private pool and fixed buffers beside the original group. The
+existing numerical owner retires the Graph after its fence and before export
+or a later group that needs the extra capacity.
+
 ## Memory accounting and compatibility criterion
 
 Use one execution-plan estimate for planning and live admission. Count parameters/

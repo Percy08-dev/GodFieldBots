@@ -8,7 +8,14 @@ from typing import Any
 
 from gf_common.domain import ContractError, integer
 from gf_models.learner_cuda import learner_group_fixed_bytes, learner_group_metadata_bytes
-from gf_models.structured_config import dimensions
+from gf_models.structured_config import (
+    dimensions,
+    packed_frame_tensor_bytes,
+    position_buffer_bytes,
+    temporal_frame_width,
+    temporal_window_size,
+    uses_parallel_window,
+)
 from gf_models.structured_learning import (
     FrameStagingPlan,
     LearningCapacityError,
@@ -19,13 +26,30 @@ from gf_models.structured_learning import (
 )
 
 UpdateCapacityError=LearningCapacityError
-_NativePackFit = Callable[[tuple[int, ...], FrameStagingPlan | None], bool]
+_NativePackFit = Callable[..., bool]
+
+
+@dataclass(frozen=True)
+class HistoryWindowPlan:
+    frames: tuple[Any, ...]
+    # (endpoint ordinal, offset from its endpoint), stable across staging.
+    frame_refs: tuple[tuple[int, int], ...]
+    indices: tuple[tuple[int, ...], ...]  # left padding uses -1
+
+    def locations(self, endpoints: list[tuple[int, int]], chunk: tuple[int, ...]) -> list[tuple[int, int]]:
+        output = []
+        for index in chunk:
+            endpoint, offset = self.frame_refs[index]
+            episode, position = endpoints[endpoint]
+            output.append((episode, position + offset))
+        return output
 
 
 @dataclass(frozen=True)
 class ExecutionPlan:
     staging: FrameStagingPlan | None
     estimate: dict[str,Any]
+    history: HistoryWindowPlan | None = None
 
 
 @dataclass(frozen=True)
@@ -41,7 +65,28 @@ def frame_identity(frame: Any) -> Any:
     return id(frame)
 
 
+def history_window_plan(endpoints: list[Any], width: int) -> HistoryWindowPlan:
+    unique: dict[Any, int] = {}
+    rows: list[Any] = []
+    refs, indices = [], []
+    for endpoint, (frames, _) in enumerate(endpoints):
+        history = frames[-width:]
+        selected = [-1] * (width - len(history))
+        for offset, frame in enumerate(history, start=1 - len(history)):
+            key = (frame.actor, frame.episode, frame_identity(frame))
+            index = unique.get(key)
+            if index is None:
+                index = unique[key] = len(rows)
+                rows.append(frame)
+                refs.append((endpoint, offset))
+            selected.append(index)
+        indices.append(tuple(selected))
+    return HistoryWindowPlan(tuple(rows), tuple(refs), tuple(indices))
+
+
 def group_frames(endpoints: list[Any],model: Any,shared: bool) -> list[Any]:
+    if (width := temporal_window_size(model)) is not None:
+        return list(history_window_plan(endpoints, width).frames)
     if shared:
         longest: Any=endpoints[0][0]
         for history,_ in endpoints:
@@ -68,20 +113,34 @@ def _frame_geometry(frames: list[Any],model: Any,layout: Any) -> tuple[dict[str,
     raw,packed=_raw(frame_operand_shapes(frames,layout),model,split=True)
     count=len(frames)
     events=max(len(frame.interval_numerics) for frame in frames)
+    if uses_parallel_window(model):
+        frame_tensors = packed_frame_tensor_bytes(model, layout, count, events)
+        _check(frame_tensors, model)
+        # Only inputs to differentiable linears, masks and layer activations
+        # survive preparation. Pooling and binary feature construction are fixed.
+        saved = sum(frame_tensors[name] for name in (
+            "packed_card_input", "packed_card_mask", "packed_card_projection",
+            "packed_actor_cards", "packed_frame_input",
+        ))
+        return raw | frame_tensors, sum(raw.values()) + sum(frame_tensors.values()), saved, packed
     positive=sum(bool(len(frame.interval_numerics)) for frame in frames)
+    event_rows = positive
     d=dimensions(model,layout=layout)
+    projected = count * model.temporal.hidden_size * 4
     tensors=dict(raw)
     tensors.update(state_input=count*layout.state_width*4,card_input=count*18*d['card_input']*4,
         card_output=count*18*model.card.output_size*4,actor_cards=count*18*d['card_actor']*4,
-        frame_features=count*d['frame']*4,projected=count*model.temporal.hidden_size*4,
+        frame_features=count*d['frame']*4,projected=projected,
         hand_latent=count*18*model.hand.latent_size*4,
         definition_embedding=count*18*model.card.definition_embedding*4,
         ability_embedding=count*18*model.card.ability_embedding*4,
-        event_input=positive*events*layout.event_width*4,
-        event_gates=positive*events*model.event.hidden_size*3*4,
-        event_output=positive*events*model.event.hidden_size*4)
+        event_input=event_rows*events*layout.event_width*4,
+        event_output=event_rows*events*model.event.hidden_size*4)
+    tensors['event_gates'] = positive*events*model.event.hidden_size*3*4
+    event_saved = tensors['event_input'] + tensors['event_output']*model.event.num_layers*16
     for name,widths,multiplier in (('state',model.state.hidden_sizes,1),('hand',model.hand.hidden_sizes,18),
-            ('dense_temporal',(model.temporal.hidden_size,)*(model.temporal.num_layers-1) if model.model_id=='mlp' else (),1)):
+            ('dense_temporal',(model.temporal.hidden_size,)*(model.temporal.num_layers-1)
+             if model.model_id=='mlp' and temporal_window_size(model) is None else (),1)):
         for index,width in enumerate(widths):
             tensors[f'{name}_layer_{index}']=count*multiplier*width*4
     def onehot(name: str,size: int) -> None:
@@ -94,7 +153,7 @@ def _frame_geometry(frames: list[Any],model: Any,layout: Any) -> tuple[dict[str,
         if index>=2 or model.hand.kind=='direct':
             onehot(f'card_onehot_{index}',count*18*(len(vocabulary)+2))
     for index,vocabulary in enumerate(layout.event_categories):
-        onehot(f'event_onehot_{index}',positive*events*(len(vocabulary)+2))
+        onehot(f'event_onehot_{index}',event_rows*events*(len(vocabulary)+2))
     hand_attention=0
     if model.hand.kind=='attention':
         tensors['hand_attention_scores']=count*model.hand.attention_heads*18*18*4
@@ -109,11 +168,18 @@ def _frame_geometry(frames: list[Any],model: Any,layout: Any) -> tuple[dict[str,
     saved=(tensors['state_input']+tensors['card_input']+2*tensors['card_output']
         +tensors['actor_cards']+tensors['frame_features']+2*tensors['projected']
         +tensors['hand_latent']+sum(size for name,size in tensors.items() if '_layer_' in name)
-        +hand_attention+tensors['event_input']+tensors['event_output']*model.event.num_layers*16)
+        +hand_attention+event_saved)
     return tensors,sum(tensors.values()),saved,packed
 
 
-def _temporal_geometry(endpoints: list[Any],model: Any,tbptt: int,shared: bool) -> tuple[dict[str,int],int]:
+def _temporal_geometry(endpoints: list[Any],model: Any,tbptt: int,shared: bool,*,layout: Any) -> tuple[dict[str,int],int]:
+    if (window := temporal_window_size(model)) is not None:
+        rows = len(endpoints) * window
+        features = rows * dimensions(model, layout=layout)["frame"] * 4
+        hidden = len(endpoints) * model.temporal.hidden_size * 4
+        tensors = {"projected_window": features, "window_indices": rows * 8, "temporal_hidden": hidden}
+        _check(tensors, model)
+        return tensors, features + 2 * model.temporal.num_layers * hidden + tensors["window_indices"]
     if model.model_id=='mlp':
         return {},0
     batch=1 if shared else len(endpoints)
@@ -156,23 +222,27 @@ def _candidate_geometry(candidates: list[Any],model: Any,binding: Any,layout: An
         tensors[f'actor_layer_{index}']=batch*chunk*size*4
     for index,size in enumerate(model.heads.critic_hidden_sizes):
         tensors[f'critic_layer_{index}']=batch*size*4
+    early_projection = batch * width * first * 4 if uses_parallel_window(model) and width <= chunk else 0
+    if early_projection:
+        tensors['early_candidate_projection'] = early_projection
     _check(tensors,model)
     replay=sum(size for name,size in tensors.items() if name.startswith(('actor_layer_','critic_layer_')))
     envelope=(4*replay+2*tensors['candidate_gather']+2*tensors['candidate_projection']
         +2*tensors['candidate_features']+8*tensors['global_logits']
-        +tensors['candidate_kind_onehot_int64']*2+tensors['candidate_target_onehot_int64']*2)
+        +tensors['candidate_kind_onehot_int64']*2+tensors['candidate_target_onehot_int64']*2+early_projection)
     return tensors,envelope,packed
 
 
 def _estimate(endpoints: list[Any],model: Any,binding: Any,tbptt: int,*,layout: Any,
-              shared: bool,staging: FrameStagingPlan | None, mlp_width: int = 16) -> dict[str,Any]:
+              shared: bool,staging: FrameStagingPlan | None, mlp_width: int = 16,
+              history: HistoryWindowPlan | None = None) -> dict[str,Any]:
     width = mlp_width if model.model_id == 'mlp' else 16
     if not endpoints or len(endpoints) > width:
         raise UpdateCapacityError(f'nonempty group of at most{width} endpoints required')
     fixed_bytes=learner_group_fixed_bytes(model,binding,layout=layout)
-    frames=group_frames(endpoints,model,shared)
+    frames=list(history.frames) if history is not None else group_frames(endpoints,model,shared)
     candidate=[tokens for _,tokens in endpoints]
-    tensors,temporal=_temporal_geometry(endpoints,model,tbptt,shared)
+    tensors,temporal=_temporal_geometry(endpoints,model,tbptt,shared,layout=layout)
     candidate_tensors,candidate_activation,candidate_packed=_candidate_geometry(candidate,model,binding,layout,split=staging is not None)
     tensors.update({'candidate.'+name:size for name,size in candidate_tensors.items()})
     prefix_indices=[]
@@ -192,6 +262,30 @@ def _estimate(endpoints: list[Any],model: Any,binding: Any,tbptt: int,*,layout: 
     else:
         prefix_chunks,suffix_chunks=staging.prefix_chunks,staging.suffix_chunks
         retained_packed=candidate_packed
+    if history is not None:
+        endpoint_cards = len(endpoints) * 18 * dimensions(model, layout=layout)['card_actor'] * 4
+        endpoint_indices = len(endpoints) * 8
+        tensors.update(endpoint_actor_cards=endpoint_cards, endpoint_actor_indices=endpoint_indices)
+        temporal += endpoint_cards + endpoint_indices
+        frame_row_bytes = temporal_frame_width(model, layout=layout) * 4
+        if (window_size := temporal_window_size(model)) is not None and window_size > 1:
+            # The saved chunk bank (or its joined root) remains live while
+            # pad materializes the extra leading zero sentinel.
+            sentinel = (len(frames) + 1) * frame_row_bytes
+            tensors["sentinel_history_frames"] = sentinel
+            temporal += sentinel
+            if len(suffix_chunks) == 1:
+                # Current-card indices share the transferred window index bank.
+                tensors["window_indices"] += endpoint_indices
+                temporal += endpoint_indices
+        if len(suffix_chunks) > 1:
+            joined_frames = len(frames) * frame_row_bytes
+            tensors['joined_history_frames'] = joined_frames
+            # Per-chunk endpoint slices coexist with their join, or the join
+            # coexists with the reordered endpoint rows. Gather indices are
+            # retained for backward, including a possible final permutation.
+            temporal += joined_frames + endpoint_cards + endpoint_indices
+        _check(tensors, model)
     prefix_peak=prefix_packed=temporary_peak=0
     retained_activation=0
     for gradient,chunks in ((False,prefix_chunks),(True,suffix_chunks)):
@@ -219,8 +313,11 @@ def _estimate(endpoints: list[Any],model: Any,binding: Any,tbptt: int,*,layout: 
 
 def joint_estimate(endpoints: list[Any], model: Any, binding: Any, tbptt: int, *,
                    layout: Any, shared: bool = False, mlp_width: int = 16) -> dict[str, Any]:
+    window = temporal_window_size(model)
+    history = None if window is None else history_window_plan(endpoints, window)
+    staging = None if history is None else FrameStagingPlan((), (tuple(range(len(history.frames))),))
     return _estimate(endpoints, model, binding, tbptt, layout=layout, shared=shared,
-        staging=None, mlp_width=mlp_width)
+        staging=staging, mlp_width=mlp_width, history=history)
 
 
 def _within(estimate: dict[str,Any],cap: int,resident: int, *,
@@ -239,7 +336,7 @@ def admit_execution_plan(plan: ExecutionPlan,model: Any,binding: Any,*,reservati
     """Last allocation boundary uses both original logical and independent device caps."""
     _within(plan.estimate,min(reservation_bytes,model.resources.max_owned_bytes,binding.managed_budget_bytes),
         resident_bytes,device_bytes=device_bytes,
-        position_bytes=4*model.temporal.max_decisions*model.temporal.hidden_size)
+        position_bytes=position_buffer_bytes(model))
 
 
 def admit_group(rollout: Any,indices: Any,model: Any,binding: Any,tbptt: int,*,layout: Any,reservation_bytes: int,shared: bool=False,device_bytes: int | None=None) -> dict[str,Any]:
@@ -250,16 +347,21 @@ def admit_group(rollout: Any,indices: Any,model: Any,binding: Any,tbptt: int,*,l
 
 
 def execution_plan(endpoints: list[Any],model: Any,binding: Any,tbptt: int,*,layout: Any,
-                   reservation_bytes: int,resident_bytes: int,shared: bool=False,device_bytes: int | None=None) -> ExecutionPlan:
+                   reservation_bytes: int,resident_bytes: int,shared: bool=False,
+                   device_bytes: int | None=None, mlp_width: int=16) -> ExecutionPlan:
     cap=min(reservation_bytes,model.resources.max_owned_bytes,binding.managed_budget_bytes)
-    positions=4*model.temporal.max_decisions*model.temporal.hidden_size
+    positions=position_buffer_bytes(model)
+    window = temporal_window_size(model)
+    history = None if window is None else history_window_plan(endpoints, window)
+    staging = None if history is None else FrameStagingPlan((), (tuple(range(len(history.frames))),))
     try:
-        estimate=joint_estimate(endpoints,model,binding,tbptt,layout=layout,shared=shared)
+        estimate=_estimate(endpoints,model,binding,tbptt,layout=layout,shared=shared,
+            staging=staging,mlp_width=mlp_width,history=history)
         _within(estimate,cap,resident_bytes,device_bytes=device_bytes,position_bytes=positions)
-        return ExecutionPlan(None,estimate)
+        return ExecutionPlan(staging,estimate,history)
     except UpdateCapacityError:
         pass  # Pure preallocation capacity refinement; no operation has run.
-    frames=group_frames(endpoints,model,shared)
+    frames=list(history.frames) if history is not None else group_frames(endpoints,model,shared)
     length=len(endpoints[0][0])
     prefix=0 if shared or model.model_id=='mlp' else length-min(length,tbptt)
     prefixes={row*length+pos for row in range(len(endpoints)) for pos in range(prefix)}
@@ -292,10 +394,11 @@ def execution_plan(endpoints: list[Any],model: Any,binding: Any,tbptt: int,*,lay
         # Finer grad chunks reduce only live construction/gather temporaries.
         # Every chunk's graph and input storage remains in the retained sum.
         staging=FrameStagingPlan(chunks(sorted(prefixes),maximum),chunks(suffix_indices,maximum))
-        estimate=_estimate(endpoints,model,binding,tbptt,layout=layout,shared=shared,staging=staging)
+        estimate=_estimate(endpoints,model,binding,tbptt,layout=layout,shared=shared,
+            staging=staging,mlp_width=mlp_width,history=history)
         try:
             _within(estimate,cap,resident_bytes,device_bytes=device_bytes,position_bytes=positions)
-            return ExecutionPlan(staging,estimate)
+            return ExecutionPlan(staging,estimate,history)
         except UpdateCapacityError:
             if maximum==1:
                 raise
@@ -304,32 +407,43 @@ def execution_plan(endpoints: list[Any],model: Any,binding: Any,tbptt: int,*,lay
 
 def _packed_mlp_groups(endpoints: dict[int, Any], model: Any, binding: Any, tbptt: int, *,
                        layout: Any, resident_bytes: int, reservation_bytes: int, device_bytes: int | None,
-                       width: int, headroom: int | None, native_pack_fits: _NativePackFit | None) -> list[UpdateGroup]:
+                       width: int, headroom: int | None, native_pack_fits: _NativePackFit | None,
+                       split_on_capacity: bool = True) -> list[UpdateGroup]:
     """Check whole padding bins once, subdividing in order on preallocation failure."""
     accepted: list[UpdateGroup] = []
+    finite = temporal_window_size(model) is not None
 
-    def admit(indices: list[int]) -> None:
-        try:
-            estimate = joint_estimate([endpoints[index] for index in indices], model, binding, tbptt,
-                layout=layout, mlp_width=width)
-            plan = ExecutionPlan(None, estimate)
-            admit_execution_plan(plan, model, binding, reservation_bytes=reservation_bytes,
-                resident_bytes=resident_bytes, device_bytes=device_bytes)
-            incremental = estimate['packed_bytes'] + estimate['activation_bytes']
-            if headroom is not None and incremental > headroom:
-                raise UpdateCapacityError('packed MLP group exceeds measured CUDA headroom: '
-                    f'resource=cuda phase=update required={incremental} limit={headroom}')
-            if native_pack_fits is not None and not native_pack_fits(tuple(indices), None):
-                raise UpdateCapacityError('native PPO padding exceeds storage/numeric reservation')
-        except UpdateCapacityError:
-            if len(indices) == 1:
-                raise
-        else:
-            accepted.append(UpdateGroup(tuple(indices), plan=plan))
-            return
-        midpoint = len(indices) // 2
-        admit(indices[:midpoint])
-        admit(indices[midpoint:])
+    def admit_bin(indices: list[int]) -> None:
+        pending = [indices]
+        while pending:
+            indices = pending.pop()
+            try:
+                group = [endpoints[index] for index in indices]
+                if finite:
+                    plan = execution_plan(group, model, binding, tbptt, layout=layout,
+                        reservation_bytes=reservation_bytes, resident_bytes=resident_bytes,
+                        device_bytes=device_bytes, mlp_width=width)
+                    estimate = plan.estimate
+                else:
+                    estimate = joint_estimate(group, model, binding, tbptt, layout=layout, mlp_width=width)
+                    plan = ExecutionPlan(None, estimate)
+                    admit_execution_plan(plan, model, binding, reservation_bytes=reservation_bytes,
+                        resident_bytes=resident_bytes, device_bytes=device_bytes)
+                incremental = estimate['packed_bytes'] + estimate['activation_bytes']
+                if headroom is not None and incremental > headroom:
+                    raise UpdateCapacityError('packed MLP group exceeds measured CUDA headroom: '
+                        f'resource=cuda phase=update required={incremental} limit={headroom}')
+                if native_pack_fits is not None:
+                    history_options = {'history': plan.history} if finite else {}
+                    if not native_pack_fits(tuple(indices), plan.staging, **history_options):
+                        raise UpdateCapacityError('native PPO padding exceeds storage/numeric reservation')
+            except UpdateCapacityError:
+                if not split_on_capacity or len(indices) == 1:
+                    raise
+                midpoint = len(indices) // 2
+                pending.extend((indices[midpoint:], indices[:midpoint]))
+            else:
+                accepted.append(UpdateGroup(tuple(indices), plan=plan))
 
     lengths = {index: len(tokens.kinds) for index, (_, tokens) in endpoints.items()}
     current: list[int] = []
@@ -337,13 +451,13 @@ def _packed_mlp_groups(endpoints: dict[int, Any], model: Any, binding: Any, tbpt
     for index in sorted(lengths, key=lengths.__getitem__):
         candidates = lengths[index]
         if current and (len(current) == width or (len(current) + 1) * candidates > 2 * (total + candidates)):
-            admit(current)
+            admit_bin(current)
             current = []
             total = 0
         current.append(index)
         total += candidates
     if current:
-        admit(current)
+        admit_bin(current)
     return accepted
 
 
@@ -356,6 +470,11 @@ def plan_groups(rollout: Any, logical: list[int], model: Any, binding: Any, tbpt
     if _native_pack_fits is not None and model.model_id != 'mlp':
         raise ContractError('native PPO padding requires MLP endpoints')
     endpoints={index:rollout.endpoint(index) for index in logical}
+    if temporal_window_size(model) is not None:
+        return _packed_mlp_groups(endpoints, model, binding, tbptt, layout=layout,
+            resident_bytes=rollout.resident_bytes, reservation_bytes=reservation_bytes,
+            device_bytes=device_bytes, width=mlp_width, headroom=packed_device_headroom,
+            native_pack_fits=_native_pack_fits)
     if packed_device_headroom is not None or mlp_width != 16:
         if model.model_id != 'mlp' or variant != 'microbatch':
             raise ContractError('custom packed width and headroom require MLP microbatching')
@@ -364,6 +483,17 @@ def plan_groups(rollout: Any, logical: list[int], model: Any, binding: Any, tbpt
             resident_bytes=rollout.resident_bytes, reservation_bytes=reservation_bytes,
             device_bytes=device_bytes, width=mlp_width, headroom=packed_device_headroom,
             native_pack_fits=_native_pack_fits)
+    if _native_pack_fits is not None and variant == 'microbatch' and len(endpoints) == len(logical):
+        try:
+            # For typed native MLP inputs, packed tensor and activation sizes
+            # grow monotonically with a padding bin's prefixes. A fitting bin
+            # therefore needs only its final estimate.
+            return _packed_mlp_groups(endpoints, model, binding, tbptt, layout=layout,
+                resident_bytes=rollout.resident_bytes, reservation_bytes=reservation_bytes,
+                device_bytes=device_bytes, width=mlp_width, headroom=None,
+                native_pack_fits=_native_pack_fits, split_on_capacity=False)
+        except UpdateCapacityError:
+            pass  # Use the same ordered prefix and staged refinement as before.
     bins: dict[Any,list[int]]={}
     shared_bins: dict[Any,list[int]]={}
     for index in logical:
@@ -414,20 +544,18 @@ def plan_groups(rollout: Any, logical: list[int], model: Any, binding: Any, tbpt
     if _native_pack_fits is None:
         return accepted
 
-    native_fit = _native_pack_fits
     refined: list[UpdateGroup] = []
-
-    def refine(group: UpdateGroup) -> None:
+    pending: list[UpdateGroup | tuple[int, ...]] = list(reversed(accepted))
+    while pending:
+        item = pending.pop()
+        group = item if isinstance(item, UpdateGroup) else planned(list(item), False)
         assert group.plan is not None
-        if native_fit(group.indices, group.plan.staging):
+        if _native_pack_fits(group.indices, group.plan.staging):
             refined.append(group)
-            return
+            continue
         if len(group.indices) == 1:
             raise UpdateCapacityError('native PPO padding exceeds storage/numeric reservation')
         midpoint = len(group.indices) // 2
-        refine(planned(list(group.indices[:midpoint]), False))
-        refine(planned(list(group.indices[midpoint:]), False))
-
-    for group in accepted:
-        refine(group)
+        # Plan the right child only after accepting or rejecting the left one.
+        pending.extend((group.indices[midpoint:], group.indices[:midpoint]))
     return refined

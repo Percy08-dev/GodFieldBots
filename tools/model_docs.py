@@ -19,7 +19,12 @@ from xml.etree import ElementTree
 if TYPE_CHECKING:
     from gf_common.structured_layout import StructuredLayout
     from gf_common.structured_tokens import CandidateTokens, FrameTokens
-    from gf_models.structured_config import ModelConfigV2, ModelConfigV3, ModelConfigV4
+    from gf_models.structured_config import (
+        ModelConfigV2,
+        ModelConfigV3,
+        ModelConfigV4,
+        ModelConfigV5,
+    )
 
 CATALOG_DIR = Path(__file__).resolve().parents[1] / "docs" / "models"
 NEURAL_MODELS = {
@@ -27,6 +32,9 @@ NEURAL_MODELS = {
     for version in range(1, 5)
     for kind in ("mlp", "gru", "transformer")
 }
+NEURAL_MODELS["mlp-v5-position-temporal"] = ("mlp", 5)
+NEURAL_MODELS["mlp-v5-current"] = ("mlp", 5)
+TEMPORAL_WIDTHS = {"mlp-v5-position-temporal": 8, "mlp-v5-current": 1}
 OTHER_MODELS = (
     "lightgbm-v1-observation",
     "lightgbm-v1-history",
@@ -90,7 +98,7 @@ def _v1_trace(torch: Any, kind: str) -> Trace:
 
 def _structured_inputs(
     layout: StructuredLayout,
-    config: ModelConfigV2 | ModelConfigV3 | ModelConfigV4,
+    config: ModelConfigV2 | ModelConfigV3 | ModelConfigV4 | ModelConfigV5,
     length: int,
 ) -> tuple[list[FrameTokens], CandidateTokens]:
     from gf_common.structured_tokens import MISSING, PAD, CandidateTokens, FrameTokens, category
@@ -152,23 +160,29 @@ def _structured_inputs(
     return frames, candidates
 
 
-def _structured_trace(torch: Any, entry: tuple[str, int]) -> Trace:
+def _structured_trace(torch: Any, entry: tuple[str, int], *, history_width: int | None = None) -> Trace:
     from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT, LEGACY_LAYOUT
+    from gf_models.hpo_config import model_defaults_v5
     from gf_models.structured_binding import model_defaults_v2, model_defaults_v3, model_defaults_v4
-    from gf_models.structured_learning import pack_window
+    from gf_models.structured_config import temporal_window_size
+    from gf_models.structured_learning import FrameStagingPlan, StreamedLearningWindow, pack_window
     from gf_models.structured_network import make_network
 
     kind, version = entry
     layout = LEGACY_LAYOUT if version == 2 else CORRECTED_CARD_INSTANCE_LAYOUT
-    config: ModelConfigV2 | ModelConfigV3 | ModelConfigV4
+    config: ModelConfigV2 | ModelConfigV3 | ModelConfigV4 | ModelConfigV5
     if version == 2:
         config = model_defaults_v2(kind).architecture()
     elif version == 3:
         config = model_defaults_v3(kind).architecture(layout=layout)
-    else:
+    elif version == 4:
         config = model_defaults_v4(kind).architecture(layout=layout)
+    else:
+        defaults = model_defaults_v5()
+        config = replace(defaults, temporal=replace(defaults.temporal, window_size=history_width or 8))
     network = make_network(config, SEED, layout=layout)
-    length = 1 if kind == "mlp" else 2
+    temporal_window = temporal_window_size(config)
+    length = 1 if kind == "mlp" and temporal_window in (None, 1) else 2
     frames, candidates = _structured_inputs(layout, config, length)
     window = pack_window(network, frames, [candidates], [(0, 0.0, 0.0, 0.0, 0.0)])
 
@@ -182,6 +196,12 @@ def _structured_trace(torch: Any, entry: tuple[str, int]) -> Trace:
         def forward(self, operands: dict[str, Any]) -> tuple[Any, Any]:
             # Keep the packer's metadata and substitute the traced tensor views.
             packed = replace(window, operands=operands)
+            if temporal_window is not None:
+                indices = tuple(range(length))
+                plan = FrameStagingPlan((), (indices,))
+                staged = StreamedLearningWindow(packed, tuple(frames), plan, [], length, packed.transfer_count)
+                history = (-1,) * (temporal_window - length) + indices
+                return self.network._learning_finite_window(staged, (history,), lambda _: packed)
             if kind == "mlp":
                 # Trace the indexed CPU path explicitly across dispatch optimizations.
                 context, cards = self.network._learning_frames(packed, [0])
@@ -192,7 +212,8 @@ def _structured_trace(torch: Any, entry: tuple[str, int]) -> Trace:
         PackedForward().eval(),
         (window.operands,),
         {
-            "path": "_learning_frames -> _learning_heads" if kind == "mlp" else "_learning_forward",
+            "path": ("_learning_finite_window" if temporal_window is not None
+                     else "_learning_frames -> _learning_heads" if kind == "mlp" else "_learning_forward"),
             "architecture": asdict(config),
             "token_signature": candidates.recipe_signature,
             "frames": length,
@@ -230,7 +251,9 @@ def _diagram(slug: str, torch: Any, draw_graph: Any) -> tuple[Any, str]:
     }
     try:
         trace = (
-            _v1_trace(torch, kind) if version == 1 else _structured_trace(torch, (kind, version))
+            _v1_trace(torch, kind) if version == 1 else _structured_trace(
+                torch, (kind, version), history_width=TEMPORAL_WIDTHS.get(slug),
+            )
         )
         graph = draw_graph(
             trace.module, input_data=list(trace.inputs), graph_name=slug, **settings

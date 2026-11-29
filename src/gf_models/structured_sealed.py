@@ -365,8 +365,8 @@ def static_semantics_v3(model: Any, *, layout: StructuredLayout, action_contract
 def static_semantics_v4(model: Any, *, layout: StructuredLayout, action_contract: CardInstanceContract,
                         rules: CardInstanceRules) -> Json:
     """Only inference semantics; reward and optimizer are resume5 training fields."""
-    from gf_models.hpo_config import _legacy_validation_proxy, validate_model_v4
-    validate_model_v4(model, layout=layout)
+    from gf_models.hpo_config import _legacy_validation_proxy, validate_hpo_model
+    validate_hpo_model(model, layout=layout)
     result = static_semantics_v3(_legacy_validation_proxy(model), layout=layout,
         action_contract=action_contract, rules=rules)
     result.pop("reward_policy_version")
@@ -548,10 +548,10 @@ def _inspect_retained_artifact(directory: Path, *, expected_inference_digest: st
     checksum(resume['inference_digest'])
     paired_model = resume["model"]
     if schema == 5:
-        from gf_models.hpo_config import model_config_v4
+        from gf_models.hpo_config import hpo_model_config
         from gf_models.structured_binding import inference_model
         assert context is not None
-        full_model = model_config_v4(paired_model, layout=context.layout)
+        full_model = hpo_model_config(paired_model, layout=context.layout)
         paired_model = inference_model(full_model)
     if (type(resume['schema_version']) is not int or resume['schema_version'] != schema or resume['kind'] != 'structured-resume'
             or resume['inference_digest'] != expected_inference_digest or canonical(paired_model) != canonical(inference['model'])

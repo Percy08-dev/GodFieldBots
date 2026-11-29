@@ -125,13 +125,13 @@ def load_seed_snapshot(value: Any, config: Any, *, study_identity: str) -> tuple
     from gf_cli.hpo_campaign import encode_settings
     from gf_common.rust_player import validate_seed_settings
     from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as layout
-    from gf_models.hpo_config import model_config_v4
+    from gf_models.hpo_config import hpo_model_config
     from gf_training.hpo_config import effective_settings, hpo_training_config
     row = validate_seed_settings(value)
     result, identities = [], set()
     for source in row['sources']:
         settings = source['settings']
-        model = model_config_v4(settings['model'], layout=layout)
+        model = hpo_model_config(settings['model'], layout=layout)
         parsed = effective_settings(model, hpo_training_config(settings['training']), {}, layout=layout)
         if (canonical(asdict(parsed)) != canonical(settings)
                 or canonical(asdict(model.resources)) != canonical(asdict(config.model.resources))
@@ -384,6 +384,7 @@ def prepare_campaign(loaded: LoadedHPOConfig, directory: Path, *, mode: str,
         _capture_clock,
         check_native_collection_storage,
         require_native_hpo_action_profile,
+        require_native_hpo_model,
         require_native_hpo_storage,
     )
     from gf_common.rust_player import BUILD_KEYS, runtime_binding, validate_campaign_bootstrap
@@ -408,6 +409,7 @@ def prepare_campaign(loaded: LoadedHPOConfig, directory: Path, *, mode: str,
     _settings, sources = hpo._settings_inputs(seed_paths, loaded) if mode == 'fresh' else ((), [])
     native = binary_identity()
     require_native_hpo_action_profile(loaded.base.config.actions, native['build'])
+    require_native_hpo_model(config.model, native['build'])
     require_native_hpo_storage(config.storage, native)
     if (config.checkpoint_evaluation is not None
             and native['build'].get('card_instance_hpo_checkpoint_evaluation') != 'hpo-checkpoint-evaluation-v1'):

@@ -2,21 +2,30 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
+import os
+import secrets
 import time
 import tomllib
 from functools import partial
 from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
 
 from gf_common.domain import ContractError, Json, canonical, closed, integer
 from gf_simulator_client.http import EFFECTIVE_KEYS, seed_fingerprint, validate_info
-from gf_simulator_client.http_diagnostics import HttpPairCapture
+from gf_simulator_client.http_diagnostics import HttpFacts, HttpPairCapture
+from gf_simulator_client.shared_testserver import validate_shared_info
 
 
-def server_effective(path: str | Path, count: int | None) -> Json:
+def _server_expectations(path: str | Path, count: int | None) -> tuple[Json, Json]:
     data = tomllib.loads(Path(path).read_text())
-    closed(data, {"test_server", "lifecycle"})
+    required = {"test_server", "lifecycle"}
+    storage_tables = {"logging", "persistence"}
+    closed(data, required, storage_tables)
     test = closed(data["test_server"], {"seed_use_limit", "server_idle_timeout_secs", "graceful_shutdown_timeout_secs"})
     lifecycle = closed(data["lifecycle"], {"max_invalid_attempts_per_decision", "waiting_for_players_timeout_secs", "player_action_timeout_secs", "max_game_turns"})
     values = {"schema_version": 1, **test, **lifecycle}
@@ -29,15 +38,39 @@ def server_effective(path: str | Path, count: int | None) -> Json:
     if count is not None:
         values["seed_use_limit"] = count
         values["server_idle_timeout_secs"] = 0
-    return values
+    if not storage_tables.intersection(data):
+        return values, values
+
+    closed(data, required | storage_tables)
+    logging = closed(data["logging"], {"http"})
+    if closed(logging["http"], {"mode"})["mode"] != "errors":
+        raise ContractError("managed startup v2 requires HTTP errors logging")
+    persistence = closed(data["persistence"], {"game_history", "archive", "snapshots"})
+    if any(closed(table, {"enabled"})["enabled"] is not True for table in persistence.values()):
+        raise ContractError("managed startup v2 requires game history, archive and snapshot persistence")
+    return values, {
+        **values, "schema_version": 2,
+        "storage": {"http_log_mode": "errors", "game_history_enabled": True,
+                    "archive_enabled": True, "snapshots_enabled": True},
+    }
+
+
+def server_effective(path: str | Path, count: int | None, *, external: bool = False) -> Json:
+    """Return the HTTP info projection, which remains schema v1."""
+    effective, startup = _server_expectations(path, count)
+    if external and startup["schema_version"] == 2:
+        raise ContractError("startup v2 requires a managed TestServer process")
+    return effective
 
 
 class ManagedServer:
-    def __init__(self, binary: str, config: str, seed: str, count: int, directory: Path,
+    def __init__(self, binary: str, config: str, seed: str | None, count: int, directory: Path,
                  startup_seconds: float = 15, shutdown_seconds: float = 30,
                  cleanup_deadline: float = float("inf"), *,
                  strict_cleanup_deadline: bool = False,
-                 http_capture: HttpPairCapture | None = None) -> None:
+                 http_capture: HttpPairCapture | None = None,
+                 shared_plan: bytes | None = None, shared_max_active_games: int | None = None,
+                 shared_tokio_workers: int | None = None) -> None:
         if type(strict_cleanup_deadline) is not bool or strict_cleanup_deadline and (
                 type(cleanup_deadline) not in (int, float) or not math.isfinite(cleanup_deadline)
                 or cleanup_deadline <= 0):
@@ -56,7 +89,20 @@ class ManagedServer:
         self._http_early_exit = False
         self._shutdown_started = False
         self._creation: asyncio.Task[asyncio.subprocess.Process] | None = None
-        self.expected = server_effective(config, count)
+        self.expected, self._expected_startup = _server_expectations(config, count)
+        self._shared_plan = shared_plan
+        self._shared_max_active_games = shared_max_active_games
+        self._shared_tokio_workers = shared_tokio_workers
+        if shared_plan is not None:
+            if seed is not None or not strict_cleanup_deadline or self._expected_startup["schema_version"] != 2:
+                raise ContractError("Shared TestServer requires a managed owner and full startup-v2 persistence settings")
+            integer(shared_max_active_games, 1, count)
+            integer(shared_tokio_workers, 1)
+            self.expected = {key: value for key, value in self._expected_startup.items()
+                             if key not in ("schema_version", "seed_use_limit")}
+        elif seed is None or shared_max_active_games is not None or shared_tokio_workers is not None:
+            raise ContractError("repeated TestServer requires a seed and no shared controls")
+        self._credentials_created = False
         self.process: asyncio.subprocess.Process | None = None
         self.stopped = False
         self.drainers: list[asyncio.Task[None]] = []
@@ -97,20 +143,116 @@ class ManagedServer:
         if process.stdin:
             process.stdin.close()
 
+    @property
+    def shared_token_path(self) -> Path:
+        return self.directory / "management-token"
+
+    @property
+    def _shared_plan_path(self) -> Path:
+        return self.directory / "seed-plan.json"
+
+    def _seed_arguments(self) -> tuple[str, ...]:
+        if self._shared_plan is None:
+            assert self.seed is not None
+            return "--seed", self.seed, "--seed-use-limit", str(self.count)
+        self._credentials_created = True
+        for path, content in ((self._shared_plan_path, self._shared_plan),
+                              (self.shared_token_path, secrets.token_hex(32).encode())):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as output:
+                output.write(content)
+        return ("--seed-plan", str(self._shared_plan_path), "--management-token-file",
+                str(self.shared_token_path))
+
+    def release_shared_credentials(self) -> None:
+        """Retire private files after the original process has been reaped."""
+        if self.stopped and self._credentials_created:
+            self.shared_token_path.unlink(missing_ok=True)
+            self._shared_plan_path.unlink(missing_ok=True)
+            self._credentials_created = False
+
+    async def attest_shared(self, startup: Json, *, deadline: float, request_seconds: float,
+                            facts: HttpFacts | None) -> None:
+        """Called after the owner has verified the executed Simulator binary."""
+        seconds = min(request_seconds, deadline - time.monotonic())
+        if seconds <= 0:
+            raise TimeoutError("Shared TestServer attestation deadline")
+        try:
+            token = self.shared_token_path.read_text(encoding="ascii")
+            async with asyncio.timeout(seconds):
+                async with httpx.AsyncClient(base_url=startup["base_url"], timeout=seconds,
+                                             trust_env=False, follow_redirects=False) as client:
+                    response = await client.get("/debug/v1/test-server/shared/info",
+                                                headers={"Authorization": "Bearer " + token})
+        except (httpx.HTTPError, TimeoutError, OSError, ValueError):
+            if facts is not None:
+                facts.transport_errors += 1
+            raise ContractError("Shared TestServer attestation failed") from None
+        if facts is not None:
+            facts.observe_response(response.status_code)
+        directives = {value.strip().lower() for value in response.headers.get("cache-control", "").split(",")}
+        if response.status_code != 200 or "no-store" not in directives:
+            raise ContractError("Shared TestServer attestation requires HTTP 200 and no-store")
+        try:
+            attested = validate_shared_info(response.json())
+        except (ValueError, TypeError, UnicodeDecodeError):
+            raise ContractError("invalid Shared TestServer attestation response") from None
+        if attested != startup["shared_test_server_info"]:
+            raise ContractError("Shared TestServer startup and HTTP attestation differ")
+
+    def _validate_startup(self, startup: Json, data_directory: Path, http_directory: Path) -> None:
+        if self._shared_plan is not None:
+            closed(startup, {"base_url", "http_log_path", "data_dir", "shared_test_server_info"})
+            info = validate_shared_info(startup["shared_test_server_info"])
+            if (info["plan_digest"] != hashlib.sha256(self._shared_plan).hexdigest()
+                    or info["slot_count"] != self.count
+                    or info["max_active_games"] != self._shared_max_active_games
+                    or info["effective_config"] != self.expected):
+                raise ContractError("Shared TestServer startup differs from the admitted plan or configuration")
+        else:
+            closed(startup, {"base_url", "http_log_path", "data_dir", "test_server_config", "test_server_info"})
+            info = validate_info(startup["test_server_info"])
+            assert self.seed is not None
+            if info["seed_mode"] != "repeated" or info["seed_fingerprint"] != seed_fingerprint(self.seed):
+                raise ContractError("startup seed mismatch")
+            if ({k: info[k] for k in EFFECTIVE_KEYS} != self.expected
+                    or canonical(startup["test_server_config"]) != canonical(self._expected_startup)):
+                raise ContractError("startup config does not match requested effective config")
+        errors_only = self._expected_startup["schema_version"] == 2
+        if ((errors_only or self.http_capture is not None)
+                and startup["http_log_path"] != str(http_directory / "http.jsonl")):
+            raise ContractError("startup HTTP capture differs from its private path")
+        if errors_only and startup["data_dir"] != str(data_directory):
+            raise ContractError("startup data directory differs from its private path")
+        try:
+            parsed = urlsplit(startup["base_url"])
+            valid_port = parsed.port is not None
+        except (AttributeError, TypeError, ValueError):
+            raise ContractError("unexpected managed server URL") from None
+        if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or not valid_port
+                or parsed.path or parsed.query or parsed.fragment
+                or (self._shared_plan is not None and startup["base_url"] != f"http://127.0.0.1:{parsed.port}")):
+            raise ContractError("unexpected managed server URL")
+
     async def start(self) -> Json:
-        self.directory.mkdir(parents=True, exist_ok=False)
+        self.directory.mkdir(mode=0o700 if self._shared_plan is not None else 0o777,
+                             parents=True, exist_ok=False)
         self.startup = asyncio.get_running_loop().create_future()
         try:
             http_directory = (self.directory / "http" if self.http_capture is None
                               else self.http_capture.prepare())
+            data_directory = self.directory / "simulator-data"
+            environment = _simulator_environment()
+            if self._shared_tokio_workers is not None:
+                environment["TOKIO_WORKER_THREADS"] = str(self._shared_tokio_workers)
             creation = asyncio.create_subprocess_exec(
-                self.binary, "--config", self.config, "--seed", self.seed,
-                "--seed-use-limit", str(self.count), "--server-idle-timeout-secs", "0",
-                "--data-dir", str(self.directory / "simulator-data"),
+                self.binary, "--config", self.config, *self._seed_arguments(),
+                "--server-idle-timeout-secs", "0",
+                "--data-dir", str(data_directory),
                 "--http-log-dir", str(http_directory), "--shutdown-on-stdin-eof",
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, limit=1024 * 1024,
-                env=_simulator_environment(),
+                env=environment,
             )
             if self.strict_cleanup_deadline or self.http_capture is not None:
                 self._creation = asyncio.create_task(creation)
@@ -126,18 +268,7 @@ class ManagedServer:
                 if self.strict_cleanup_deadline else self.startup_seconds)
             async with asyncio.timeout(startup_seconds):
                 startup = await self.startup
-            closed(startup, {"base_url", "http_log_path", "data_dir", "test_server_config", "test_server_info"})
-            if self.http_capture is not None and startup["http_log_path"] != str(http_directory / "http.jsonl"):
-                raise ContractError("startup HTTP capture differs from its private pair path")
-            info = validate_info(startup["test_server_info"])
-            if info["seed_mode"] != "repeated" or info["seed_fingerprint"] != seed_fingerprint(self.seed):
-                raise ContractError("startup seed mismatch")
-            if {k: info[k] for k in EFFECTIVE_KEYS} != self.expected or canonical(startup["test_server_config"]) != canonical(self.expected):
-                raise ContractError("startup config does not match requested effective config")
-            from urllib.parse import urlsplit
-            parsed = urlsplit(startup["base_url"])
-            if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.port is None or parsed.path or parsed.query or parsed.fragment:
-                raise ContractError("unexpected managed server URL")
+            self._validate_startup(startup, data_directory, http_directory)
             return startup
         except BaseException as error:
             if self.strict_cleanup_deadline or self.http_capture is not None:
@@ -152,7 +283,9 @@ class ManagedServer:
 
     async def stop(self, remaining_seconds: float | None = None) -> Json:
         if self.strict_cleanup_deadline:
-            return await self._stop_strict(remaining_seconds)
+            health = await self._stop_strict(remaining_seconds)
+            self.release_shared_credentials()
+            return health
         if self.stopped:
             return self.health
         cleanup_started = time.monotonic()
@@ -262,7 +395,8 @@ class ManagedServer:
                 except TimeoutError:
                     pass
             elif process.returncode is not None and self.health["shutdown"] is None:
-                self.health["shutdown"] = "stdin_eof"
+                self.health["shutdown"] = (
+                    "exited_before_stop" if self._shared_plan is not None and self._http_early_exit else "stdin_eof")
             if process.returncode is None:
                 self.health["shutdown"] = "terminate"
                 try:
@@ -336,6 +470,8 @@ class ManagedServer:
                                for task in self.drainers))
             settle = partial(capture.settle, stopped=stopped, deadline=deadline, responses=responses,
                 error_responses=error_responses, transport_errors=transport_errors,
+                errors_only=self._expected_startup["schema_version"] == 2,
+                **({} if self._shared_plan is None else {"shared": True}),
                 abnormal=(abnormal or self._http_early_exit or self.health["exit_code"] != 0
                           or self.health["shutdown"] != "stdin_eof" or bool(self.health["log_error"])))
             if not stopped or time.monotonic() >= deadline:
@@ -355,7 +491,5 @@ class ManagedServer:
 
 
 def _simulator_environment() -> dict[str, str]:
-    import os
-
     from gf_simulator_client.performance_diagnostics import external_environment
     return external_environment(os.environ)

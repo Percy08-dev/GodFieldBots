@@ -133,6 +133,42 @@ def test_enabled_rust_seed_wall_must_fit_before_session_soft_finish(tmp_path: Pa
         campaign_config(_schedule(raw, {"enabled": True, "wall_seconds": 100}), origin=tmp_path)
 
 
+def test_rust_evaluation_width_is_bound_and_does_not_change_training_width(tmp_path: Path) -> None:
+    from gf_cli.hpo_evaluation import _checkpoint_projection_config
+    from gf_cli.rust_player_campaign import campaign_snapshot, load_campaign_snapshot
+    from gf_cli.rust_player_evaluation import _project_fresh_config
+
+    raw = rust_campaign() | {"encoder": "canonical-rust", "ppo_source": PPO_SOURCE}
+    raw["operating"]["post_host_seconds"] = 45
+    options = {"enabled": True, "wall_seconds": 100, "game_concurrency": 1}
+    loaded = campaign_config(_schedule(raw, options), origin=tmp_path)
+    restored = load_campaign_snapshot(campaign_snapshot(loaded))
+    run = _run(restored)
+    settings = effective_settings(restored.config.model, restored.config.training, {}, layout=LAYOUT)
+    projected = _checkpoint_projection_config(run, restored, output=tmp_path / "eval",
+        evaluation_id=RUN_ID, wall_seconds=100)
+    final = _project_fresh_config(restored, settings, {"run_id": RUN_ID, "training_seed": 17},
+        output=tmp_path / "eval", evaluation_id=RUN_ID, started=1., hard_finish=10_000.)
+    assert projected.effective["run"]["concurrency"] == final.effective["run"]["concurrency"] == 1
+    assert projected.effective["run"]["seeds"] == final.effective["run"]["seeds"] == list(
+        restored.config.evaluation_game_seeds)
+    assert run.effective["run"]["concurrency"] == run.effective["hpo_spec"]["runtime"]["game_concurrency"] == 2
+    assert run.effective["hpo_spec"]["operating"]["checkpoint_evaluation"]["game_concurrency"] == 1
+    prior = campaign_config(_schedule(raw, {"enabled": True, "wall_seconds": 100}), origin=tmp_path)
+    assert prior.config.study_identity != restored.config.study_identity
+    assert "game_concurrency" not in _run(prior).effective["hpo_spec"]["operating"]["checkpoint_evaluation"]
+    path = tmp_path / "run.json"
+    path.write_text(canonical(run.effective))
+    assert load_rust_player_effective(path, expected_sha256=run.sha256).effective == run.effective
+
+
+@pytest.mark.parametrize("concurrency", [0, True, 3])
+def test_eval_width_rejects_invalid_or_oversubscribed_native_schedule(concurrency: object, tmp_path: Path) -> None:
+    with pytest.raises(ContractError):
+        campaign_config(_schedule(rust_campaign(), {"enabled": True, "wall_seconds": 100,
+            "game_concurrency": concurrency}), origin=tmp_path)
+
+
 def test_rust_campaign_snapshot_preserves_checkpoint_seed_split_and_timed_source(tmp_path: Path) -> None:
     from gf_cli.rust_player_campaign import campaign_snapshot, load_campaign_snapshot
 
