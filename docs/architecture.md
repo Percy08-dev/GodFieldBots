@@ -45,7 +45,9 @@ uses isolated replay to compare the existing Model5 W8 CUDA service with the
 official TorchRL service loop over the same Native FIFO and acceptance path.
 It also exercises the stock thread and process transports.
 The [evaluation design](design/torchrl-model5-inference-evaluation.md) records
-the batching, per-participant history, and fixed-slot boundaries.
+the batching, per-participant history, and fixed-slot boundaries. A follow-up
+uses a marker-only adapter in the isolated 256-game shared TestServer comparison
+and passes the original Source audits through one PPO update per trial.
 
 [ADR0081](adr/0081-hpo6-checkpoint-evaluation-concurrency.md) adds an opt-in
 HPO6 evaluation width. The checkpoint and final evaluation projections use

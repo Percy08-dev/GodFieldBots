@@ -135,7 +135,7 @@ flowchart LR
 
 ## 判定
 
-**現行 Model5 推論サービスの TorchRL 置換は見送る。** 同じ Native 受付、同じデータ、同じグループの B で高速化が得られず、TorchRL を直接使うと既存のバッチと受理の境界を維持するための接続コードが要る。公式 transport に行単位で直接供給した B は速度の可能性を示したが、Native 受付と返却を揃えた性能は確かめられていない。C／D の標準経路には可変長向けの課題があり、最頻バケットの高速化だけで収集全体の効果を判定できない。実収集へ進める構成が得られなかったため、TorchRL 候補の256・512試合各3回の正規収集は未実施。
+**初回評価では現行 Model5 推論サービスの TorchRL 置換を見送った。** 同じ Native 受付、同じデータ、同じグループの B で高速化が得られず、TorchRL を直接使うと既存のバッチと受理の境界を維持するための接続コードが要る。公式 transport に行単位で直接供給した B は速度の可能性を示したが、Native 受付と返却を揃えた性能は確かめられていない。C／D の標準経路には可変長向けの課題があり、最頻バケットの高速化だけで収集全体の効果を判定できない。その後の256試合での比較は下記を参照。
 
 1,000〜1,200判断/秒は引き続き正規収集の検証目標。今試験で確認したのは、固定供給では現行 Native と B がともに目標を超える一方、単一 TestServer の現行対照は約549判断/秒だったこと。既存 PPO が使う G0 の重みを通し、各成分試験での重み同期は0回。次世代への切替費用、故障からの本番退役、HPO と勝率は今回の測定外である。
 
@@ -193,4 +193,72 @@ export PYTHONDONTWRITEBYTECODE=1
 for games in 256 512; do
     timeout -k 30s 300s "$shared/runtime/bin/python" -E -B "$live/run_live.py" baseline "$games" 1 --workers 1
 done
+```
+
+## 256試合の通常収集を含む追加比較
+
+### 256試合テープでの固定・動的再生
+
+従来の [再生接続](../../benchmarks/inference/torchrl_model5_probe.py) を使い、同じ3,938判断で現行と TorchRL を各3回交互に測った。固定では527採点グループ、動的は Native の通常形成と高負荷入力を使用した。TorchRL の固定全行照合は log-prob、value、抽選、前後の RNG、履歴長、256試合の退役が完全一致。動的は抽選、前後の RNG と退役が一致し、最大絶対差は log-prob `4.77e-7`、value `6.30e-7`。
+
+| 供給 | A 現行 Native 判断/秒 | B TorchRL＋Native FIFO 判断/秒 | 中央値の差 |
+| --- | ---: | ---: | ---: |
+| 固定 | 2,654.1［2,620.9–2,673.2］ | 2,620.1［2,562.1–2,628.0］ | −1.3% |
+| 動的／高負荷 | 2,902.9［2,880.4–2,917.3］ | 2,805.1［2,705.3–2,869.2］ | −3.4% |
+
+再現には上記の replay 手順のテープを `live-eager-capture-256-1` に変え、TorchRL 側に `--capture "$tape"` を渡す。固定・動的とも同じ実測の供給方法を両経路に使う。256向けの通常収集では下記のマーカー式接続を使うため、再生試行と通常収集の速度を別に扱う。
+[256再生の生データと全行照合](/mnt/gf_data/gfb-torchrl-live-256-Ilo0RJ/replay-256)
+
+### 単一共有 TestServer の通常収集
+
+通常収集では [実機試験用の接続](../../benchmarks/inference/torchrl_model5_live.py) を使った。TorchRL にはバッチのマーカーだけを渡す。Rust の受理と履歴確定を済ませ、元の入出力参照を解放してから writer に通知する。11件の焦点試験では実際の公式ワーカーで参照寿命と受理の順序を確認し、採点・返却・退役の失敗や、ワーカー起動途中の失敗での取消も照合した。8試合のスモークは、成功経路が同じ前段版で実行した。全件自然終了、118行受理、失効0、退役8件、元のワーカーの join、PPO 1更新・公開・Source 監査を完了した。[設計](../design/torchrl-model5-inference-evaluation.md#256試合の通常収集での追加比較) · [8試合の実行証跡](/mnt/gf_data/gfb-torchrl-live-256-Ilo0RJ/torchrl/runs/live-1-baseline-8-1/torchrl-live-worker.json)
+
+2026-11-30 JST に同時256試合、共有 TestServer 1ワーカー、Model5 W8/G0、seed 17、Native 幅32／1 ms、Bot Tokio 16で、A→B、B→A、A→B の順に各3回を測った。全6試行で同じ初期重み、試合シード順、席、抽選シード、標準ランタイムを照合した。各試行の受理行動5,088、推論3,938、自然終了256、Adam 168ステップ、PPO 1更新・公開・標準 Source 監査が一致した。各 B は最終接続の SHA-256 `7b853b70b0d72743c18607c889f1a6b4265519883d8659c0c61297bda92188b6` を実際の host PID と照合し、失効0、退役256件、ワーカー join を確認した。試作の実行証跡は標準の Source 監査に付けた隔離試験用の補足であり、成果物は検証用として保持する。
+
+| 指標 | A 現行 Native | B TorchRL＋Native FIFO |
+| --- | ---: | ---: |
+| 推論判断/秒、中央値［範囲］ | 463.8［448.8–504.9］ | 430.2［427.9–435.9］ |
+| 受理行動/秒、中央値 | 599.2 | 555.9 |
+| 収集秒、中央値 | 8.491 | 9.153 |
+| PPO 更新秒、中央値 | 8.299 | 8.249 |
+| 収集開始〜公開秒、中央値［範囲］ | 20.876［20.710–21.577］ | 21.779［21.357–21.989］ |
+| プロセスツリー peak PSS、中央値 | 3.21 GiB | 3.25 GiB |
+| 推論中の PyTorch alloc／reserved peak、中央値 | 83.8／124 MiB | 84.5／126 MiB |
+
+**TorchRL 接続の収集スループットは3組とも低く、中央値で7.2%低下した。** 公開までの中央値は0.90秒延び、試行範囲は重なった。採点グループ数は A 716–746、B 671–725。ホスト計時の forward＋D2H の中央値は A 2.926秒、B 2.947秒で、Rust の取り出し待ちと PyO3 搬送を含む `native_wait` は3.009／3.451秒だった。通常収集では同時進行する処理とグループ構成が変わるため、差の全体を TorchRL 呼び出しだけに帰属させない。この256試合の実測でも、検証した接続を置き換えに採用する性能上の利点は得られなかった。
+
+独立の設計・適合性レビューと正当性レビューを完了した。独立レビューでも6試行の集計と検証用の元ホスト・起動順を確認した。実機での故障注入は今回の計時範囲外である。[六試行の集計と実行証跡](/mnt/gf_data/gfb-torchrl-live-256-Ilo0RJ/live-256-comparison.json)
+
+#### 256試合の再現手順
+
+以下はリポジトリルートから Bash で実行する。新規 venv は既存配布物を読み取り、隔離ディレクトリにだけ起動フックを置く。起動フックは B の監督下 host のみに適用する。固定テープの `native_bridge` とは別の接続である。温度・同居負荷の偏りを減らすため、各 A/B 組の順序を入れ替え、試行を独立した監督下プロセスで順番に実行する。
+
+```bash
+set -e
+base=/mnt/gf_data/model5-single-testserver-20261129
+evidence=/mnt/gf_data/gfb-torchrl-live-256-Ilo0RJ
+scratch=$(mktemp -d /tmp/gfb-torchrl-live-XXXXXX)
+live=$(mktemp -d /mnt/gf_data/gfb-torchrl-live-256-XXXXXX)
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
+
+"$base/runtime/bin/python" -E -B -m venv --without-pip "$scratch/runtime"
+cp "$evidence/sitecustomize.py" "$scratch/"
+cp benchmarks/inference/torchrl_model5_live.py "$scratch/"
+cp "$evidence/summarize_live.py" "$live/"
+printf '%s\n' "$scratch" "$PWD/src" "$PWD" "$base/runtime/lib/python3.14/site-packages" \
+    > "$scratch/runtime/lib/python3.14/site-packages/gfb-torchrl-256.pth"
+for backend in native torchrl; do
+    mkdir -p "$live/$backend/runs"
+    cp "$base/run_live.py" "$live/$backend/"
+done
+
+for trial in native:1 torchrl:1 torchrl:2 native:2 native:3 torchrl:3; do
+    IFS=: read -r backend rep <<< "$trial"
+    GFB_TORCHRL_256_LOOP="$backend" timeout -k 30s 300s \
+        "$scratch/runtime/bin/python" -E -B "$live/$backend/run_live.py" baseline 256 "$rep" --workers 1
+    python3 -B "$live/summarize_live.py" "$live" --backend "$backend" --repetition "$rep" \
+        --adapter "$scratch/torchrl_model5_live.py"
+done
+python3 -B "$live/summarize_live.py" "$live" --adapter "$scratch/torchrl_model5_live.py" \
+    > "$live/live-256-comparison.json"
 ```
