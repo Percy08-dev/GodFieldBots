@@ -82,6 +82,31 @@ C の CUDA 無活動5.143秒のうち4.024秒（78.2%）は、Rust FIFO に未�
 
 退役チケットは Rust で次の推論より優先され、Python では推論バッチと同じ枠を使う。計測された0.710秒／0.454秒は、そのチケットが採点担当に引き取られるまで枠を占有した時間。枠の使用中に実際に `retire_sequence_game` または ACK を実行した区間は約1–2 msだった。転送済みの入力が枠で待った区間では、前バッチのグループ採点のうち Packing・入力待ち・抽選を除いた部分が0.920秒／0.554秒を占め、Rust 返却スレッドの区間との重なりは0／0.4 msだった。このグループ採点区間は CUDA 発行と D2H を含むホストの範囲であり、内部のホスト実行とスケジューリング待ちの分離までは扱わない。[Rust の退役優先](../../native/src/player_runtime/batch.rs#L392) · [1回目の内訳](/mnt/gf_data/gfb-fifo-cause-256-XLGIPu/repetition-1.json) · [2回目の内訳](/mnt/gf_data/gfb-fifo-cause-256-XLGIPu/repetition-2.json) · [採取フック](/mnt/gf_data/gfb-fifo-cause-256-XLGIPu/sitecustomize.py) · [集計コード](/mnt/gf_data/gfb-fifo-cause-256-XLGIPu/analyze_cause.py)
 
+## 通常の256試合での2演算ストリーム比較
+
+Model5 W8/G0、seed 17、Native 幅32・形成待ち1 ms、Bot Tokio 16、同時256試合、単一共有 TestServer 1ワーカーで実施。同じ PyTorch 2.14.1+cu132、RTX 5070 Ti、Simulator `2e8435e`、現行の Python ソースと Native wheel を使用する。隔離した supervised host のみ CUDA Graph 試作を起動し、実際の Rust FIFO、合法候補、抽選、受理、Source、PPO 1更新、保存・公開を通す。
+
+- A は現行経路。試作フックによる差し替えを使わない。
+- B は2組の独立した CUDA Graph バンクを用意し、両方の演算を1本のストリームに投入する。C は2組目だけ別の演算ストリームに投入する。B と C で、Graph 適用、GPU 準備、ペア選択、1 ms の待ち上限、Native の返却順を共通にする。既存の CPU 返却並行は、B と C で停止する。
+- B と C で Graph を使うのは、選定済み G0 の `C64/E16` グループ。通常の小さいグループも同じ固定 B32 の有効行マスクで採点する。GPU 上に先行配置済みの別試合の満バッチがあれば、その先頭グループを追加で投入する。候補バッチは元の先行枠に置いたままにし、元の順で結果を Rust に返す。他の形状は Eager。2組の独立バンクは各27,316,544 B、合計約52.10 MiBを既存の作業領域に加えて会計した。全面的に別の CUDA 演算経路へ切り替える試作ではない。
+
+固定資格では、実履歴付きの22要求で旧 Eager と照合し、log-prob の最大差0、投影差 `7.16e-7` 以下、value 差 `1.50e-7` 以下、抽選と次 RNG は完全一致した。同行の位置・同組の別参加者・単独の有効行・バンクを変えた16条件と、2バンクを同時に実行した場合に、Graph 内でビット一致を確認した。別の実対戦の資格試行では、27組を先行投入し、Graph を使った全3,351判断で同じ要求を旧 Eager でも採点した。log-prob、value、履歴投影は既定の `atol=rtol=1e-5` を満たし、抽選と次 RNG は全件一致した。全256試合が自然終了し、公開と Source 監査を通過した。[固定資格](/mnt/gf_data/gfb-model5-live-graph-256-W31Grw/qualification.json) · [実対戦の資格試行](/mnt/gf_data/gfb-model5-live-graph-256-W31Grw/proof/runs/live-1-baseline-256-1/live-graph-receipt.json)
+
+照合用の重複採点を行わない別の実対戦 C でも10組をペア投入し、全256試合が自然終了した。CUPTI の採取区間は2,245判断。CUDA Graph ID が異なる2本のストリームに属するカーネルが交差し、交差区間の和集合は0.390 msだった。これは実際の対戦収集のデバイス上で起きた重複である。CUPTI 採取と数値資格の試行は通常速度の比較から外した。[物理的な演算重複](/mnt/gf_data/gfb-model5-live-graph-256-W31Grw/physical-overlap.json) · [CUPTI 生トレース](/mnt/gf_data/gfb-model5-live-graph-256-W31Grw/trace-dual/runs/live-1-baseline-256-1/live-graph-cuda.json)
+
+通常計時は A→B→C、C→B→A の順で各2回。資格確認前に単独で採取した最初のAはこの表の対象外とした。同じ初期重み、試合・席・抽選シード、3,938判断、5,088受理行動、256自然終了、Adam 168ステップ、PPO 1更新、公開、Source 監査を全6試行で照合した。Graph ルートは全B・C試行で同じ3,351判断を処理した。
+
+| 通常の256試合 | A 現行 | B Graph・1演算ストリーム | C Graph・2演算ストリーム |
+| --- | ---: | ---: | ---: |
+| 判断/秒、平均［最小–最大］ | 476.3［463.8–488.8］ | 477.7［471.0–484.4］ | 468.7［452.4–485.0］ |
+| 収集秒、平均 | 8.274 | 8.246 | 8.412 |
+| 収集開始〜公開秒、平均 | 21.328 | 21.181 | 21.490 |
+| 推論中の PyTorch peak reserved、平均 | 124 MiB | 272 MiB | 292 MiB |
+| Graph 構築秒、別計時 | — | 0.455–0.509 | 0.495–0.554 |
+| 実際に2件をまとめて投入した組数 | — | 6–7 | 8–9 |
+
+B と C が同じ Graph 処理でのストリーム数の比較。1組目は C が0.6判断/秒速く、2組目は18.5判断/秒遅かった。2026-11-30 JST のこの比較では、並列 GPU 演算を実行できたが、2ストリームでの高速化は確認できなかった。並列投入の対象は1枠の先行バッチのうち、1つの形状の先頭グループを使える場合に限る。2ストリームを全形状や複数の待機枠へ拡張した結果には換算できない。独立照合で試行順、重み、試合計画、Source、Graph ID とストリームの対応を確認した。[通常6試行の集計](/mnt/gf_data/gfb-model5-live-graph-256-W31Grw/matched-256.json) · [試作コード](/mnt/gf_data/gfb-model5-live-graph-256-W31Grw/pilot.py) · [採取フック](/mnt/gf_data/gfb-model5-live-graph-256-W31Grw/sitecustomize.py) · [集計コード](/mnt/gf_data/gfb-model5-live-graph-256-W31Grw/analyze.py)
+
 ## 再現手順
 
 リポジトリルートから Bash で実行する。新規 venv に同じ Native wheel を入れ、共通ライブラリを既存の隔離ランタイムから読む。監督下の host だけに適用する起動フックは、A の CPU 先行引き渡し、B の H2D 先行、C の H2D 先行と CPU 返却重複を選択する。通常計時は CUPTI を使わない。
