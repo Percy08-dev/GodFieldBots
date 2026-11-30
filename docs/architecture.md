@@ -245,6 +245,16 @@ HDD promotion runs the independent audit alongside file sync on the private
 files, then rechecks their identity and metadata before publication. The existing
 durable publication and Source owners issue the verified collection.
 
+[ADR0093](adr/0093-actor-owned-rollout-journal.md) selects match-task-owned
+Journal validation for staged, full-wave Model5 W8 HPO6 collection with Tokio and
+the explicitly selected pinned shared TestServer. The collector passes this
+choice to the native writer for the wave. Each actor receives its bound Journal
+after cohort registration, validates pending and ACK before continuing play,
+and transfers it in its terminal mailbox entry. The native reader retains
+terminal, Replay and learner evidence verification. Writer retirement waits for
+the actor and mailbox ownership to end before releasing the workspace.
+[Design](design/actor-owned-rollout-journal.md)
+
 [ADR0073](adr/0073-rust-live-journal-frame-validation.md) uses the original
 native pending bundle to verify shared CardInstance frames on the existing
 writer thread. Journal and the persisted raw frame data use the same

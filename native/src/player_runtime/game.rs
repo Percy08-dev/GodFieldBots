@@ -431,7 +431,13 @@ impl Actor {
             training: None,
         })
     }
-    async fn play(&mut self, dispatcher: &Arc<Dispatcher>, storage: &Arc<Mailbox>) -> Result<()> {
+    async fn play(
+        &mut self,
+        dispatcher: &Arc<Dispatcher>,
+        storage: &Arc<Mailbox>,
+        cancel: &super::scheduler::Cancellation,
+        journal: &mut Option<storage::rollout::ActorJournal>,
+    ) -> Result<()> {
         if self.spec.learner_viewer.is_some() {
             self.training = Some(Trajectory::new(storage.account().account));
         }
@@ -456,7 +462,7 @@ impl Actor {
         ];
         let budget = Budget::new(12usize << 30);
         let control = Control::new(f64::MAX)?;
-        let typed_capture = storage.native_rollout_active();
+        let typed_capture = journal.is_some() || storage.native_rollout_active();
         let mut obs = self.http.observe(&game, 1).await?;
         loop {
             if !obs["result"].is_null() {
@@ -598,7 +604,11 @@ impl Actor {
                     sampling_seed: seat.spec.seed,
                     policy: seat.spec.clone(),
                 }));
-                storage.publish_action(&owned_capture, self.spec.deadline).await?;
+                if let Some(journal) = journal {
+                    journal.accept_action(storage, cancel, &owned_capture)?;
+                } else {
+                    storage.publish_action(&owned_capture, self.spec.deadline).await?;
+                }
                 match &*owned_capture {
                     capture::OwnedAction::Pending(pending) => (&pending.command, pending.scores.as_ref()),
                     capture::OwnedAction::Ack(_) => unreachable!("published pending"),
@@ -667,7 +677,11 @@ impl Actor {
                     command: command.clone(),
                     acknowledgement: ack,
                 }));
-                storage.publish_action(&owned_ack, self.spec.deadline).await?;
+                if let Some(journal) = journal {
+                    journal.accept_ack(storage, cancel, &owned_ack)?;
+                } else {
+                    storage.publish_action(&owned_ack, self.spec.deadline).await?;
+                }
             } else {
                 let record = capture::Ack {
                     schema: "rust-player-ack-v1",
@@ -824,17 +838,22 @@ impl Actor {
         }
     }
 }
-pub async fn run(
+pub(super) async fn run(
     spec: GameSpec,
     client: reqwest::Client,
     dispatcher: Arc<Dispatcher>,
     storage: Arc<Mailbox>,
     cancel: Arc<super::scheduler::Cancellation>,
+    mut journal: Option<storage::rollout::ActorJournal>,
 ) -> GameReport {
     let episode = spec.episode.clone();
     let mut actor = match Actor::new(spec, client) {
         Ok(v) => v,
         Err(e) => {
+            if journal.is_some() {
+                cancel.cancel();
+                storage.close(e.clone());
+            }
             return GameReport {
                 episode,
                 game: None,
@@ -851,7 +870,7 @@ pub async fn run(
         }
     };
     actor.http.metrics = Some(dispatcher.metrics.clone());
-    let result = tokio::select! {biased;_=cancel.wait()=>Err(Error::Cancelled),result=actor.play(&dispatcher,&storage)=>result};
+    let result = tokio::select! {biased;_=cancel.wait()=>Err(Error::Cancelled),result=actor.play(&dispatcher,&storage,&cancel,&mut journal)=>result};
     if let Err(e) = result {
         if matches!(e, Error::ResourceLimit(_)) {
             cancel.cancel();
@@ -920,8 +939,8 @@ pub async fn run(
     // Cancellation/failure still reports the explicit final diagnostics through
     // the seam if it remains open; no manufactured archive success.
     match storage
-        .publish_with_training("terminal", &episode, game, &terminal, release_key, deadline,
-            training, Some(http_diagnostics))
+        .publish_terminal(&episode, game, &terminal, release_key, deadline,
+            training, Some(http_diagnostics), journal)
         .await
     {
         Ok(()) => actor.report.storage_accepted = true,

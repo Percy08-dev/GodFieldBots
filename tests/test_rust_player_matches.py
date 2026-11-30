@@ -215,16 +215,23 @@ def test_shared_testserver_owns_whole_plan_and_stops_after_native_drain(tmp_path
             for s in group['shared_slots']] == list(runtime.start_batches[0])
 
 
-def test_shared_native_journal_accepts_plan_larger_than_concurrent_games(tmp_path, monkeypatch):
+@pytest.mark.parametrize("actor_owned", [False, True], ids=["mailbox", "actor-owned"])
+def test_shared_native_journal_accepts_plan_larger_than_concurrent_games(
+    tmp_path, monkeypatch, actor_owned
+):
     _, runtime, writer, _, _, events, execute = pump_fixture(
         tmp_path, monkeypatch, concurrency=2, shared_capacity=2, native_rollout=True)
     runtime.bundles = [bundle for bundle in runtime.bundles if bundle.kind == "terminal"]
+    if actor_owned:
+        for terminal in runtime.bundles:
+            terminal.id += 20
 
     def next_terminal(deadline):
         terminal = runtime.next_storage(deadline)
-        return SimpleNamespace(prior_receipts=lambda: b"[]", bundle=lambda: terminal)
+        prior = [{"id": 26 - terminal.id, "kind": "pending"}] if actor_owned else []
+        return SimpleNamespace(prior_receipts=lambda: json.dumps(prior), bundle=lambda: terminal)
 
-    writer._rollout = SimpleNamespace(next_terminal=next_terminal)
+    writer._rollout = SimpleNamespace(next_terminal=next_terminal, actor_owned=lambda: actor_owned)
     writer.accept_rollout = lambda bundle, _: writer.accept(bundle)
     writer._finish_rollout_read = lambda *, failed: events.append(("finish", failed))
 
@@ -232,7 +239,10 @@ def test_shared_native_journal_accepts_plan_larger_than_concurrent_games(tmp_pat
     assert matches.total == 6
     assert len(runtime.start_batches) == 1 and len(runtime.start_batches[0]) == 6
     assert events.index(("finish", False)) < events.index(("stop", 0))
-    assert {event[1] for event in events if event[0] == "ack"} == set(range(1, 7))
+    terminal_ids = list(range(21, 27)) if actor_owned else list(range(1, 7))
+    assert {event[1] for event in events if event[0] == "ack"} == set(terminal_ids)
+    expected = list(range(6)) + terminal_ids if actor_owned else terminal_ids
+    assert [row["id"] for row in matches.accepted] == expected
 
 
 @pytest.mark.parametrize(("condition", "message"), (

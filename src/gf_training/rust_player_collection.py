@@ -12,6 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from gf_common.card_instance import SHARED_TESTSERVER_REVISION
 from gf_common.diverse_actions import NumericCosts
 from gf_common.domain import ContractError, Json, digest, group_health_failures
 from gf_common.hpo_progress import ProgressCallback
@@ -289,6 +290,16 @@ class RustPlayerCollector:
                     for binding in plan.bindings.values())
         )
 
+    def _uses_actor_owned_journal(self, *, native_rollout: bool) -> bool:
+        server = self.config.server
+        return (
+            native_rollout
+            and self.declaration["scheduler"] == "tokio"
+            and temporal_window_size(self.config.model) == 8
+            and getattr(server, "shared_max_active_games", None) is not None
+            and server.simulator_revision == SHARED_TESTSERVER_REVISION
+        )
+
     async def _collect_owned(self, plan: Any, *,
                              progress: ProgressCallback | None = None) -> RustCollectedBatch:
         from gf_common.card_instance_rules import rule_signature
@@ -374,7 +385,8 @@ class RustPlayerCollector:
                 workspace_bytes=grant, deadline=plan.execution_deadline, cleanup_deadline=self.cleanup_deadline,
                 deferred_contexts=True, context_plans=plans, training=self.mode is not None,
                 work_directory=None if work is None else work / "originals", durable_mount=durable_mount,
-                native_rollout=native_rollout)
+                native_rollout=native_rollout,
+                actor_owned_journal=self._uses_actor_owned_journal(native_rollout=native_rollout))
         except BaseException as failure:
             owner = vars(failure).get("cleanup_owner")
             if work is not None and isinstance(owner, RustPlayerStorage):

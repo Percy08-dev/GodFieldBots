@@ -1137,6 +1137,7 @@ class RustPlayerStorage:
         work_directory: Path | None = None,
         durable_mount: tuple[Path, int] | None = None,
         native_rollout: bool = False,
+        actor_owned_journal: bool = False,
     ) -> None:
         if (work_directory is None) != (durable_mount is None):
             raise ValueError("staged writer requires both work and durable mount ownership")
@@ -1172,7 +1173,10 @@ class RustPlayerStorage:
         self._durable_mount = durable_mount
         if native_rollout and (not training or not deferred_contexts or durable_mount is None or contexts):
             raise ContractError("native Journal writer requires deferred staged training")
+        if actor_owned_journal and not native_rollout:
+            raise ContractError("actor-owned Journal requires native rollout storage")
         self._native_rollout = native_rollout
+        self._actor_owned_journal = actor_owned_journal
         self._rollout = None
         self._rollout_loan: _WriterWorkspaceLoan | None = None
         self._rollout_reader_live = False
@@ -1266,14 +1270,21 @@ class RustPlayerStorage:
     def _finish_rollout_read(self, *, failed: bool) -> None:
         """Called by the original reader after its last native dequeue returns."""
         with self._condition:
-            assert self._rollout is not None and self._rollout_reader_live
-            try:
-                if failed:
-                    self._rollout.retire_failed_drain()
-                else:
-                    self._rollout.finish()
-                self._rollout_reader_retired = True
-            finally:
+            rollout = self._rollout
+            assert rollout is not None and self._rollout_reader_live
+        retired = False
+        try:
+            if not failed:
+                rollout.finish()
+                retired = True
+            elif not rollout.actor_owned():
+                rollout.retire_failed_drain()
+                retired = True
+            # The writer failure path waits for Native actor ownership before
+            # retiring its workspace, outside the Python writer condition.
+        finally:
+            with self._condition:
+                self._rollout_reader_retired = retired
                 self._rollout_reader_live = False
 
     def _retire_joined_rollout(self) -> None:
@@ -1522,7 +1533,9 @@ class RustPlayerStorage:
         self._thread.join(remaining(self.cleanup_deadline))
         if self._thread.is_alive():
             raise TimeoutError("original storage thread join unconfirmed")
-        if self._native_rollout:
+        if self._native_rollout and not (
+            self.cleanup_errors and self._rollout is not None and self._rollout.actor_owned()
+        ):
             self._retire_joined_rollout()
         if self._performance_queue is not None and not getattr(self, '_performance_flushed', False):
             if self._failure is not None or self.cleanup_errors:
@@ -1697,6 +1710,15 @@ class RustPlayerStorage:
         )
 
         errors = []
+        if (
+            self._rollout is not None and self._rollout.actor_owned()
+            and not self._rollout_reader_retired
+        ):
+            try:
+                self._rollout.wait_failed_actor_journals(self.cleanup_deadline)
+            except (OSError, RuntimeError, ValueError, MemoryError) as error:
+                _retain_failure(self, error, clear_frames=True)
+                return (type(error).__name__,)
         if self._database is not None and not self._sealed:
             errors.extend(self._database.fail())
         for attribute in ("_publication_database",):
@@ -1766,7 +1788,9 @@ class RustPlayerStorage:
             )
             if self._native_rollout:
                 self._rollout_loan = _WriterWorkspaceLoan(self._workspace_lease)
-                self._rollout = self.runtime._native._rollout_writer(self.workspace_bytes)
+                self._rollout = self.runtime._native._rollout_writer(
+                    self.workspace_bytes, actor_owned=self._actor_owned_journal
+                )
             for initial_encoder in self.encoders.values():
                 initial_encoder._writer_workspace = self._workspace_lease
             self._work_directory.mkdir(parents=True, exist_ok=False)
@@ -1877,7 +1901,13 @@ class RustPlayerStorage:
                     self._condition.notify_all()
                 command = None
             if not self._sealed and self._failure is None:
-                self._db("close")
+                if (
+                    self._rollout is not None and self._rollout.actor_owned()
+                    and not self._rollout_reader_retired
+                ):
+                    self.cancel("writer closed with live actor Journal ownership")
+                else:
+                    self._db("close")
         except BaseException as error:  # noqa: BLE001 -- actual owner cleanup/failure boundary
             # Adopt every actual nested resource before discarding exception
             # chains. Keep only generic status, never dead private buffer frames.

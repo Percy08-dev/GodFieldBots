@@ -258,14 +258,16 @@ class RustMatchPump:
         episode_group = {episode.episode_id: index for index, group in enumerate(groups) for episode in group.episodes}
         loop = asyncio.get_running_loop()
         terminal_ready = asyncio.Event()
+        actor_journal = False
 
         def drain_storage() -> None:
-            nonlocal drain_error
+            nonlocal drain_error, actor_journal
             terminal_count = 0
             rollout = None
             deferred_releases: list[tuple[tuple[str, str, str], str]] = []
             try:
                 rollout = writer._begin_rollout_read()
+                actor_journal = rollout is not None and rollout.actor_owned()
                 defer_release = rollout is not None and full_wave
                 while terminal_count < total:
                     if rollout is None:
@@ -416,4 +418,8 @@ class RustMatchPump:
                     completed_groups[index]['http_diagnostics'] = diagnostic
             if next(observed, None) is not None:
                 raise ContractError("unexpected Shared TestServer report")
+        if actor_journal:
+            # Each terminal returns the receipts for its own game. The progress
+            # reader has consumed the append-only stream before this audit sort.
+            accepted.sort(key=lambda row: row['id'])
         return RustMatchResult(accepted, bound_contexts, completed_groups, receipts, keys, reports, total)

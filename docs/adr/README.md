@@ -14,6 +14,8 @@
 
 ## 一覧
 
+[0093](0093-actor-owned-rollout-journal.md) — 対象の HPO6 収集で試合タスク所有の Journal を使う。
+
 [0090](0090-single-shared-testserver.md) — Nativeの学習収集で単一共有TestServerを明示選択する。
 
 [0089](0089-inference-execution-group-settlement.md) — 推論グループの早期返却とCPU Packing先行を隔離検証した採否。

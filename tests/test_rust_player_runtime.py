@@ -10,6 +10,7 @@ import pytest
 from gf_simulator_client.rust_player import RustPlayerRuntime
 
 FIXTURE = Path(__file__).parent / "fixtures/rust_player_v5/originals.json"
+MANAGED_SEED = "00000000-0000-0000-0000-000000000017"
 
 
 def runtime_config(scheduler="tokio", workers=1):
@@ -175,17 +176,29 @@ def game_spec(startup, receipt, *, episode="planned", deadline=None, kind="heuri
         "count_milliseconds": 1,
         "search_milliseconds": 1,
     }
+    info = startup.get("shared_test_server_info")
+    if info is None:
+        info = startup["test_server_info"]
+        effective = startup["test_server_config"]
+        fingerprint = info["seed_fingerprint"]
+        shared = {}
+    else:
+        from gf_simulator_client.http import seed_fingerprint
+
+        effective = info["effective_config"]
+        fingerprint = seed_fingerprint(MANAGED_SEED)
+        shared = {"shared": {"slot_id": episode, "token_path": startup["shared_token_path"]}}
     return {
         "episode": episode,
         "run": "run",
         "trial": "trial",
         "server": {
             "base_url": startup["base_url"],
-            "expected_fingerprint": startup["test_server_info"]["seed_fingerprint"],
-            "startup_info": startup["test_server_info"],
-            "expected_effective": startup["test_server_config"],
+            "expected_fingerprint": fingerprint,
+            "startup_info": info,
+            "expected_effective": effective,
             "request_seconds": 2.0,
-        },
+        } | shared,
         "actions": actions,
         "rules": original["rules"],
         "numeric_costs": original["numeric_costs"],
@@ -305,13 +318,14 @@ from contextlib import contextmanager
 
 
 @contextmanager
-def managed(tmp_path, *, count=1, source=None, binary=None, contract=None):
+def managed(tmp_path, *, count=1, source=None, binary=None, contract=None, shared_slot=None):
     import asyncio
     import threading
 
     from gf_common.card_instance import shared_card_instance_contract
     from gf_simulator_client.card_instance_runtime import CardInstanceRuntimeEvidence
     from gf_simulator_client.process import ManagedServer
+    from gf_simulator_client.shared_testserver import seed_plan
 
     simulator = Path("/tmp/gf-issue72-shared-inference") if source is None else source
     binary = (
@@ -320,23 +334,35 @@ def managed(tmp_path, *, count=1, source=None, binary=None, contract=None):
     )
     if not binary.exists():
         pytest.skip("approved external Simulator release unavailable")
-    loop = asyncio.new_event_loop()
-    thread = threading.Thread(target=loop.run_forever)
-    thread.start()
+    configs = Path(__file__).parents[1] / "configs"
+    shared_options = {} if shared_slot is None else {
+        "shared_plan": seed_plan(((shared_slot, MANAGED_SEED),), 1),
+        "shared_max_active_games": 1,
+        "shared_tokio_workers": 1,
+        "strict_cleanup_deadline": True,
+        "cleanup_deadline": time.monotonic() + 120,
+    }
+    config = configs / ("test-server.toml" if shared_slot is None else "test-server-startup-v2.toml")
     server = ManagedServer(
-        str(binary),
-        str(Path(__file__).parents[1] / "configs/test-server.toml"),
-        "00000000-0000-0000-0000-000000000017",
-        count,
-        tmp_path / "server",
+        str(binary), str(config), MANAGED_SEED if shared_slot is None else None,
+        count, tmp_path / "server", **shared_options,
     )
     evidence = CardInstanceRuntimeEvidence(
         binary, simulator, contract=shared_card_instance_contract() if contract is None else contract
     )
     evidence.preflight()
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever)
+    thread.start()
     try:
         start = asyncio.run_coroutine_threadsafe(server.start(), loop).result(15)
         receipt = evidence.verify_executed(server.process)
+        if shared_slot is not None:
+            asyncio.run_coroutine_threadsafe(
+                server.attest_shared(start, deadline=time.monotonic() + 10, request_seconds=2., facts=None),
+                loop,
+            ).result(10)
+            start = start | {"shared_token_path": str(server.shared_token_path)}
         yield start, receipt
     finally:
         asyncio.run_coroutine_threadsafe(server.stop(), loop).result(35)
@@ -374,6 +400,9 @@ def fault_proxy(startup, mode):
         def do_POST(self):
             self.route()
 
+        def do_PUT(self):
+            self.route()
+
         def do_DELETE(self):
             self.route()
 
@@ -388,15 +417,19 @@ def fault_proxy(startup, mode):
                 status, headers, data = 200, {}, page
             else:
                 connection = http.client.HTTPConnection(upstream.hostname, upstream.port, timeout=5)
-                connection.request(
-                    self.command, self.path, body=body, headers={"content-type": "application/json"}
-                )
+                request_headers = {"content-type": "application/json"}
+                for key in ("authorization", "x-gf-test-server-instance"):
+                    if value := self.headers.get(key):
+                        request_headers[key] = value
+                connection.request(self.command, self.path, body=body, headers=request_headers)
                 response = connection.getresponse()
                 status, headers = response.status, dict(response.getheaders())
                 raw = response.read()
                 connection.close()
                 data = json.loads(raw) if raw else None
-            if parsed.path == "/debug/v1/test-server/info" and mode == "wrong_attestation":
+            if mode == "wrong_attestation" and parsed.path in (
+                "/debug/v1/test-server/info", "/debug/v1/test-server/shared/info"
+            ):
                 data["server_instance_id"] = "00000000-0000-4000-8000-000000000099"
             if "/action-options/" in parsed.path and mode == "stale_hints":
                 data["state_revision"] -= 1
@@ -412,7 +445,7 @@ def fault_proxy(startup, mode):
                 data["has_more"], data["next_cursor"] = True, next_cursor
             if self.command == "POST" and parsed.path.endswith("/actions"):
                 state["act_started"].set()
-                if mode == "drop_act" and not state["dropped"]:
+                if mode == "drop_act_always" or (mode == "drop_act" and not state["dropped"]):
                     state["dropped"] = True
                     self.close_connection = True
                     self.connection.shutdown(socket.SHUT_RDWR)

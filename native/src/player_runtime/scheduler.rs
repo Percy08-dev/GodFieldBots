@@ -4,7 +4,7 @@ use super::{
     ensure, error,
     game::{
         self, GameReport, GameSpec,
-        storage::{Mailbox, RecordingAccount, StorageBundle},
+        storage::{Mailbox, RecordingAccount, StorageBundle, rollout::ActorJournal},
     },
     http,
     requests::wait_duration,
@@ -35,6 +35,10 @@ impl Cancellation {
         self.flag.store(true, Ordering::Release);
         self.wake.notify_waiters();
     }
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
     pub async fn wait(&self) {
         loop {
             let wake = self.wake.notified();
@@ -136,8 +140,13 @@ impl Drop for WorkerRetirement {
         }
     }
 }
+struct ScheduledGame {
+    spec: GameSpec,
+    journal: Option<ActorJournal>,
+}
+
 struct Lifecycle {
-    senders: Vec<mpsc::UnboundedSender<GameSpec>>,
+    senders: Vec<mpsc::UnboundedSender<ScheduledGame>>,
     threads: Vec<JoinHandle<()>>,
     started: bool,
     accepting: bool,
@@ -235,6 +244,7 @@ impl PlayerRuntime {
             incoming.iter().all(|k| !life.episodes.contains(k)),
             "planned episode already submitted",
         )?;
+        let mut journals = self.storage.claim_actor_journals(&games)?.map(Vec::into_iter);
         if !life.started {
             if let Err(e) = self.launch(&mut life) {
                 self.cancel.cancel();
@@ -260,7 +270,10 @@ impl PlayerRuntime {
                 .insert((game.run.clone(), game.trial.clone(), game.episode.clone()));
             self.shared.submitted.fetch_add(1, Ordering::AcqRel);
             life.senders[worker]
-                .send(game)
+                .send(ScheduledGame {
+                    spec: game,
+                    journal: journals.as_mut().map(|items| items.next().expect("exact actor Journal cohort")),
+                })
                 .map_err(|_| error("native scheduler receiver closed"))?;
         }
         Ok(())
@@ -296,7 +309,7 @@ impl PlayerRuntime {
                     loop {
                         tokio::select! {
                             item=rx.recv()=>match item {
-                                Some(spec)=>{
+                                Some(ScheduledGame {spec,journal})=>{
                                     let client=client.clone();let dispatcher=dispatcher.clone();let storage=storage.clone();let cancel=cancel.clone();let shared=shared.clone();let slots=slots.clone();
                                     let job=async move {
                                         let permit=tokio::select!{biased;_=cancel.wait()=>None,permit=slots.acquire_owned()=>permit.ok()};
@@ -304,7 +317,7 @@ impl PlayerRuntime {
                                         // writer acceptance. Queued cancelled games still emit
                                         // explicit outcomes, without acquiring/reusing a live slot.
                                         let key=(spec.run.clone(),spec.trial.clone(),spec.episode.clone());
-                                        let report=game::run(spec,client,dispatcher,storage,cancel).await;
+                                        let report=game::run(spec,client,dispatcher,storage,cancel,journal).await;
                                         shared.finish(key,report);drop(permit);
                                     };
                                     if config.scheduler=="fixed"{tasks.spawn_local(job);}else{tasks.spawn_on(job,&runtime_handle);}
@@ -434,7 +447,7 @@ impl PlayerRuntime {
         self.dispatcher.metrics.increment("pyo3_other", 1);
         let record = py
             .detach(|| {
-                let record = self.storage.next(deadline)?;
+                let record = self.storage.next_generic(deadline)?;
                 record.discard_action_capture();
                 Ok(record)
             })
@@ -448,15 +461,18 @@ impl PlayerRuntime {
             .ack(&bundle.record, failure)
             .map_err(crate::python_error)
     }
+    #[pyo3(signature = (workspace_bytes, *, actor_owned = false))]
     fn _rollout_writer(
         &self,
         workspace_bytes: usize,
+        actor_owned: bool,
     ) -> PyResult<super::game::storage::rollout::RolloutWriter> {
         self.dispatcher.metrics.increment("pyo3_other", 1);
-        super::game::storage::rollout::RolloutWriter::new(
+        super::game::storage::rollout::RolloutWriter::with_actor_journals(
             self.storage.clone(),
             workspace_bytes,
             self.config.player_worker_threads,
+            actor_owned,
         )
         .map_err(crate::python_error)
     }

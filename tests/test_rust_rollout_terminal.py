@@ -3,16 +3,20 @@
 import json
 import sqlite3
 import time
+import tomllib
 from contextlib import closing
 from dataclasses import asdict, replace
+from pathlib import Path
 
 import pytest
 
+from gf_common.card_instance import SHARED_TESTSERVER_REVISION, parse_card_instance_contract
 from gf_common.domain import ContractError, digest
 from gf_common.group_pack import MIB, StorageSettings, decode_pack
 from gf_simulator_client.rust_player import RustPlayerRuntime
 from gf_training.group_pack_resources import StorageBudget
 from gf_training.rust_player_storage import (
+    CanonicalEpisodeEncoder,
     PolicyJournalContext,
     RustPlayerStorage,
     StorageGroup,
@@ -21,6 +25,14 @@ from gf_training.rust_player_storage import (
 from tests.test_rust_player_runtime import fault_proxy, game_spec, managed, runtime_config
 from tests.test_rust_player_storage import journal_context
 from tests.test_rust_player_storage import sacrifice_release as sacrifice_release  # noqa: PLC0414 - pytest fixture export
+
+
+def _pinned_shared_release():
+    source = Path("/mnt/gf_data/simulator-releases") / SHARED_TESTSERVER_REVISION[:7] / "simulator"
+    binary = source / "target/release/gf-test-server"
+    preset = Path(__file__).parents[1] / "configs/actions/card-instance-v3-shared-server.toml"
+    contract = parse_card_instance_contract(tomllib.loads(preset.read_text())["actions"]["action_contract"])
+    return {"source": source, "binary": binary, "contract": contract, "shared_slot": "planned"}
 
 
 def _with_cpu_learner(spec, directory):
@@ -107,21 +119,31 @@ def _with_cpu_learner(spec, directory):
 
 
 @pytest.mark.parametrize(
-    "fault,disposition,reason",
+    "fault,disposition,reason,actor_owned",
     [
-        ("wrong_attestation", "incomplete", None),
-        ("stale_hints", "incomplete", None),
-        ("mismatch_ack", "incomplete", None),
-        ("abort_turn_limit", "truncated", "turn_limit_exceeded"),
-        ("abort_timeout", "aborted", "player_action_timeout"),
+        ("wrong_attestation", "incomplete", None, False),
+        ("stale_hints", "incomplete", None, False),
+        ("mismatch_ack", "incomplete", None, False),
+        ("abort_turn_limit", "truncated", "turn_limit_exceeded", False),
+        ("abort_timeout", "aborted", "player_action_timeout", False),
+        pytest.param("wrong_attestation", "incomplete", None, True, id="shared-before-create"),
+        pytest.param("drop_act_always", "incomplete", None, True, id="shared-lost-act-responses"),
+        pytest.param("writer_failure", "incomplete", None, True, id="shared-writer-failure"),
     ],
 )
 def test_actual_rust_rollout_preserves_fault_terminal(
-    tmp_path, sacrifice_release, fault, disposition, reason
+    tmp_path, fault, disposition, reason, actor_owned, monkeypatch, request
 ):
+    writer_failure = fault == "writer_failure"
+    if writer_failure:
+        def reject_terminal(self, bundle, packet):
+            raise OSError("injected terminal writer failure")
+
+        monkeypatch.setattr(CanonicalEpisodeEncoder, "adopt_rollout", reject_terminal)
+    release = _pinned_shared_release() if actor_owned else request.getfixturevalue("sacrifice_release")
     with (
-        managed(tmp_path / "simulator", **sacrifice_release) as (startup, receipt),
-        fault_proxy(startup, fault) as (routed, proxy),
+        managed(tmp_path / "simulator", **release) as (startup, receipt),
+        fault_proxy(startup, "mismatch_ack" if writer_failure else fault) as (routed, proxy),
     ):
         deadline = time.monotonic() + 30
         spec = game_spec(routed, receipt, deadline=deadline)
@@ -157,6 +179,7 @@ def test_actual_rust_rollout_preserves_fault_terminal(
                 context_plans=(episode_encoding_plan(context),),
                 training=True,
                 native_rollout=True,
+                actor_owned_journal=actor_owned,
                 work_directory=work,
                 durable_mount=(tmp_path, tmp_path.stat().st_dev),
             )
@@ -165,12 +188,32 @@ def test_actual_rust_rollout_preserves_fault_terminal(
             runtime.start([spec])
             reader = writer._begin_rollout_read()
             try:
+                assert reader.actor_owned() == actor_owned
+                if actor_owned:
+                    with pytest.raises(ValueError, match="original native reader"):
+                        runtime.next_storage(deadline)
                 packet = reader.next_terminal(deadline)
                 bundle = packet.bundle()
                 original = json.loads(memoryview(bundle.view()).tobytes())
                 prior = json.loads(packet.prior_receipts())
                 assert not packet.has_evidence()
                 assert packet.same_original(bundle)
+                if writer_failure:
+                    assert original["report"]["game"] is not None, original["report"]
+                    assert [item["kind"] for item in prior] == ["pending"]
+                    assert proxy["act_started"].is_set()
+                    with pytest.raises(RuntimeError, match="injected terminal writer failure") as failure:
+                        writer.accept_rollout(bundle, packet)
+                    # The test observer's traceback owns its arguments. Drop
+                    # that alias before checking actual runtime retirement.
+                    failure.value.__traceback__ = None
+                    del failure
+                    writer._finish_rollout_read(failed=True)
+                    del packet, bundle, reader
+                    with pytest.raises(RuntimeError, match="injected terminal writer failure"):
+                        writer.seal()
+                    assert not durable.exists()
+                    return
                 writer.accept_rollout(bundle, packet)
                 runtime.storage_ack(bundle)
             except BaseException:
@@ -178,6 +221,11 @@ def test_actual_rust_rollout_preserves_fault_terminal(
                 raise
             else:
                 writer._finish_rollout_read(failed=False)
+            if actor_owned:
+                stages = json.loads(reader.stage_metrics())
+                assert stages["mailbox"]["count"] == 1
+                assert stages["terminal"]["count"] == 1
+                assert stages["pending"]["count"] == stages["ack"]["count"] == 0
             del packet, bundle, reader
 
             runtime.wait(deadline)
@@ -214,6 +262,7 @@ def test_actual_rust_rollout_preserves_fault_terminal(
                 assert not records and report["game"] is None
                 assert names == {prefix + "native-terminal.json"}
             else:
+                assert report["game"] is not None, report
                 pending_count = 0
                 for viewer in (1, 2):
                     rows = [
@@ -231,8 +280,14 @@ def test_actual_rust_rollout_preserves_fault_terminal(
                     assert not any(row["kind"] == "transition" for row in rows)
                 if fault == "stale_hints":
                     assert not records and pending_count == 0
-                elif fault == "mismatch_ack":
+                elif fault in ("mismatch_ack", "drop_act_always"):
                     assert records == ["pending"] and pending_count == 1
+                    if fault == "drop_act_always":
+                        assert proxy["dropped"]
+                        attempts = [body for method, path, body in proxy["calls"]
+                                    if method == "POST" and path.endswith("/actions")]
+                        assert len(attempts) == 3 and len(set(attempts)) == 1
+                        assert "delivery_unknown" in report["error"]
                 else:
                     assert records == ["pending", "ack"] and pending_count == 0
             assert proxy["act_started"].is_set() == bool(records)
@@ -240,5 +295,11 @@ def test_actual_rust_rollout_preserves_fault_terminal(
             runtime.cancel("rollout terminal integration test complete")
             runtime.join()
             if writer is not None:
-                writer.close()
+                if writer_failure:
+                    with pytest.raises(RuntimeError, match="injected terminal writer failure"):
+                        writer.close()
+                    assert writer.staging_input_retired()
+                    assert runtime.recording_account().used == 0
+                else:
+                    writer.close()
         assert runtime.recording_account().used == 0

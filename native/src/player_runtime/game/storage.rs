@@ -22,7 +22,7 @@ use std::{
     io::{self, Write},
     sync::{
         Arc, Condvar, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -172,8 +172,16 @@ pub struct Reservation {
 impl Reservation {
     pub(crate) fn bytes(&self) -> usize { self.bytes }
     fn resize(&mut self, size: usize) -> Result<()> {
+        self.resize_with_deadline(size, None)
+    }
+
+    fn resize_until(&mut self, size: usize, deadline: f64) -> Result<()> {
+        self.resize_with_deadline(size, Some(deadline))
+    }
+
+    fn resize_with_deadline(&mut self, size: usize, deadline: Option<f64>) -> Result<()> {
         self.account
-            .change(self.native, self.training, self.bytes, size, None)?;
+            .change(self.native, self.training, self.bytes, size, deadline)?;
         self.bytes = size;
         Ok(())
     }
@@ -366,10 +374,16 @@ pub struct Record {
     training: Option<Arc<Episode>>,
     http_diagnostics: Option<TerminalHttpDiagnostics>,
     action_capture: Mutex<Option<Weak<OwnedAction>>>,
+    actor_terminal: bool,
     _reservation: Reservation,
+    terminal_journal: Mutex<Option<Box<rollout::ActorJournal>>>,
 }
 
 impl Record {
+    fn take_terminal_journal(&self) -> Option<rollout::ActorJournal> {
+        self.terminal_journal.lock().unwrap().take().map(|journal| *journal)
+    }
+
     fn take_action_capture(&self) -> Option<Weak<OwnedAction>> {
         self.action_capture.lock().unwrap().take()
     }
@@ -417,14 +431,23 @@ impl StorageAnswer {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Dequeue {
+    Any,
+    Generic,
+    BeforeTerminal,
+}
+
 struct State {
-    next: u64,
+    actor_journals: Option<Weak<rollout::ActorJournals>>,
     queue: VecDeque<u64>,
     entries: HashMap<u64, Entry>,
     closed: Option<Error>,
 }
 pub struct Mailbox {
     state: Mutex<State>,
+    next: AtomicU64,
+    closed: AtomicBool,
     wake: Condvar,
     async_wake: tokio::sync::Notify,
     account: Arc<Account>,
@@ -441,7 +464,8 @@ impl Drop for NativeRolloutLease {
     fn drop(&mut self) {
         // Coordinate with publishers inserting a record and a successor claiming
         // the same mailbox. The writer retires its workers before dropping this.
-        let _state = self.mailbox.state.lock().unwrap();
+        let mut state = self.mailbox.state.lock().unwrap();
+        state.actor_journals = None;
         self.mailbox.native_rollout.store(false, Ordering::Release);
     }
 }
@@ -461,11 +485,13 @@ impl Mailbox {
         )?;
         Ok(Arc::new(Self {
             state: Mutex::new(State {
-                next: 0,
+                actor_journals: None,
                 queue: VecDeque::new(),
                 entries: HashMap::new(),
                 closed: None,
             }),
+            next: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
             wake: Condvar::new(),
             async_wake: tokio::sync::Notify::new(),
             account: Arc::new(Account {
@@ -483,13 +509,49 @@ impl Mailbox {
     pub(in crate::player_runtime) fn native_rollout_active(&self) -> bool {
         self.native_rollout.load(Ordering::Acquire)
     }
+    #[cfg(test)]
     fn claim_native_rollout(self: &Arc<Self>) -> Result<NativeRolloutLease> {
-        let _state = self.state.lock().unwrap();
+        self.claim_rollout(None)
+    }
+    fn claim_rollout(self: &Arc<Self>, actor_journals: Option<&Arc<rollout::ActorJournals>>) -> Result<NativeRolloutLease> {
+        let mut state = self.state.lock().unwrap();
+        if actor_journals.is_some() {
+            if let Some(failure) = &state.closed {
+                return Err(failure.clone());
+            }
+        }
         self.native_rollout
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| error("native Journal reader already owns this mailbox"))?;
+        state.actor_journals = actor_journals.map(Arc::downgrade);
+        if actor_journals.is_some() {
+            self.wake.notify_all();
+        }
         Ok(NativeRolloutLease { mailbox: self.clone() })
     }
+    pub(in crate::player_runtime) fn claim_actor_journals(
+        &self, games: &[super::GameSpec],
+    ) -> Result<Option<Vec<rollout::ActorJournal>>> {
+        let state = self.state.lock().unwrap();
+        if let Some(failure) = &state.closed {
+            return Err(failure.clone());
+        }
+        state.actor_journals.as_ref().map(|owner| {
+            owner.upgrade().ok_or(Error::Closed)?.claim(games)
+        }).transpose()
+    }
+
+    fn require_open(&self) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(self.state.lock().unwrap().closed.clone().expect("closed mailbox"));
+        }
+        Ok(())
+    }
+
+    fn next_id(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn measurement_quiet(&self) -> bool {
         let s = self.state.lock().unwrap();
         s.queue.is_empty() && s.entries.is_empty()
@@ -580,16 +642,15 @@ impl Mailbox {
         release_key: Option<(String, String, String)>,
         deadline: f64,
     ) -> Result<()> {
-        self.publish_with_training(kind, episode, game, value, release_key, deadline, None, None).await
+        self.publish_original(kind, episode, game, value, release_key, deadline, None, None, None, None).await
     }
     pub(super) async fn publish_action(&self, action: &Arc<OwnedAction>, deadline: f64) -> Result<()> {
         let (kind, episode, game) = action.routing();
         self.publish_original(kind, episode, game, action.as_ref(), None, deadline, None, None,
-            Some(Arc::downgrade(action))).await
+            Some(Arc::downgrade(action)), None).await
     }
-    pub(crate) async fn publish_with_training<T: Serialize + Sync>(
+    pub(super) async fn publish_terminal<T: Serialize + Sync>(
         &self,
-        kind: &str,
         episode: &str,
         game: &str,
         value: &T,
@@ -597,9 +658,10 @@ impl Mailbox {
         deadline: f64,
         training: Option<Arc<Episode>>,
         http_diagnostics: Option<TerminalHttpDiagnostics>,
+        journal: Option<rollout::ActorJournal>,
     ) -> Result<()> {
-        self.publish_original(kind, episode, game, value, release_key, deadline, training,
-            http_diagnostics, None).await
+        self.publish_original("terminal", episode, game, value, release_key, deadline, training,
+            http_diagnostics, None, journal).await
     }
     async fn publish_original<T: Serialize + Sync>(
         &self,
@@ -612,6 +674,7 @@ impl Mailbox {
         mut training: Option<Arc<Episode>>,
         http_diagnostics: Option<TerminalHttpDiagnostics>,
         mut action_capture: Option<Weak<OwnedAction>>,
+        mut terminal_journal: Option<rollout::ActorJournal>,
     ) -> Result<()> {
         super::super::requests::wait_duration(deadline)?;
         let prepared = self.encode_capture(value, deadline)?;
@@ -635,9 +698,9 @@ impl Mailbox {
                     return Err(Error::Deadline);
                 }
                 if s.entries.len() < self.capacity {
-                    let id = s.next;
-                    s.next += 1;
+                    let id = self.next_id();
                     let (array, _reservation) = owned.take().unwrap();
+                    let actor_terminal = terminal_journal.is_some();
                     let record = Arc::new(Record {
                         id,
                         kind: kind.into(),
@@ -651,6 +714,8 @@ impl Mailbox {
                         action_capture: Mutex::new(
                             action_capture.take().filter(|_| self.native_rollout_active()),
                         ),
+                        actor_terminal,
+                        terminal_journal: Mutex::new(terminal_journal.take().map(Box::new)),
                         _reservation,
                     });
                     s.entries.insert(
@@ -678,7 +743,11 @@ impl Mailbox {
         }
         answer.wait(deadline).await
     }
-    fn pop_ready(&self, s: &mut State, deadline: f64, before_terminal: bool) -> Result<Option<Arc<Record>>> {
+    fn pop_ready(&self, s: &mut State, deadline: f64, mode: Dequeue) -> Result<Option<Arc<Record>>> {
+        ensure(
+            mode != Dequeue::Generic || s.actor_journals.is_none(),
+            "actor Journal terminal requires its original native reader",
+        )?;
         if let Some(e) = &s.closed {
             return Err(e.clone());
         }
@@ -688,10 +757,14 @@ impl Mailbox {
         }
         let Some(id) = s.queue.front() else { return Ok(None); };
         let entry = s.entries.get_mut(id).expect("queued original");
+        ensure(
+            mode != Dequeue::Generic || !entry.record.actor_terminal,
+            "actor Journal terminal requires its original native reader",
+        )?;
         if now >= entry.deadline {
             return Err(Error::Deadline);
         }
-        if before_terminal && entry.record.kind == "terminal" {
+        if mode == Dequeue::BeforeTerminal && entry.record.kind == "terminal" {
             return Ok(None);
         }
         s.queue.pop_front();
@@ -702,17 +775,25 @@ impl Mailbox {
         Ok(Some(record))
     }
     pub fn next(&self, deadline: f64) -> Result<Arc<Record>> {
+        self.next_inner(deadline, Dequeue::Any)
+    }
+
+    pub(in crate::player_runtime) fn next_generic(&self, deadline: f64) -> Result<Arc<Record>> {
+        self.next_inner(deadline, Dequeue::Generic)
+    }
+
+    fn next_inner(&self, deadline: f64, mode: Dequeue) -> Result<Arc<Record>> {
         super::super::requests::wait_duration(deadline)?;
         let mut s = self.state.lock().unwrap();
         loop {
-            if let Some(record) = self.pop_ready(&mut s, deadline, false)? {
+            if let Some(record) = self.pop_ready(&mut s, deadline, mode)? {
                 return Ok(record);
             }
             s = self.wake.wait_timeout(s, super::super::requests::wait_duration(deadline)?).unwrap().0;
         }
     }
     fn next_before_terminal(&self, deadline: f64) -> Result<Option<Arc<Record>>> {
-        self.pop_ready(&mut self.state.lock().unwrap(), deadline, true)
+        self.pop_ready(&mut self.state.lock().unwrap(), deadline, Dequeue::BeforeTerminal)
     }
     fn ack_prepared(&self, records: &[Arc<Record>]) -> Result<()> {
         let mut s = self.state.lock().unwrap();
@@ -757,6 +838,7 @@ impl Mailbox {
             let e = error(format!("writer failed: {failure}"));
             entry.answer.finish(Err(e.clone()));
             s.closed = Some(e.clone());
+            self.closed.store(true, Ordering::Release);
             for (_, entry) in s.entries.drain() {
                 entry.answer.finish(Err(e.clone()));
             }
@@ -768,9 +850,22 @@ impl Mailbox {
         Ok(())
     }
     pub fn close(&self, reason: Error) {
-        let mut s = self.state.lock().unwrap();
+        self.close_locked(&mut self.state.lock().unwrap(), reason);
+    }
+
+    fn close_actor_journals(&self, owner: &Arc<rollout::ActorJournals>) {
+        let mut state = self.state.lock().unwrap();
+        if state.actor_journals.as_ref().is_some_and(|current|
+            std::ptr::eq(current.as_ptr(), Arc::as_ptr(owner))
+        ) {
+            self.close_locked(&mut state, Error::Cancelled);
+        }
+    }
+
+    fn close_locked(&self, s: &mut State, reason: Error) {
         if s.closed.is_none() {
             s.closed = Some(reason.clone());
+            self.closed.store(true, Ordering::Release);
         }
         for (_, entry) in s.entries.drain() {
             entry.answer.finish(Err(reason.clone()));

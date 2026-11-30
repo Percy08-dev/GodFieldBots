@@ -1,7 +1,9 @@
 """Collection startup reuses validated settings for each used policy label."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from types import SimpleNamespace
+
+import pytest
 
 from gf_common.card_instance import ActionConfigV3, sacrifice_card_instance_contract
 from gf_common.card_instance_rules import card_instance_rules
@@ -52,3 +54,42 @@ def test_contexts_validate_each_used_policy_once_with_distinct_seat_data(monkeyp
 
     collector._contexts(plan)
     assert calls == ["random", "heuristic_refresh", "random", "heuristic_refresh"]
+
+
+@pytest.mark.parametrize("condition", [
+    "eligible", "unstaged", "ordinary", "no-native-source", "model4",
+    "window4", "fixed-scheduler", "individual-server", "other-release", "over-width",
+])
+def test_actor_journal_selection_uses_saved_collector_scope(condition):
+    from gf_cli.config import CorrectedServerConfigV2, SharedTestServerConfig
+    from gf_common.card_instance import SHARED_TESTSERVER_REVISION
+    from gf_models.hpo_config import model_defaults_v5
+    from tests.test_hpo_network import small_model4
+
+    actions = ActionConfigV3(action_contract=sacrifice_card_instance_contract())
+    server = SharedTestServerConfig()
+    if condition == "individual-server":
+        server = CorrectedServerConfigV2(simulator_revision=SHARED_TESTSERVER_REVISION)
+    if condition == "other-release":
+        server = replace(server, simulator_revision=actions.action_contract.simulator_revision)
+    model = model_defaults_v5()
+    model = replace(model, temporal=replace(model.temporal, window_size=4 if condition == "window4" else 8))
+    if condition == "model4":
+        model = small_model4()
+    plan = SimpleNamespace(
+        groups=(EpisodeGroup("seed", (
+            EpisodeSpec("first", ("parent", "random"), (17, 19), "pair"),
+            EpisodeSpec("second", ("random", "parent"), (23, 29), "pair"),
+        )),),
+        bindings={"parent": RuntimePolicyBinding("mlp"), "random": RuntimePolicyBinding("random")},
+    )
+    collector = object.__new__(collection.RustPlayerCollector)
+    collector.registry = SimpleNamespace(hpo=condition != "ordinary", state={"model_id": "mlp"})
+    collector.config = SimpleNamespace(actions=actions, server=server, model=model)
+    collector.declaration = {
+        "scheduler": "fixed" if condition == "fixed-scheduler" else "tokio",
+        "game_concurrency": 1 if condition == "over-width" else 2,
+    }
+    collector.mode = None if condition == "no-native-source" else "rust-native"
+    native_rollout = condition != "unstaged" and collector._uses_native_journal(plan)
+    assert collector._uses_actor_owned_journal(native_rollout=native_rollout) == (condition == "eligible")

@@ -211,7 +211,7 @@ impl<'a> PendingFields<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -232,7 +232,7 @@ mod tests {
         );
     }
 
-    fn writer_fixture() -> (EpisodeWriter, Value) {
+    pub(in crate::player_runtime::game) fn writer_fixture() -> (EpisodeWriter, Value) {
         let fixture: Value = serde_json::from_slice(include_bytes!(
             "../../../../tests/fixtures/rust_player_v5/originals.json"
         ))
@@ -462,7 +462,7 @@ mod tests {
             (-f64::from(f32::from_bits(1)), f64::from(0.1f32)),
         ] {
             let (mut wire_writer, episode) = writer_fixture();
-            let (mut typed_writer, _) = writer_fixture();
+            let (mut actor_writer, _) = writer_fixture();
             let capture = pending_fixture(&episode, &wire_writer.policies[0]);
             let mut typed = owned_pending_fixture(&capture);
             let scores = typed.scores.as_mut().unwrap();
@@ -470,7 +470,7 @@ mod tests {
             scores.value = value;
             let policy = serde_json::to_value(&typed.policy).unwrap();
             wire_writer.policies[0] = policy.clone();
-            typed_writer.policies[0] = policy;
+            actor_writer.policies[0] = policy;
             let pending = OwnedAction::Pending(typed);
             let original = serde_json::to_vec(&pending).unwrap();
             let budget = Budget::new(64 << 20);
@@ -478,9 +478,6 @@ mod tests {
 
             wire_writer
                 .consume("pending", &original, &budget, &control)
-                .unwrap();
-            typed_writer
-                .consume_owned("pending", &original, &pending, &budget, &control)
                 .unwrap();
             let raw_ack = ack_fixture(&capture, "active", Value::Null);
             let ack = OwnedAction::Ack(OwnedAck {
@@ -495,9 +492,9 @@ mod tests {
             wire_writer
                 .consume("ack", &bytes, &budget, &control)
                 .unwrap();
-            typed_writer
-                .consume_owned("ack", &bytes, &ack, &budget, &control)
-                .unwrap();
+            let (typed_writer, originals) =
+                super::super::storage::rollout::fixed_actor_actions(actor_writer, &pending, &ack);
+            assert_eq!(originals, [original, bytes]);
 
             assert_eq!(
                 &**wire_writer.seats[0].journal.as_ref().unwrap(),
