@@ -20,7 +20,12 @@ from gf_common.hpo_storage import (
     check_collection_destinations,
     check_staged_collection_destinations,
 )
-from gf_common.rust_player import LEARNED_POLICY_KINDS, SEQUENCE_MODEL_KINDS, deadline_seconds
+from gf_common.rust_player import (
+    LEARNED_POLICY_KINDS,
+    PARALLEL_WINDOW_MLP,
+    SEQUENCE_MODEL_KINDS,
+    deadline_seconds,
+)
 from gf_common.rust_ppo_source import source_encoder, source_mode
 from gf_common.schedule import serialize_schedule
 from gf_models.structured_config import temporal_window_size
@@ -292,10 +297,13 @@ class RustPlayerCollector:
 
     def _uses_actor_owned_journal(self, *, native_rollout: bool) -> bool:
         server = self.config.server
+        model = self.config.model
         return (
             native_rollout
             and self.declaration["scheduler"] == "tokio"
-            and temporal_window_size(self.config.model) == 8
+            and model.version == "5"
+            and model.temporal.kind == PARALLEL_WINDOW_MLP
+            and model.temporal.window_size == 8
             and getattr(server, "shared_max_active_games", None) is not None
             and server.simulator_revision == SHARED_TESTSERVER_REVISION
         )

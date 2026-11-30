@@ -93,3 +93,30 @@ def test_actor_journal_selection_uses_saved_collector_scope(condition):
     collector.mode = None if condition == "no-native-source" else "rust-native"
     native_rollout = condition != "unstaged" and collector._uses_native_journal(plan)
     assert collector._uses_actor_owned_journal(native_rollout=native_rollout) == (condition == "eligible")
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "restored"])
+def test_actor_journal_selects_materialized_shared_model5_w8(tmp_path, resume):
+    from pathlib import Path
+
+    from gf_cli.hpo_config import campaign_config, materialize_hpo_run, normalized_rust_player_hpo
+    from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT
+    from gf_training.hpo_config import effective_settings
+    from tools.model5_comparison_config import comparison_config
+
+    root = Path(__file__).resolve().parents[1]
+    raw = comparison_config("U", tmp_path, updates=2, window=8, destination_gib=8)
+    raw["base_experiment"] = str(root / "configs/experiments/hpo-rust-mlp-shared-testserver-base.toml")
+    campaign = campaign_config(raw, origin=root)
+    settings = effective_settings(
+        campaign.config.model, campaign.config.training, {}, layout=CORRECTED_CARD_INSTANCE_LAYOUT,
+    )
+    loaded = materialize_hpo_run(
+        campaign, settings, learning_seed=17, run_id="00000000-0000-0000-0000-000000000017",
+    )
+    if resume:
+        loaded = normalized_rust_player_hpo(loaded.effective, inputs=loaded.inputs)
+    collector = object.__new__(collection.RustPlayerCollector)
+    collector.config = loaded.config
+    collector.declaration = loaded.config.hpo_spec["runtime"]
+    assert collector._uses_actor_owned_journal(native_rollout=True)
