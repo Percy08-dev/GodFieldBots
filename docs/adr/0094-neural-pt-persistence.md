@@ -1,9 +1,10 @@
 # 0094: Neural PT persistence and Native collection publication
 
-- Status: Accepted design
+- Status: Accepted and adopted
 - Date: 2026-12-01
 - Decision owner: root
-- Review: Pre-implementation architecture review cleared
+- Review: Design and implementation reviewed for architecture conformance and correctness
+- Implementation: `7457270`
 
 ## Context
 
@@ -179,3 +180,16 @@ audit. Run two opposite-order pairs each at 256 and 512 games and a separate
 center-80% FIFO diagnostic. Record the individual values, medians and resource
 measurements alongside the actual runtime identities and any unavailable
 evidence. [Verification record](../verification/neural-pt-persistence.md)
+
+## Adoption
+
+Adopt PT persistence for new neural PPO runs and the Native collection
+publication path described above. The acceptance criterion for storage
+performance is the aggregate time for the measured storage stages and its
+effect on generation publication. Both decreased in the matched 256- and
+512-game trials, including synchronized checkpoint writes. The current
+Native path saves each committed update and applies the configured retention
+policy after publication. The FIFO rate remains a separate throughput goal.
+The CUDA resume, checkpoint evaluation, Source audits and trajectory and PPO
+operand comparisons support the adoption decision.
+[Acceptance results](../verification/neural-pt-persistence.md#採用判定)

@@ -2,9 +2,9 @@
 
 ## Status and scope
 
-[ADR0094](adr/0094-neural-pt-persistence.md) defines PT as the neural checkpoint
-and PPO operand format. Numerical owners acquire typed tensors. Control owners
-bind small manifests, inventory, size and original file identity. Continuous
+[ADR0094](adr/0094-neural-pt-persistence.md) adopts PT as the neural checkpoint
+and PPO operand format for new runs. Numerical owners acquire typed tensors.
+Control owners bind small manifests, inventory, size and original file identity. Continuous
 serving uses the learner's immutable inference snapshot. Explicit hash
 verification checks acquired payloads against their saved digests. Native
 collection registers a shared-server cohort before admission and uses its
