@@ -26,6 +26,8 @@ flowchart LR
 
 ## 設定・互換性・検証
 
+保存形式と旧 run の再現条件は[ニューラルモデルの保存互換性](README.md#ニューラルモデルの保存互換性)を参照してください。
+
 [代表設定](../../configs/models/transformer.toml) · [実装](../../src/gf_models/transformer/model.py) · [系列 PPO 設計](../adr/0022-gru-transformer-ppo-plan.md) · [系列 PPO 検証](../verification/sequence-ppo.md)。 重みと特徴レシピは当該世代の推論マニフェストに対応する。
 
 ## 代表実行の図

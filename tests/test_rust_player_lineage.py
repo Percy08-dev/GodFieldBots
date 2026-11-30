@@ -196,12 +196,14 @@ def test_new_record_shape_is_closed_per_kind_and_never_authorizes_input(record_t
         record_fields("unknown")
 
 
-def test_actual_saved_policy_needs_generation_write_and_preserves_resume_alias_custody(tmp_path):
+def test_actual_saved_policy_needs_generation_write_and_preserves_resume_alias_custody(tmp_path, monkeypatch):
     import time
 
     import torch
 
+    from gf_models import pt
     from gf_models.rust_player import RustPlayerInference
+    from gf_training.group_pack_source import OriginalFile
     from gf_training.hpo_owned_lineage import OwnedControlWriter
     from gf_training.lineage import run_lock
     from gf_training.rust_player_learning import LocalHpoLearner
@@ -213,6 +215,14 @@ def test_actual_saved_policy_needs_generation_write_and_preserves_resume_alias_c
 
     current = learner_for()
     account = budget()
+    physical_hash = OriginalFile.hash
+    def hash_original(original):
+        assert original.path.suffix != '.pt', 'live checkpoint handoff rehashed a PT payload'
+        return physical_hash(original)
+    def open_payload(*args, **kwargs):
+        pytest.fail('live checkpoint handoff acquired a PT payload for reading')
+    monkeypatch.setattr(OriginalFile, 'hash', hash_original)
+    monkeypatch.setattr(pt, 'open_pt', open_payload)
     local = LocalHpoLearner(current.model, current.training, 17, current.binding, RESUME,
         actions=ACTIONS, rules=RULES, budget=account)
     pair = local.save(tmp_path / "artifacts" / "000000")
@@ -236,7 +246,7 @@ def test_actual_saved_policy_needs_generation_write_and_preserves_resume_alias_c
         from gf_models.card_instance_artifacts import validate_neural_metadata
         safe, label = validate_neural_metadata(policy.journal_metadata(), actions=ACTIONS, rules=RULES)
         assert (label, safe) == (policy.policy_binding()[0], policy.policy_binding()[1].policy_options)
-        alias = pair.snapshot.resume.array(pair.snapshot.resume.names[0])
+        alias = pair.snapshot.resume['torch_cpu_rng'].detach()
         before = account.used
         with pytest.raises(BufferError):
             policy.retire_resume()

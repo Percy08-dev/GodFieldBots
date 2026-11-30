@@ -100,11 +100,13 @@ def training_summary_data(state: Json, completion: Json, *, directory: Path,
                           completion_path: Path, completion_sha256: str,
                           clock_reference: Json) -> str:
     """Copy scalar cold DATA to an independent output string before owner close."""
+    from gf_common.artifact_hash_policy import hash_verification_record
+
     if (state['status'] != completion['state'] or state['updates'] != completion['committed_update']
             or state['generation_sha256'] != completion['generation_sha256']
             or state['status'] != 'complete' and completion['eligible']):
         raise ContractError('finalized state/completion summary differs')
-    output = {'run_dir': str(directory), 'status': completion['state'], 'updates': completion['committed_update'],
+    output = {**hash_verification_record(), 'run_dir': str(directory), 'status': completion['state'], 'updates': completion['committed_update'],
         'accepted_decisions': state['accepted_decisions'], 'generation_sha256': completion['generation_sha256'],
         'elapsed_seconds': state['last_unix'] - state['created_unix'],
         'rust_player': {'completion_path': str(completion_path), 'completion_sha256': completion_sha256,

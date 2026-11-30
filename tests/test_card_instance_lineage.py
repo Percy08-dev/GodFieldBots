@@ -7,7 +7,6 @@ import pytest
 
 from gf_common.domain import ContractError
 from gf_models.arrays import sha256
-from gf_models.sharded_arrays import write_bundle
 from gf_models.structured_artifacts import semantics_v3
 from gf_models.structured_sealed import SealedScan, inspect_pruned_game_inference_v3
 from gf_training.card_instance_source import _binding, validate_game_parent
@@ -15,6 +14,7 @@ from gf_training.journal import atomic_json
 from gf_training.lineage import checkpoint_path, generation_path, run_lock
 from gf_training.structured_lineage import retain_game_generations, validate_game_chain
 from tests.card_instance_learning_support import initial_parent
+from tests.neural_pt_support import write_rollout_arrays
 from tests.test_card_instance_learning import ACTIONS, LAYOUT, RULES
 
 
@@ -30,7 +30,7 @@ def append_structural(directory, learner, state, records, stop):
         batch = f'batch-{number - 1:06}'
         numeric = directory / 'numeric' / batch
         numeric.mkdir()
-        data = write_bundle(numeric, 'rollout', {'structural-fixture': np.array([0], np.int64)})
+        data = write_rollout_arrays(numeric, {'structural-fixture': np.array([0], np.int64)})
         episodes = [{**classification, 'actor': 1 + index % 2, 'episode': f'{batch}-{index}',
             'end_kind': 'natural', 'outcome': 'draw', 'reason': None, 'has_targets': True,
             'frames': [{**classification}], 'selections': [{}]} for index in range(16)]
@@ -54,7 +54,7 @@ def append_structural(directory, learner, state, records, stop):
             'metrics': {'optimizer_steps': 4 * number}, 'planned_games': 16, 'actual_games': 16, 'health': {},
             'policy_bindings': {}, 'learner_seats': {f'episode-{index}': 1 + index % 2 for index in range(16)},
             'collection_seconds': 1., 'update_seconds': 1., 'model_id': 'mlp', 'model_version': '3',
-            'input_recipe': state['input_recipe'], 'numeric_files': {'rollout.json': numeric_hash, **data['files']}, **classification}
+            'input_recipe': state['input_recipe'], 'numeric_files': {'rollout.json': numeric_hash, 'rollout.pt': data['sha256']}, **classification}
         update_path = directory / 'updates' / f'{number:06}.json'
         atomic_json(update_path, update)
         record = {'schema_version': 3, 'run_id': state['run_id'], 'generation': number,

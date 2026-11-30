@@ -14,6 +14,8 @@ from collections.abc import Callable
 from dataclasses import asdict
 from typing import NoReturn
 
+from gf_common.artifact_hash_policy import hash_verification_environment
+from gf_common.checkpoint_mirror import checkpoint_mirror_environment
 from gf_common.domain import (
     ActionConfig,
     CandidateSet,
@@ -43,7 +45,8 @@ class ParticipantWorker:
         descriptor = factory_descriptor(factory)
         policy_options = validated_policy_options(policy_options) if policy_options is not None else None
         environment = {"PATH": os.defpath, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PYTHONHASHSEED": "0",
-                       "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+                       "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+                       **hash_verification_environment(), **checkpoint_mirror_environment()}
         self.process = subprocess.Popen([sys.executable, "-E", "-m", "gf_simulator_client.worker_bootstrap"],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                         env=environment, bufsize=0)

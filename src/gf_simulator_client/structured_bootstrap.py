@@ -4,11 +4,16 @@ from __future__ import annotations
 import os
 import sys
 
+from gf_common.artifact_hash_policy import hash_verification_environment
+from gf_common.checkpoint_mirror import install_child_checkpoint_mirror
+
 sys.argv[:] = ["gf-structured-policy-worker"]
+_hash_environment = hash_verification_environment()
+install_child_checkpoint_mirror()
 os.environ.clear()
 os.environ.update({"PATH": os.defpath, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PYTHONHASHSEED": "0",
                    "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
-                   "CUBLAS_WORKSPACE_CONFIG": ":4096:8", "CUDA_VISIBLE_DEVICES": ""})
+                   "CUBLAS_WORKSPACE_CONFIG": ":4096:8", "CUDA_VISIBLE_DEVICES": "", **_hash_environment})
 
 import contextlib
 import importlib

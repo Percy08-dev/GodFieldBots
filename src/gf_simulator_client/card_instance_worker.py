@@ -13,9 +13,11 @@ import time
 from dataclasses import asdict
 from typing import Any, cast
 
+from gf_common.artifact_hash_policy import hash_verification_environment
 from gf_common.card_instance import ActionConfigV3
 from gf_common.card_instance_rules import card_instance_rules, rule_signature
 from gf_common.card_instance_runtime import check_game_binding, game_binding
+from gf_common.checkpoint_mirror import checkpoint_mirror_environment
 from gf_common.diverse_actions import GameGeneratedCandidatesV3
 from gf_common.domain import ContractError, Json, closed, digest, integer
 from gf_common.refresh_heuristic import parse_refresh_options, refresh_policy_label
@@ -195,7 +197,8 @@ class CardInstanceParticipantWorker(StructuredParticipantWorker):
             [sys.executable, "-E", "-m", "gf_simulator_client.card_instance_bootstrap"]
             + ([str(options["resources"]["max_owned_bytes"])] if self._tree and options is not None else []),
             {"PATH": os.defpath, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PYTHONHASHSEED": "0",
-                "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"})
+                "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+                **hash_verification_environment(), **checkpoint_mirror_environment()})
 
     def _spawn(self, ledger: ReservationLedger, residency: int, arguments: list[str], environment: dict[str, str],
                *, pass_fds: tuple[int, ...] = ()) -> None:

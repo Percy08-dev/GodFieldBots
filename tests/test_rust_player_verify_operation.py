@@ -1,5 +1,6 @@
 """Post-exit diagnostic projections and audit wiring; no workload execution."""
 import json
+from pathlib import Path
 
 import pytest
 
@@ -1277,3 +1278,22 @@ def test_graph_collection_inference_metrics_validate_real_replay_population(reci
                    {'graph_replays': 1, 'batch_width': 16, 'dummy_rows': 29}):
         with pytest.raises(ContractError):
             metric_data(row | {'native_inference': totals | damage}, **options)
+
+
+def test_cli_passes_hash_mode_to_the_audit(monkeypatch, capsys, tmp_path: Path) -> None:
+    import os
+
+    from tools import rust_player_verify_operation as tool
+
+    def verify(**options):
+        return {"mode_in_worker_environment": os.environ.get("GFB_VERIFY_HASHES")}
+
+    monkeypatch.setattr(tool, "verify_operation", verify)
+    monkeypatch.setenv("GFB_VERIFY_HASHES", "prior")
+    args = ["--config", str(tmp_path), "--run-dir", str(tmp_path), "--observer", str(tmp_path),
+            "--observation-id", "probe", "--lane", "native-hpo"]
+    assert tool.main(args) == 0
+    assert '"mode_in_worker_environment":"0"' in capsys.readouterr().out
+    assert tool.main([*args, "--verify-hashes"]) == 0
+    assert '"mode_in_worker_environment":"1"' in capsys.readouterr().out
+    assert os.environ["GFB_VERIFY_HASHES"] == "prior"

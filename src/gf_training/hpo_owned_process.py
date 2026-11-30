@@ -1,4 +1,4 @@
-"""Wire7 adapter retaining the existing actual learner creation/reap lifecycle."""
+"""Wire8 adapter retaining the existing actual learner creation/reap lifecycle."""
 from __future__ import annotations
 
 import asyncio
@@ -6,7 +6,6 @@ import hashlib
 import inspect
 import json
 import math
-import re
 import sys
 import time
 import uuid
@@ -62,34 +61,27 @@ async def _ready(channel: RamBankChannel, *, write: bool = False, deadline: floa
 
 
 def _saved_files(files: Any) -> None:
-    if type(files) is not dict or not {'inference.json','resume.json'} <= set(files):
-        raise ContractError('Wire7 complete saved file map required')
-    for name,value in files.items():
-        if (type(name) is not str or name not in ('inference.json','resume.json')
-                and re.fullmatch(r'(weights|resume)-[0-9]{6}\.(npz|json)',name) is None
-                or type(value) is not str or len(value)!=64 or set(value)-set('0123456789abcdef')):
-            raise ContractError('Wire7 invalid saved file map')
-    for prefix in ('weights','resume'):
-        npz = {name[:-4] for name in files if name.startswith(prefix+'-') and name.endswith('.npz')}
-        sidecars = {name[:-5] for name in files if name.startswith(prefix+'-') and name.endswith('.json')}
-        if not npz or npz != sidecars or npz != {f'{prefix}-{index:06}' for index in range(len(npz))}:
-            raise ContractError('Wire7 incomplete saved shard inventory')
+    if type(files) is not dict or set(files) != {'inference.json', 'resume.json', 'weights.pt', 'resume.pt'}:
+        raise ContractError('Wire8 complete neural PT file map required')
+    for checksum in files.values():
+        if type(checksum) is not str or len(checksum) != 64 or set(checksum) - set('0123456789abcdef'):
+            raise ContractError('Wire8 invalid saved file map')
 
 
 def _snapshot_facts(facts: Json, device: str) -> None:
     hardware=closed(facts['hardware'],{'device','name','cuda_runtime','device_count',
         'cuda_driver_api_version','exact_driver_build'})
     if hardware['device']!=device or type(hardware['name']) is not str or not hardware['name']:
-        raise ContractError('Wire7 actual child hardware identity mismatch')
+        raise ContractError('Wire8 actual child hardware identity mismatch')
     integer(hardware['device_count'],0 if device=='cpu' else 1,0 if device=='cpu' else 2**31-1)
     if (hardware['cuda_runtime'] is not None and type(hardware['cuda_runtime']) is not str
             or hardware['exact_driver_build']!='unverified'
             or device=='cpu' and hardware['cuda_driver_api_version'] is not None):
-        raise ContractError('Wire7 invalid actual child runtime/driver facts')
+        raise ContractError('Wire8 invalid actual child runtime/driver facts')
     if device!='cpu': integer(hardware['cuda_driver_api_version'],1)
     timings=closed(facts['timings'],{'snapshot_seconds','save_seconds'})
     if any(type(value) not in (int,float) or not math.isfinite(value) or value<0 for value in timings.values()):
-        raise ContractError('Wire7 nonfinite/negative actual snapshot timings')
+        raise ContractError('Wire8 nonfinite/negative actual snapshot timings')
 
 
 def _owned_metrics(value: Json, *, batch: Any, training: Any, expected_steps: int,
@@ -103,11 +95,11 @@ def _owned_metrics(value: Json, *, batch: Any, training: Any, expected_steps: in
     closed(value,losses|counters|{'parity'}, {'diagnostics'})
     validate_update_diagnostics(value, required=not historical)
     if value['parity']!={'status':'not_run'}:
-        raise ContractError('Wire7 parity must truthfully record not_run')
+        raise ContractError('Wire8 parity must truthfully record not_run')
     for name in losses:
         number=value[name]
         if type(number) not in (int,float) or not math.isfinite(number) or name=='update_seconds' and number<0:
-            raise ContractError('Wire7 nonfinite/invalid numerical metric')
+            raise ContractError('Wire8 nonfinite/invalid numerical metric')
     for name in counters: integer(value[name],0,2**63-1)
     delta=training.epochs*((batch.used_decisions+training.minibatch_size-1)//training.minibatch_size)
     expected={'optimizer_steps':expected_steps,'optimizer_step_delta':delta,
@@ -117,19 +109,19 @@ def _owned_metrics(value: Json, *, batch: Any, training: Any, expected_steps: in
         'context_decisions':training.epochs*sum(position+1 for _,position in batch.locations),
         'suffix_decisions':training.epochs*sum(min(position+1,training.tbptt_length) for _,position in batch.locations)}
     if any(value[name]!=number for name,number in expected.items()):
-        raise ContractError('Wire7 numeric counts differ from actual captured update')
+        raise ContractError('Wire8 numeric counts differ from actual captured update')
 
 
 class RemoteSaveAck:
-    """Actual Wire7 final writer ACK bound to its original child transaction."""
+    """Actual Wire8 final writer ACK bound to its original child transaction."""
     def __init__(self, token: object, snapshot: RemoteModelSnapshot, transaction: object, reply: Json) -> None:
         if token is not _TOKEN:
-            raise ContractError('actual Wire7 writer ACK required')
+            raise ContractError('actual Wire8 writer ACK required')
         self._snapshot, self._transaction, self._reply = snapshot, transaction, canonical(reply).encode()
         self.generation, self.optimizer_steps = snapshot.generation, snapshot.optimizer_steps
         self._identity = snapshot.identity
         from gf_training.hpo_owned_snapshot import _backings
-        self._inference, self._resume = _backings(snapshot.inference), _backings(snapshot.resume)
+        self._inference = _backings(snapshot.inference)
 
     @property
     def files(self) -> Json:
@@ -146,37 +138,37 @@ class RemoteSaveAck:
                 or snapshot.optimizer_steps != self.optimizer_steps):
             raise ContractError('remote save ACK differs from actual child transaction')
         from gf_training.hpo_owned_snapshot import _backings
-        if self._inference != _backings(snapshot.inference) or self._resume != _backings(snapshot.resume):
+        if self._inference != _backings(snapshot.inference):
             raise ContractError('remote save ACK original backings changed')
 
 
 class OwnedRestoreAck:
     """Actual restored state; distinct from a new durable save."""
     def __init__(self, token: object, snapshot: Any, transaction: object, imported: Any, reply: Json) -> None:
-        if token is not _TOKEN: raise ContractError('actual Wire7 restore ACK required')
+        if token is not _TOKEN: raise ContractError('actual Wire8 restore ACK required')
         self._snapshot,self._transaction,self._imported=snapshot,transaction,imported
         self._reply=canonical(reply).encode()
         self.generation,self.optimizer_steps,self.identity=snapshot.generation,snapshot.optimizer_steps,snapshot.identity
         from gf_training.hpo_owned_snapshot import _backings
-        self._backings=(_backings(snapshot.inference),_backings(snapshot.resume))
+        self._backings = _backings(snapshot.inference)
 
     def require(self, snapshot: Any) -> None:
         from gf_training.hpo_owned_snapshot import _backings
         if (snapshot is not self._snapshot or snapshot.restore_ack is not self or snapshot._closed
                 or snapshot._transaction is not self._transaction or snapshot.generation!=self.generation
                 or snapshot.optimizer_steps!=self.optimizer_steps or snapshot.identity!=self.identity
-                or self._backings!=(_backings(snapshot.inference),_backings(snapshot.resume))):
+                or self._backings != _backings(snapshot.inference)):
             raise ContractError('owned restore ACK differs from original transaction/backings')
 
 
 class RemoteModelSnapshot:
-    """Permanent SAME-backing ownership minted by one actual Wire7 transaction."""
+    """Permanent SAME-backing ownership minted by one actual Wire8 transaction."""
     def __init__(self, token: object, process: HpoOwnedLearningProcess, transaction: object,
-                 inference: ReadonlyRamBankSet, resume: ReadonlyRamBankSet, control: Any) -> None:
+                 inference: ReadonlyRamBankSet, control: Any) -> None:
         if token is not _TOKEN or process.process is None or process.process.returncode is not None:
-            raise ContractError('actual live Wire7 snapshot issuer required')
+            raise ContractError('actual live Wire8 snapshot issuer required')
         self._process, self._transaction = process, transaction
-        self.inference, self.resume, self._control = inference, resume, control
+        self.inference, self._control = inference, control
         self.identity, self.generation = control.value['snapshot_identity'], control.value['generation']
         self.optimizer_steps = control.value['optimizer_steps']
         self._closed = False
@@ -235,7 +227,6 @@ class RemoteModelSnapshot:
     def close(self) -> None:
         if not self._closed:
             self.inference.close()
-            self.resume.close()
             self._control.close()
             if self._actor_capability is not None:
                 self._actor_capability._retire_origin(self)
@@ -244,7 +235,7 @@ class RemoteModelSnapshot:
 
 def _check_actor_origin(owner: RemoteModelSnapshot) -> None:
     if type(owner) is not RemoteModelSnapshot:
-        raise ContractError('actor capability requires actual Wire7 snapshot completion')
+        raise ContractError('actor capability requires actual Wire8 snapshot completion')
     owner._require_saved()
     ack=owner.save_ack if owner.save_ack is not None else owner.restore_ack
     assert ack is not None
@@ -260,12 +251,12 @@ class HpoOwnedLearningProcess(HpoLearningProcess):
             from gf_training.hpo_training_execution import read_execution_spec
             read_execution_spec(Path(_training_execution[0]), _training_execution[1])
         super().__init__(*args, **kwargs)
-        self.protocol, self.budget = 7, budget
+        self.protocol, self.budget = 8, budget
         from gf_training.hpo_artifacts import checked_phase_limits, save_estimate
         limits=checked_phase_limits(self.identity['phase_limits'])
         integer(limits['numeric_budget_bytes'],1,MAX_BANK_BYTES)
         if save_estimate(self.model)['additional_bytes']>limits['save_budget_bytes']:
-            raise ContractError('Wire7 additional save envelope insufficient before process/network allocation')
+            raise ContractError('Wire8 additional save envelope insufficient before process/network allocation')
         if self._owned_learner_launch is not None:
             from gf_training.owned_learner_admission import _OwnedLearnerLaunch
             if type(self._owned_learner_launch) is not _OwnedLearnerLaunch:
@@ -420,27 +411,27 @@ class HpoOwnedLearningProcess(HpoLearningProcess):
         # Only original cleanup can issue a plain control request. Data authority
         # is always an actual OwnedNumericBatch/RemoteModelSnapshot object below.
         closed(request, {'protocol_version', 'command', 'identity'})
-        if (request['protocol_version'] != 7 or request['command'] != 'close'
+        if (request['protocol_version'] != 8 or request['command'] != 'close'
                 or canonical(request['identity']) != canonical(self.identity)):
-            raise ContractError('Wire7 raw request cannot issue numerical authority')
+            raise ContractError('Wire8 raw request cannot issue numerical authority')
         reply = await LearningProcess.request(self, request, deadline)
         self._validate_close(reply)
         return reply
 
     def _validate_close(self, result: Json) -> None:
-        if canonical(result) != canonical({'protocol_version':7,'command':'close','identity':self.identity,'closed':True}):
-            raise ContractError('Wire7 original close acknowledgement required')
+        if canonical(result) != canonical({'protocol_version':8,'command':'close','identity':self.identity,'closed':True}):
+            raise ContractError('Wire8 original close acknowledgement required')
 
     def _require_live(self) -> None:
         if (self._owned_failed or self.process is None or self.process.returncode is not None
                 or self.lease is None or self.lease.released):
-            raise ContractError('Wire7 actual learner is not healthy/live/owned')
+            raise ContractError('Wire8 actual learner is not healthy/live/owned')
 
     async def initialize_owned(self, seed: int, output: Path, *, deadline: float) -> RemoteModelSnapshot:
         self._require_live()
         if self.steps is not None:
-            raise ContractError('Wire7 initialization is single use')
-        request = {'protocol_version':7,'command':'initialize_owned','identity':self.identity,
+            raise ContractError('Wire8 initialization is single use')
+        request = {'protocol_version':8,'command':'initialize_owned','identity':self.identity,
             'model':asdict(self.model),'seed':integer(seed,0,2**63-1),'output':str(output),'transaction':uuid.uuid4().hex}
         return await self._exchange_owned(request, deadline=deadline)
 
@@ -455,7 +446,7 @@ class HpoOwnedLearningProcess(HpoLearningProcess):
         cold=imported.snapshots[imported.state['updates']]
         generation=cold.generation
         facts=cold._control.value
-        request={'protocol_version':7,'command':'restore_owned','identity':self.identity,'model':asdict(self.model),
+        request={'protocol_version':8,'command':'restore_owned','identity':self.identity,'model':asdict(self.model),
             'seed':integer(seed,0,2**63-1),'transaction':uuid.uuid4().hex,'generation':generation,
             'optimizer_steps':cold.optimizer_steps,'snapshot_identity':cold.identity,
             'inference_banks':len(cold.inference.banks),'resume_banks':len(cold.resume.banks)}
@@ -485,13 +476,14 @@ class HpoOwnedLearningProcess(HpoLearningProcess):
             closed(reply,{'protocol_version','kind','identity','transaction','generation','optimizer_steps',
                 'snapshot_identity','files_sha256','hardware'})
             integer(reply['generation'],generation,generation); integer(reply['optimizer_steps'],cold.optimizer_steps,cold.optimizer_steps)
-            if (type(reply['protocol_version']) is not int or reply['protocol_version']!=7 or reply['kind']!='RESTORED'
+            if (type(reply['protocol_version']) is not int or reply['protocol_version']!=8 or reply['kind']!='RESTORED'
                     or reply['transaction']!=request['transaction'] or reply['snapshot_identity']!=cold.identity
                     or canonical(reply['identity'])!=canonical(self.identity) or reply['files_sha256']!=digest(cold.files)):
-                raise ContractError('Wire7 restore transaction ACK mismatch')
+                raise ContractError('Wire8 restore transaction ACK mismatch')
             _snapshot_facts({'hardware':reply['hardware'],'timings':{'snapshot_seconds':0.,'save_seconds':0.}},self.binding.device)
-            snapshot=RemoteModelSnapshot(_TOKEN,self,transaction,cold.inference,cold.resume,cold._control)
+            snapshot=RemoteModelSnapshot(_TOKEN,self,transaction,cold.inference,cold._control)
             snapshot.restore_ack=OwnedRestoreAck(_TOKEN,snapshot,transaction,imported,reply)
+            cold.resume.close()
             del imported.snapshots[generation]  # Actual ownership moves; no array copy/export/save.
             cold._closed=True
             self.steps,self.generation,self.current_snapshot=cold.optimizer_steps,generation,snapshot
@@ -505,16 +497,16 @@ class HpoOwnedLearningProcess(HpoLearningProcess):
         from gf_training.hpo_owned_rollout import OwnedNumericBatch
         self._require_live()
         if type(batch) is not OwnedNumericBatch or self.current_snapshot is None:
-            raise ContractError('Wire7 requires actual captured batch/current snapshot')
+            raise ContractError('Wire8 requires actual captured batch/current snapshot')
         self.current_snapshot.require_process(self)
         if batch._budget is not self.budget:
-            raise ContractError('Wire7 batch and model require SAME invocation Source account')
+            raise ContractError('Wire8 batch and model require SAME invocation Source account')
         if (batch._snapshot_owner is not self.current_snapshot or batch.generation != self.generation
                 or batch.metadata['snapshot_identity'] != self.current_snapshot.identity):
-            raise ContractError('Wire7 batch differs from original current snapshot')
+            raise ContractError('Wire8 batch differs from original current snapshot')
         if batch._state != 'PERSISTED':
-            raise ContractError('Wire7 update requires persisted batch, single use')
-        request = {'protocol_version':7,'command':'update_owned','identity':self.identity,
+            raise ContractError('Wire8 update requires persisted batch, single use')
+        request = {'protocol_version':8,'command':'update_owned','identity':self.identity,
             'transaction':uuid.uuid4().hex,'generation':self.generation,'expected_steps':self.steps,
             'batch_identity':batch.identity,'bank_count':len(batch.banks.banks),
             'policy_version':batch.policy_version,'output':str(output)}
@@ -524,7 +516,7 @@ class HpoOwnedLearningProcess(HpoLearningProcess):
         else:
             from gf_training.hpo_gpu_lease import _AuditedLedger
             if type(self.ledger) is not _AuditedLedger:
-                raise ContractError('Wire7 resident update requires SAME audited ledger')
+                raise ContractError('Wire8 resident update requires SAME audited ledger')
             self.ledger.begin_resident_update(0,authority=resident_authority)
         batch._begin_update()
         self._inflight_batch = batch
@@ -568,13 +560,13 @@ class HpoOwnedLearningProcess(HpoLearningProcess):
                 self._control_exports.remove(control)
                 ready = await self._read_reply(deadline)
             closed(ready, {'protocol_version','kind','transaction','identity','generation','snapshot_identity'})
-            integer(ready['protocol_version'],7,7)
+            integer(ready['protocol_version'],8,8)
             integer(ready['generation'],0,2**63-1)
             generation = 0 if batch is None else self.generation+1
-            if (ready['protocol_version'] != 7 or ready['kind'] != 'SNAPSHOT_READY'
+            if (ready['protocol_version'] != 8 or ready['kind'] != 'SNAPSHOT_READY'
                     or ready['transaction'] != request['transaction'] or ready['generation'] != generation
                     or canonical(ready['identity']) != canonical(self.identity)):
-                raise ContractError('Wire7 snapshot READY differs from actual request')
+                raise ContractError('Wire8 snapshot READY differs from actual request')
             snapshot_identity = ready['snapshot_identity']
             snapshot_started=time.perf_counter()
             await _ready(self.channel, deadline=deadline)
@@ -583,18 +575,18 @@ class HpoOwnedLearningProcess(HpoLearningProcess):
                 max_admitted_bytes=self.identity['phase_limits']['save_budget_bytes'])
             self._partial_controls.append(control)
             facts = closed(control.value, {'actor_metadata','inference_manifest','files','optimizer_steps','generation','snapshot_identity',
-                'metrics','inference_banks','resume_banks','hardware','timings'})
+                'metrics','inference_banks','resume_manifest','file_identities','hardware','timings'})
             integer(facts['generation'],0,2**63-1)
             integer(facts['optimizer_steps'],0,2**31-1)
             _saved_files(facts['files'])
             _snapshot_facts(facts,self.binding.device)
             if facts['snapshot_identity'] != snapshot_identity or facts['generation'] != generation:
-                raise ContractError('Wire7 snapshot control identity mismatch')
+                raise ContractError('Wire8 snapshot control identity mismatch')
             banksets = []
             total = control.admitted_bytes
             if total>=self.identity['phase_limits']['save_budget_bytes']:
-                raise ContractError('Wire7 save metadata exceeds aggregate save phase envelope')
-            for kind in ('inference','resume'):
+                raise ContractError('Wire8 save metadata exceeds aggregate save phase envelope')
+            for kind in ('inference',):
                 banks = []
                 for index in range(integer(facts[kind+'_banks'],1,65536)):
                     await _ready(self.channel, deadline=deadline)
@@ -615,33 +607,39 @@ class HpoOwnedLearningProcess(HpoLearningProcess):
             if (facts['actor_metadata']['snapshot_identity'] != snapshot_identity
                     or facts['actor_metadata']['generation'] != generation
                     or facts['actor_metadata']['inference_digest'] != facts['files']['inference.json']):
-                raise ContractError('Wire7 inference metadata differs from actual snapshot save')
+                raise ContractError('Wire8 inference metadata differs from actual snapshot save')
             manifest=facts['inference_manifest']
-            from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT
-            from gf_models.sharded_arrays import validate_bundle_metadata
-            from gf_models.structured_config import parameter_shapes
-            weights=validate_bundle_metadata(manifest['weights'],max_decoded_bytes=self.identity['phase_limits']['save_budget_bytes'])
-            expected_files={'inference.json':facts['files']['inference.json'],
-                **{name:sha for name,sha in facts['files'].items() if name.startswith('weights-')}}
-            if (canonical({key:value for key,value in manifest.items() if key!='weights'})!=canonical(facts['actor_metadata']['inference'])
-                    or hashlib.sha256((canonical(manifest)+'\n').encode()).hexdigest()!=facts['files']['inference.json']
-                    or {'inference.json':facts['files']['inference.json'],**manifest['weights']['files']}!=expected_files
-                    or {name:tuple(row['shape']) for name,row in weights.items()}!=parameter_shapes(self.model,layout=CORRECTED_CARD_INSTANCE_LAYOUT)):
-                raise ContractError('Wire7 actual saved inference manifest differs from writer ACK/backing/model')
-            snapshot = RemoteModelSnapshot(_TOKEN,self,transaction,banksets[0],banksets[1],control)
+            from gf_models.adam_state import stat_identities
+            from gf_models.pt import inspect_pt, payload_files
+            directory = Path(request['output'])
+            resume = facts['resume_manifest']
+            inspect_pt(directory, 'weights', manifest['weights'])
+            inspect_pt(directory, 'resume', resume['state'])
+            expected_files = {'inference.json': facts['files']['inference.json'],
+                'resume.json': facts['files']['resume.json'],
+                **payload_files(manifest['weights'], 'weights'), **payload_files(resume['state'], 'resume')}
+            if (canonical({key: value for key, value in manifest.items() if key != 'weights'}) != canonical(facts['actor_metadata']['inference'])
+                    or hashlib.sha256((canonical(manifest) + '\n').encode()).hexdigest() != facts['files']['inference.json']
+                    or hashlib.sha256((canonical(resume) + '\n').encode()).hexdigest() != facts['files']['resume.json']
+                    or resume['inference_digest'] != facts['files']['inference.json']
+                    or resume['optimizer_steps'] != facts['optimizer_steps']
+                    or expected_files != facts['files']
+                    or canonical(stat_identities(directory, facts['files'])) != canonical(facts['file_identities'])):
+                raise ContractError('Wire8 saved checkpoint differs from original writer ACK/files')
+            snapshot = RemoteModelSnapshot(_TOKEN,self,transaction,banksets[0],control)
             final = await self._read_reply(deadline)
             closed(final, {'protocol_version','kind','transaction','identity','generation','optimizer_steps','snapshot_identity','files_sha256'})
-            integer(final['protocol_version'],7,7)
+            integer(final['protocol_version'],8,8)
             integer(final['generation'],0,2**63-1)
             integer(final['optimizer_steps'],0,2**31-1)
             expected_steps = 0 if batch is None else self.steps + self.hpo_training.epochs * ((len(batch)+self.hpo_training.minibatch_size-1)//self.hpo_training.minibatch_size)
             _owned_metrics(facts['metrics'],batch=batch,training=self.hpo_training,expected_steps=expected_steps)
-            if (final['protocol_version'] != 7 or final['kind'] != 'SAVED'
+            if (final['protocol_version'] != 8 or final['kind'] != 'SAVED'
                     or final['transaction'] != request['transaction'] or final['generation'] != generation
                     or final['snapshot_identity'] != snapshot_identity or final['optimizer_steps'] != expected_steps
                     or facts['optimizer_steps'] != expected_steps or final['files_sha256'] != digest(facts['files'])
                     or canonical(final['identity']) != canonical(self.identity)):
-                raise ContractError('Wire7 actual complete writer ACK mismatch')
+                raise ContractError('Wire8 actual complete writer ACK mismatch')
             snapshot.save_ack = RemoteSaveAck(_TOKEN,snapshot,transaction,final)
             transport_timings['snapshot_receive_seconds']=time.perf_counter()-snapshot_started
             snapshot._transport_timings=transport_timings
@@ -657,17 +655,17 @@ class HpoOwnedLearningProcess(HpoLearningProcess):
             try:
                 self.channel.retire_received(lambda: None)
             except BaseException as cleanup:  # noqa: BLE001 - preserve original failure and retained receive owner
-                error.add_note('Wire7 receive cleanup retained: '+type(cleanup).__name__)
+                error.add_note('Wire8 receive cleanup retained: '+type(cleanup).__name__)
             raise
 
     async def _read_reply(self, deadline: float) -> Json:
         async with asyncio.timeout_at(deadline):
             raw = await self.process.stdout.readline()
         if not raw or self.health.get('log_limit_exceeded'):
-            raise RuntimeError('Wire7 numerical child failed; inspect bounded learner log')
+            raise RuntimeError('Wire8 numerical child failed; inspect bounded learner log')
         reply = json.loads(raw)
         if type(reply) is not dict:
-            raise ContractError('Wire7 JSON acknowledgement object required')
+            raise ContractError('Wire8 JSON acknowledgement object required')
         return reply
 
     async def close(self, deadline: float) -> None:
@@ -720,7 +718,7 @@ class HpoOwnedLearningProcess(HpoLearningProcess):
                 if active_error is None:
                     raise failures[0]
                 for cleanup in failures:
-                    active_error.add_note('Wire7 actual cleanup retained: '+type(cleanup).__name__)
+                    active_error.add_note('Wire8 actual cleanup retained: '+type(cleanup).__name__)
 
 
 # Capture code identities once at module definition, before any instance can

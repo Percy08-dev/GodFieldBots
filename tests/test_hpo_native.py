@@ -12,6 +12,7 @@ import pytest
 
 from gf_common.domain import ContractError
 from gf_common.preprocessing import PreparationConfig
+from tests.neural_pt_support import read_rollout_arrays
 
 
 def test_missing_hpo_capability_refuses_before_any_native_session():
@@ -255,7 +256,7 @@ def test_actual_candidate_same_native_inputs_reads_hpo_original_numeric(candidat
     import numpy as np
 
     from gf_models.arrays import sha256
-    from gf_models.sharded_arrays import read_bundle, read_json
+    from gf_models.sharded_arrays import read_json
     from gf_training.native_card_instance import _NativeGameInputs
     from tests.test_card_instance_learning import ACTIONS
     plan={'schema_version':5,'mode':'historical_parent','parents':[{'directory':str(controlled_parent),
@@ -274,8 +275,8 @@ def test_actual_candidate_same_native_inputs_reads_hpo_original_numeric(candidat
             target=tmp_path/f'comparison-{index}'
             actual=owner.compare_recorded(index,target)
             original=read_json(directory/'rollout.json')
-            expected_arrays=read_bundle(directory,original['data'])
-            actual_arrays=read_bundle(target,actual['data'])
+            expected_arrays=read_rollout_arrays(directory,original['data'])
+            actual_arrays=read_rollout_arrays(target,actual['data'])
             assert set(actual_arrays)==set(expected_arrays)
             for name in actual_arrays:
                 np.testing.assert_array_equal(actual_arrays[name],expected_arrays[name],err_msg=name)
@@ -315,7 +316,7 @@ def test_actual_candidate_three_models_partial_last_originals_and_arrays(candida
     import numpy as np
 
     from gf_models.arrays import sha256
-    from gf_models.sharded_arrays import read_bundle, read_json
+    from gf_models.sharded_arrays import read_json
     from gf_training.native_card_instance import _NativeGameInputs
     from tests.hpo_support import original_hpo_chain
     from tests.test_card_instance_learning import ACTIONS
@@ -332,8 +333,8 @@ def test_actual_candidate_three_models_partial_last_originals_and_arrays(candida
         original=read_json(directory/'numeric/batch-000002/rollout.json')
         assert sum(len(episode['frames']) for episode in actual['episodes'])==8
         assert actual['decision_count']==1
-        left=read_bundle(directory/'numeric/batch-000002',original['data'])
-        right=read_bundle(tmp_path/'regenerated',actual['data'])
+        left=read_rollout_arrays(directory/'numeric/batch-000002',original['data'])
+        right=read_rollout_arrays(tmp_path/'regenerated',actual['data'])
         assert set(left)==set(right)
         for name in left:
             np.testing.assert_array_equal(left[name],right[name],err_msg=name)
@@ -453,7 +454,7 @@ def test_actual_candidate_packed_hpo_originals_and_numeric_arrays(candidate,tmp_
     import numpy as np
 
     from gf_common.preprocessing import preparation_config
-    from gf_models.sharded_arrays import read_bundle, read_json
+    from gf_models.sharded_arrays import read_json
     from gf_training.hpo_lineage import validate_hpo_chain
     from gf_training.native_card_instance import _NativeGameInputs
     from gf_training.native_group_pack import OriginalArtifactProvider
@@ -475,8 +476,8 @@ def test_actual_candidate_packed_hpo_originals_and_numeric_arrays(candidate,tmp_
                     artifact_provider=provider,shared_controls=scan,extra_owned_bytes=scan.retained) as source:
                 actual=source.compare_recorded(2,tmp_path/'regenerated')
                 original=read_json(directory/'numeric/batch-000002/rollout.json')
-                left=read_bundle(directory/'numeric/batch-000002',original['data'])
-                right=read_bundle(tmp_path/'regenerated',actual['data'])
+                left=read_rollout_arrays(directory/'numeric/batch-000002',original['data'])
+                right=read_rollout_arrays(tmp_path/'regenerated',actual['data'])
                 assert set(left)==set(right)
                 for name in left: np.testing.assert_array_equal(left[name],right[name],err_msg=name)
 

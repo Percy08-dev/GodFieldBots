@@ -10,9 +10,10 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from gf_common.group_pack import FORMAT, MIB, Json, StorageSettings
+from gf_common.group_pack import FORMAT, MIB, Json, StorageSettings, parse_json
 from gf_training.group_pack_db import (
     DATABASE,
+    _submit_indexed_group,
     catalog_update,
     configure,
     finish_wal,
@@ -165,6 +166,15 @@ class GroupPackDatabase:
         command = self.prepare(request, len(payload) if payload is not None else 0)
         return self._execute(request, payload, command)
 
+    def execute_native_group(self, request: Json, pack: Any) -> None:
+        """Submit the immutable Rust producer result on the original writer thread."""
+        from gf_native import RolloutPack
+
+        if type(pack) is not RolloutPack or request.get("command") != "submit" or request.get("raw_bytes") != pack.raw_bytes:
+            raise ValueError("actual Native Pack required for indexed submission")
+        command = self.prepare(request, pack.size)
+        self._execute(request, None, command, native_pack=pack)
+
     def execute_controls(self, request_id: int, values: tuple[tuple[str, bytes], ...]) -> None:
         """Batch controls retained by the same-process writer on its original thread."""
         if self.finished:
@@ -188,7 +198,7 @@ class GroupPackDatabase:
             _retain_failure(self, error)
             raise
 
-    def _execute(self, request: Json, payload: bytes | None, command: str) -> Any:
+    def _execute(self, request: Json, payload: bytes | None, command: str, *, native_pack: Any = None) -> Any:
         deadline, settings, directory, run_id = (
             self.deadline,
             self.settings,
@@ -228,17 +238,17 @@ class GroupPackDatabase:
                 assert database_original is not None
                 if command == "submit":
                     # Coordinator owns matching reservation through this receive/commit.
-                    assert payload is not None
-                    submit_group(
-                        db,
-                        run_id,
-                        request["group_id"],
-                        payload,
-                        raw_bytes=request["raw_bytes"],
-                        record=request["record"],
-                        episodes=request["episodes"],
-                        max_pack_bytes=settings.max_pack_bytes,
-                    )
+                    if native_pack is None:
+                        assert payload is not None
+                        submit_group(db, run_id, request["group_id"], payload,
+                            raw_bytes=request["raw_bytes"], record=request["record"],
+                            episodes=request["episodes"], max_pack_bytes=settings.max_pack_bytes)
+                    else:
+                        compressed, index = native_pack.sqlite_parts()
+                        _submit_indexed_group(db, run_id, request["group_id"], compressed,
+                            raw_bytes=native_pack.raw_bytes, checksum=native_pack.sha256,
+                            members=parse_json(index)["files"], record=request["record"],
+                            episodes=request["episodes"])
                     result = None
                 elif command == "control":
                     assert payload is not None

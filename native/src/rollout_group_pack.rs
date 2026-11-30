@@ -17,6 +17,14 @@ const MAX_ENTRIES: usize = 100_000;
 const MAGIC: &[u8; 8] = b"GFBPACK1";
 const PREFIX_BYTES: usize = 16;
 
+pub(crate) struct EncodedPack {
+    pub bytes: BudgetVec<u8>,
+    pub index: BudgetVec<u8>,
+    pub raw_bytes: usize,
+    pub member_count: usize,
+    pub sha256: String,
+}
+
 #[derive(Serialize)]
 struct Index<'a> {
     files: &'a [Member<'a>],
@@ -92,7 +100,7 @@ pub(crate) fn encode(
     max_uncompressed_bytes: usize,
     budget: &Arc<Budget>,
     control: &Control,
-) -> Result<(BudgetVec<u8>, usize)> {
+) -> Result<EncodedPack> {
     control.check()?;
     if max_uncompressed_bytes < PREFIX_BYTES || members.len() > MAX_ENTRIES {
         return Err(Error::contract("invalid Rollout Pack member or byte bound"));
@@ -184,7 +192,18 @@ pub(crate) fn encode(
         control.check()
     })();
     result.map_err(|error| output.failure.take().unwrap_or(error))?;
-    Ok((output.bytes, raw_bytes))
+    let mut digest = Sha256::new();
+    for block in output.bytes.chunks(MIB) {
+        control.check()?;
+        digest.update(block);
+    }
+    Ok(EncodedPack {
+        bytes: output.bytes,
+        index: index.bytes,
+        raw_bytes,
+        member_count: ordered.len(),
+        sha256: format!("{:x}", digest.finalize()),
+    })
 }
 
 #[cfg(test)]
@@ -205,15 +224,18 @@ mod tests {
             r#"{"kind":"replay","length":1,"name":"試合/終端.json","offset":0,"sha256":"2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"}],"format":"group-pack-v1"}"#,
         );
         let raw_size = 16 + expected.len() + 1;
-        let (encoded, reported) = encode(&input, raw_size, &budget, &control).unwrap();
-        let raw = zstd::stream::decode_all(&encoded[..]).unwrap();
-        assert_eq!(reported, raw_size);
+        let encoded = encode(&input, raw_size, &budget, &control).unwrap();
+        let raw = zstd::stream::decode_all(&encoded.bytes[..]).unwrap();
+        assert_eq!(encoded.raw_bytes, raw_size);
+        assert_eq!(encoded.member_count, input.len());
+        assert_eq!(&encoded.index[..], expected.as_bytes());
+        assert_eq!(encoded.sha256, format!("{:x}", Sha256::digest(&encoded.bytes[..])));
         assert_eq!(raw.len(), raw_size);
         assert_eq!(&raw[..8], b"GFBPACK1");
         assert_eq!(&raw[8..16], &(expected.len() as u64).to_le_bytes());
         assert_eq!(&raw[16..raw.len() - 1], expected.as_bytes());
         assert_eq!(&raw[raw.len() - 1..], b"x");
-        assert_eq!(budget.used(), encoded.capacity_bytes());
+        assert_eq!(budget.used(), encoded.bytes.capacity_bytes() + encoded.index.capacity_bytes());
         drop(encoded);
         assert_eq!(budget.used(), 0);
         assert!(encode(&input, raw_size - 1, &budget, &control).is_err());

@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from gf_common.domain import ContractError
+from tests.neural_pt_support import snapshot_tensors
 
 
 @pytest.mark.parametrize('kind', ['mlp','gru','transformer'])
@@ -27,7 +28,7 @@ def test_owned_restore_stages_original_arrays_without_legacy_restore(tmp_path, m
     monkeypatch.setattr('gf_models.structured_artifacts._read_resume',forbidden)
     before=torch.get_rng_state().clone()
     manifest=read_json(tmp_path/'saved/resume.json')
-    bad={**manifest,'shuffle_rng':{**manifest['shuffle_rng'],'bit_generator':'wrong'}}
+    bad={**manifest,'optimizer_steps':manifest['optimizer_steps']+1}
     with pytest.raises(ContractError):
         _restore_owned_learner(target,inference=snapshot.inference,resume=snapshot.resume,
             actor_metadata=snapshot.actor_metadata,resume_manifest=bad,generation=0,budget=account,actions=ACTIONS)
@@ -38,7 +39,7 @@ def test_owned_restore_stages_original_arrays_without_legacy_restore(tmp_path, m
     assert target._owned_legacy is False
     for name,value in original.network.state_dict().items():
         torch.testing.assert_close(value,target.network.state_dict()[name],rtol=0,atol=0)
-    np.testing.assert_array_equal(torch.get_rng_state().numpy(),snapshot.resume.array('rng.torch_cpu'))
+    np.testing.assert_array_equal(torch.get_rng_state().numpy(),snapshot.resume['torch_cpu_rng'].numpy())
     assert target.shuffle.bit_generator.state==original.shuffle.bit_generator.state
     snapshot.close()
 
@@ -49,7 +50,6 @@ def test_pause_resume_original_generation_no_history_replay(tmp_path,monkeypatch
     import importlib
     import json
 
-    from gf_models.sharded_arrays import read_bundle
     from tests.hpo_owned_support import owned_runtime, run_owned
     runtime,run_id,_,_=owned_runtime(tmp_path,monkeypatch,kind)
     directory=tmp_path/'parents'/run_id
@@ -71,7 +71,7 @@ def test_pause_resume_original_generation_no_history_replay(tmp_path,monkeypatch
         if new_ops.completion is not None: new_ops.completion.close()
         assert new_ops.budget.used==0
         manifest=json.loads((directory/'artifacts/000002/resume.json').read_text())
-        state=read_bundle(directory/'artifacts/000002',manifest['state'])
+        state=snapshot_tensors(directory/'artifacts/000002',manifest['state'])
         assert any(name.startswith('adam.') for name in state)
     asyncio.run(run())
 
@@ -144,7 +144,6 @@ def test_cold_resume_matches_continuous_final_adam_rng_arrays(tmp_path,monkeypat
     import asyncio
     import json
 
-    from gf_models.sharded_arrays import read_bundle
     from gf_training.hpo_update_storage import read_hpo_update
     from tests.hpo_owned_support import owned_runtime, run_owned
     from tests.test_hpo_update_storage import diagnostic_storage
@@ -171,8 +170,9 @@ def test_cold_resume_matches_continuous_final_adam_rng_arrays(tmp_path,monkeypat
         snapshot.close()
         inference=json.loads((directory/'artifacts/000002/inference.json').read_text())
         resume=json.loads((directory/'artifacts/000002/resume.json').read_text())
-        arrays={**read_bundle(directory/'artifacts/000002',inference['weights']),**read_bundle(directory/'artifacts/000002',resume['state'])}
-        return arrays,resume['shuffle_rng']
+        arrays={**snapshot_tensors(directory/'artifacts/000002',inference['weights']),**snapshot_tensors(directory/'artifacts/000002',resume['state'])}
+        from gf_models.pt import read_pt
+        return arrays,read_pt(directory/'artifacts/000002', 'resume', resume['state'])['shuffle_rng']
     async def run():
         continuous,continuous_shuffle=await one(tmp_path/'continuous',False)
         resumed,resumed_shuffle=await one(tmp_path/'resumed',True)
@@ -260,14 +260,13 @@ def test_cold_decodes_each_control_and_only_required_checkpoint_arrays_once(tmp_
     import asyncio
     from collections import Counter
 
-    from gf_models import arrays
     from gf_models.structured_sealed import SealedScan
     from gf_training.hpo_owned_restore import _ColdScan
     from tests.hpo_owned_support import owned_runtime, run_owned
     runtime,run_id,_,_=owned_runtime(tmp_path,monkeypatch)
     directory=tmp_path/'parents'/run_id
     decoded=Counter(); loaded=Counter()
-    object_reader=SealedScan.object; array_reader=arrays.load_arrays
+    object_reader=SealedScan.object; payload_reader=SealedScan.pt
     def objects(self,path,*args,**kwargs):
         if type(self) is _ColdScan:
             if path.is_relative_to(directory): key=path.relative_to(directory).as_posix()
@@ -277,18 +276,19 @@ def test_cold_decodes_each_control_and_only_required_checkpoint_arrays_once(tmp_
                 key='archive/'+path.relative_to(archive).as_posix()
             decoded[key]+=1
         return object_reader(self,path,*args,**kwargs)
-    def load(path,*args,**kwargs):
-        loaded[path.relative_to(directory).as_posix()]+=1
-        return array_reader(path,*args,**kwargs)
+    def load(self, path, prefix, info, **kwargs):
+        if kwargs.get('decode'):
+            loaded[(path / info['file']).relative_to(directory).as_posix()] += 1
+        return payload_reader(self, path, prefix, info, **kwargs)
     async def run():
         await run_owned(runtime,directory,pause_after_update=1)
         monkeypatch.setattr(SealedScan,'object',objects)
-        monkeypatch.setattr(arrays,'load_arrays',load)
+        monkeypatch.setattr(SealedScan,'pt',load)
         _,ops=await run_owned(runtime,directory,mode='resume')
         ops.completion.close()
         assert all(count==1 for count in decoded.values())
         assert decoded['generations/000000.json']==decoded['generations/000001.json']==decoded['updates/000001.json']==1
-        assert loaded=={'artifacts/000000/weights-000000.npz':1,'artifacts/000001/weights-000000.npz':1,'artifacts/000001/resume-000000.npz':1}
+        assert loaded=={'artifacts/000000/weights.pt':1,'artifacts/000001/weights.pt':1}
         assert not any(name.startswith('numeric/') for name in decoded)
         assert all(name.endswith('/collection.locator.json') for name in decoded if name.startswith('collections/'))
         assert all(name.endswith(('/collection.published.json','/collection.pending.json')) for name in decoded if name.startswith('archive/'))

@@ -94,14 +94,13 @@ def load_input(manifest: Any,kind: str,batch: int) -> tuple[Any,Any,Any]:
 
 
 def restore_start(learner: Any,start: Any) -> None:
-    from gf_models.sharded_arrays import read_bundle
+    from gf_models.adam_state import restore_pt_weights
+    from gf_models.pt import read_pt
     from gf_models.structured_artifacts import (
         _apply_resume_state,
         _validate_diagnostic_resume_manifest,
-        _validate_resume_arrays,
         inspect_game_inference_v4,
     )
-    from gf_models.torch_runtime import restore_weights
     from gf_training.hpo_artifacts import _recipe_options
     directory=Path(start['directory'])
     if sha256(directory/'resume.json')!=start['resume_sha256']:
@@ -119,11 +118,10 @@ def restore_start(learner: Any,start: Any) -> None:
     _validate_diagnostic_resume_manifest(manifest,learner.model,learner.binding,learner.resume_identity,
         recorded_source_digest=PRODUCER,context=learner._context,
         expected_inference_digest=start['inference_sha256'],**_recipe_options(learner.training))
-    arrays=read_bundle(directory,manifest['state'],max_decoded_bytes=learner.model.resources.max_owned_bytes)
-    _validate_resume_arrays(manifest,arrays,learner.model,learner.binding,context=learner._context)
-    weights=read_bundle(directory,inference['weights'],max_decoded_bytes=learner.model.resources.max_owned_bytes)
-    restore_weights(learner.network,weights)
+    payload = read_pt(directory, 'resume', manifest['state'], verify_hashes=True, max_bytes=learner.model.resources.max_owned_bytes)
+    weights = read_pt(directory, 'weights', inference['weights'], verify_hashes=True, max_bytes=learner.model.resources.max_owned_bytes)
+    restore_pt_weights(learner.network, weights)
     learner.optimizer.zero_grad(set_to_none=True)
     learner.steps=_apply_resume_state(learner.network,learner.optimizer,learner.shuffle,
-        learner.model,learner.binding,manifest,arrays,context=learner._context)
+        learner.model,learner.binding,manifest,payload,context=learner._context)
     learner.synchronize()

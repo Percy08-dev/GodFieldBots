@@ -14,12 +14,14 @@ import time
 from pathlib import Path
 from typing import Any
 
+from gf_common.checkpoint_mirror import install_child_checkpoint_mirror
 from gf_common.domain import canonical, closed
 from gf_models.config import GRUModelConfig, MLPModelConfig, TransformerModelConfig, model_config
 from gf_training.ppo import read_rollout
 
 
 def main() -> None:
+    install_child_checkpoint_mirror()
     execution_cap=None
     if len(sys.argv)>1:
         from gf_training.hpo_learning_process import parse_execution_cap

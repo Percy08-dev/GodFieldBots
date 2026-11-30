@@ -28,6 +28,7 @@ from gf_common.preprocessing import PreparationConfig, preparation_config
 from gf_common.refresh_heuristic import parse_refresh_options, refresh_policy_label
 from gf_common.schedule import serialize_schedule
 from gf_models.card_instance_artifacts import validate_neural_metadata
+from gf_models.pt import payload_files
 from gf_models.structured_binding import (
     input_binding_game_v3,
     policy_label_game_v3,
@@ -1074,6 +1075,9 @@ class _GameBatchSource:
         else:
             self.snapshot.reserve(prior + 32 * (directory / 'rollout.json').lstat().st_size + 65536)
             manifest = self.controls.object(directory / 'rollout.json', expected_digest)
+        files = {'rollout.json': expected_digest, **payload_files(manifest['data'], 'rollout')}
+        self.controls.pt(directory, 'rollout', manifest['data'], verify_hashes=False)
+        payload_identity = self.controls.original_identity(directory / manifest['data']['file'])
         growth = self.controls.retained - self._control_base
         self.snapshot.reserve(prior + growth)
         reader: Any = read_game_rollout
@@ -1089,12 +1093,9 @@ class _GameBatchSource:
             **parameters, expected_correspondence=self.correspondence(),
             max_owned_bytes=self.snapshot.max_owned_bytes, extra_owned_bytes=self.snapshot.resident_bytes + growth + self._selection_owned,
             check=self.snapshot.check, reserve=lambda peak: snapshot.reserve(peak + growth + self._selection_owned),
-            storage_binding=self.state.get('storage_binding'))
-        files = {'rollout.json': expected_digest, **manifest['data']['files']}
-        for name, expected in files.items():
-            with self.controls.file(directory / name, expected):
-                pass
-        self.snapshot.reserve(self.snapshot._external_bytes + self.controls.retained - self._control_base - growth)
+            storage_binding=self.state.get('storage_binding'), _expected_files=files,
+            _expected_payload_identity=payload_identity)
+        self.controls.recheck_pt()
         self._numeric = (directory, expected_digest, canonical(files).encode())
         return rollout
 
@@ -1296,10 +1297,10 @@ def game_batch_source(plan: CollectionPlan, ledger: Any, *, max_owned_bytes: int
         if _hpo(online.state):
             from gf_training.hpo_lineage import validate_hpo_chain
             state, records = validate_hpo_chain(online.ownership.directory, require_complete=False,
-                max_owned_bytes=max_owned_bytes, deadline=deadline, scan=controls)
+                max_owned_bytes=max_owned_bytes, deadline=deadline, scan=controls, _verify_checkpoint_hashes=False)
         else:
             state, records = _validate_component_chain(online.ownership.directory, require_complete=False,
-                require_retained=False, scan=controls, _game=True)
+                require_retained=False, scan=controls, _game=True, _verify_checkpoint_hashes=False)
         settings = preparation_config(state['effective_config']['preprocessing'])
         with _open_batch(plan, state, records, controls, settings, online=online,
             max_owned_bytes=max_owned_bytes, deadline=deadline, extra_owned_bytes=extra_owned_bytes) as source:

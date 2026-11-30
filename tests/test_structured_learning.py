@@ -14,6 +14,7 @@ from gf_common.structured import CandidateTable, DecisionFrame, EventBank, Event
 from gf_common.structured_tokens import tokenize_frame, tokenize_table
 from gf_common.validation import decision_input
 from gf_models.arrays import atomic_json, sha256
+from gf_models.pt import inspect_pt, read_pt
 from gf_models.sharded_arrays import inspect_bundle, read_bundle, read_json, write_bundle
 from gf_models.structured_artifacts import inspect_inference, load_inference
 from gf_models.structured_binding import execution_digest
@@ -27,6 +28,11 @@ from gf_training.structured_rollout import (
     write_rollout,
 )
 from tests.conftest import public_options
+from tests.neural_pt_support import (
+    read_rollout_arrays,
+    rewrite_checkpoint_payload,
+    write_rollout_arrays,
+)
 from tests.test_structured_network import small_model
 
 ACTION_HASH = digest({"synthetic": "component-only-actions2"})
@@ -154,7 +160,7 @@ def test_typed_rollout_preserves_tokens_banks_targets_and_future_tail(make_input
     original = StructuredRollout((record,), learner.model, ACTION_HASH, action_contract=engineering_contract(), purpose="component", synthetic_capacity=True)
     manifest = write_rollout(tmp_path / "rollout", original, shard_bytes=32768)
     loaded = read_rollout(tmp_path / "rollout", sha256(tmp_path / "rollout" / "rollout.json"), learner.model, action_contract=engineering_contract(), purpose="component", synthetic_capacity=True)
-    assert len(manifest["data"]["shards"]) > 1
+    assert manifest["data"]["file"] == "rollout.pt"
     assert loaded.episodes[0].records.bank.boundary.end == 4
     assert loaded.episodes[0].frames[-1].event_end == 3
     assert loaded.episodes[0].frames == original.episodes[0].frames
@@ -291,9 +297,7 @@ def test_npy_headers_are_validated_before_numpy_decode(tmp_path, monkeypatch):
 
 
 def rewritten_rollout(directory, manifest, arrays):
-    for name in manifest["data"]["files"]:
-        (directory / name).unlink()
-    manifest["data"] = write_bundle(directory, "rollout", arrays, shard_bytes=32768)
+    manifest["data"] = write_rollout_arrays(directory, arrays)
     atomic_json(directory / "rollout.json", manifest)
     return sha256(directory / "rollout.json")
 
@@ -303,7 +307,7 @@ def test_rehashed_raw_token_corruption_is_rejected_against_original_frame(make_i
     rollout = rollout_for(make_input, learner)
     directory = tmp_path / "rollout"
     manifest = write_rollout(directory, rollout, shard_bytes=32768)
-    arrays = {key: value.copy() for key, value in read_bundle(directory, manifest["data"]).items()}
+    arrays = {key: value.copy() for key, value in read_rollout_arrays(directory, manifest["data"]).items()}
     arrays["e.0.f.0.state_numerics"][4] += 1
     digest_after_tamper = rewritten_rollout(directory, manifest, arrays)
     with pytest.raises(ContractError, match="stored tokens"):
@@ -315,7 +319,7 @@ def test_rehashed_foreign_slot_cannot_become_an_owned_candidate(make_input, tmp_
     rollout = rollout_for(make_input, learner, count=1)
     directory = tmp_path / "rollout"
     manifest = write_rollout(directory, rollout, shard_bytes=32768)
-    arrays = {key: value.copy() for key, value in read_bundle(directory, manifest["data"]).items()}
+    arrays = {key: value.copy() for key, value in read_rollout_arrays(directory, manifest["data"]).items()}
     arrays["e.0.f.0.candidate.slots"][0] = 17
     frame = rollout.episodes[0].records.frames[0]
     original = rollout.episodes[0].records.tables[0]
@@ -362,8 +366,9 @@ def test_resume_rng_and_named_presence_exact_roundtrip(make_input, tmp_path):
     assert canonical(resumed.shuffle.bit_generator.state) == shuffle_before
     assert resumed.torch.equal(resumed.torch.rand(8), expected)
     resume = read_json(tmp_path / "generation" / "resume.json")
-    assert set(resume["parameter_states"]) == set(dict(resumed.network.named_parameters()))
-    assert all(type(state["present"]) is bool for state in resume["parameter_states"].values())
+    payload = read_pt(tmp_path / "generation", 'resume', resume["state"])
+    assert payload['parameter_names'] == list(dict(resumed.network.named_parameters()))
+    assert payload['optimizer']['param_groups'][0]['params'] == list(range(len(payload['parameter_names'])))
 
 
 def test_resume_identity_and_runtime_mismatch_leave_live_learner_unchanged(make_input, tmp_path):
@@ -458,11 +463,9 @@ def test_corrupt_resume_state_is_prevalidated_before_staged_network_or_rng_chang
     directory = tmp_path / "generation"
     learner.save(directory)
     resume = read_json(directory / "resume.json")
-    arrays = {name: value.copy() for name, value in read_bundle(directory, resume["state"]).items()}
-    arrays["rng.torch_cpu"] = np.zeros(3, dtype=np.uint8)
-    for name in resume["state"]["files"]:
-        (directory / name).unlink()
-    resume["state"] = write_bundle(directory, "resume", arrays)
+    payload = read_pt(directory, 'resume', resume['state'])
+    payload['torch_cpu_rng'] = learner.torch.zeros(3, dtype=learner.torch.uint8)
+    resume['state'] = rewrite_checkpoint_payload(directory, 'resume', payload)
     atomic_json(directory / "resume.json", resume)
     rng_before = learner.torch.get_rng_state().clone()
     shuffle_before = canonical(learner.shuffle.bit_generator.state)
@@ -547,10 +550,13 @@ def test_resume_shuffle_rng_is_closed_and_strict_before_state_publication(make_i
     learner.save(tmp_path / "generation")
     path = tmp_path / "generation" / "resume.json"
     original = read_json(path)
+    saved = read_pt(path.parent, 'resume', original['state'])
     for changes in ({"unknown": 1}, {"has_uint32": True}, {"bit_generator": "other"},
                     {"state": {"state": 0, "inc": 2}}):
         manifest = copy.deepcopy(original)
-        manifest["shuffle_rng"].update(changes)
+        payload = copy.deepcopy(saved)
+        payload['shuffle_rng'].update(changes)
+        manifest['state'] = rewrite_checkpoint_payload(path.parent, 'resume', payload)
         atomic_json(path, manifest)
         with pytest.raises(ContractError):
             learner.restore(tmp_path / "generation")
@@ -613,18 +619,19 @@ def test_reader_joint_raw_owner_envelope_rejects_before_decode_or_frame_parse(ma
     rollout = rollout_for(make_input, learner, count=1, empty=True, events=False)
     directory = tmp_path / "rollout"
     manifest = write_rollout(directory, rollout)
-    decoded = manifest["data"]["decoded_bytes"]
-    descriptors = inspect_bundle(directory, manifest["data"])
-    combined = module._read_reservation(manifest, descriptors)
+    decoded = manifest["data"]["tensor_bytes"]
+    arrays = read_rollout_arrays(directory, manifest["data"])
+    combined = module._read_reservation(manifest, arrays)
     assert decoded < combined
     metadata_budget = 32 * module.json_bytes(manifest) + 65536
     assert metadata_budget < combined
     limit = (max(decoded, metadata_budget) + combined) // 2 if admit_metadata else max(decoded + 1, min(64000, combined - 1))
     active = replace(learner.model, resources=replace(learner.model.resources, max_owned_bytes=limit))
-    inspect_bundle(directory, manifest["data"], max_decoded_bytes=limit)
+    inspect_pt(directory, "rollout", manifest["data"], max_bytes=limit)
     def forbidden(*args, **kwargs):
         pytest.fail("raw owner/decoded arrays allocated before joint reader admission")
-    monkeypatch.setattr(module, "read_bundle", forbidden)
+    if not admit_metadata:
+        monkeypatch.setattr(module, "read_pt", forbidden)
     monkeypatch.setattr(module, "DecisionFrame", forbidden)
     with pytest.raises(ContractError, match="reservation"):
         read_rollout(directory, sha256(directory / "rollout.json"), active, action_contract=engineering_contract(), purpose="component", synthetic_capacity=True)
@@ -640,7 +647,7 @@ def test_save_inference_rejects_same_shape_relabel_before_copy_or_directory(tmp_
     assert parameter_shapes(learner.model) == parameter_shapes(changed)
     def forbidden(*args, **kwargs):
         pytest.fail("tensor copied before actual network semantics validation")
-    monkeypatch.setattr(module, "_cpu_array", forbidden)
+    monkeypatch.setattr("gf_models.adam_state.cpu_tensor", forbidden)
     destination = tmp_path / "invalid"
     with pytest.raises(ContractError, match="full model config"):
         module.save_inference(destination, learner.network, changed, ACTION_HASH, action_contract=engineering_contract(), purpose="component", synthetic_capacity=True)
@@ -663,7 +670,7 @@ def test_save_resume_rejects_relabelled_actual_context_before_copy(make_input, t
     before = {path.name: path.read_bytes() for path in directory.iterdir()}
     def forbidden(*args, **kwargs):
         pytest.fail("resume tensor copied before actual context validation")
-    monkeypatch.setattr(module, "_cpu_array", forbidden)
+    monkeypatch.setattr("gf_models.adam_state.cpu_tensor", forbidden)
     with pytest.raises(ContractError, match="mismatch"):
         module.save_resume(directory, learner.network, learner.optimizer, learner.shuffle, learner.steps,
                            model, binding, RESUME_ID, action_contract=engineering_contract(), purpose="component", synthetic_capacity=True)
@@ -675,12 +682,11 @@ def test_save_resume_rejects_relabelled_actual_context_before_copy(make_input, t
     ("capturable", True), ("differentiable", True), ("fused", False),
     ("decoupled_weight_decay", True), ("unknown", 1)])
 def test_save_rejects_noncanonical_adam_actual_options_before_publication(tmp_path, monkeypatch, option, value):
-    import gf_models.structured_artifacts as module
     learner = learner_for()
     learner.optimizer.param_groups[0][option] = value
     def forbidden(*args, **kwargs):
         pytest.fail("Adam option mismatch copied state before validation")
-    monkeypatch.setattr(module, "_cpu_array", forbidden)
+    monkeypatch.setattr("gf_models.adam_state.cpu_tensor", forbidden)
     destination = tmp_path / "invalid"
     with pytest.raises(ContractError, match="Adam"):
         learner.save(destination)
@@ -689,7 +695,6 @@ def test_save_rejects_noncanonical_adam_actual_options_before_publication(tmp_pa
 
 @pytest.mark.parametrize("mismatch", ["missing", "reordered", "foreign", "foreign_state", "defaults", "wrong_type", "extra_group"])
 def test_save_rejects_optimizer_parameter_and_type_ownership(tmp_path, monkeypatch, mismatch):
-    import gf_models.structured_artifacts as module
     learner = learner_for()
     torch = learner.torch
     parameters = list(learner.network.parameters())
@@ -709,7 +714,7 @@ def test_save_rejects_optimizer_parameter_and_type_ownership(tmp_path, monkeypat
         learner.optimizer.param_groups.append(dict(learner.optimizer.param_groups[0]))
     def forbidden(*args, **kwargs):
         pytest.fail("invalid optimizer copied state before ownership validation")
-    monkeypatch.setattr(module, "_cpu_array", forbidden)
+    monkeypatch.setattr("gf_models.adam_state.cpu_tensor", forbidden)
     destination = tmp_path / "invalid"
     with pytest.raises(ContractError, match="Adam"):
         learner.save(destination)
@@ -723,12 +728,10 @@ def test_negative_rehashed_adam_variance_rejects_without_live_state_change(make_
     directory = tmp_path / "generation"
     learner.save(directory)
     manifest = read_json(directory / "resume.json")
-    arrays = {name: value.copy() for name, value in read_bundle(directory, manifest["state"]).items()}
-    variance_name = next(name for name in arrays if name.endswith(".exp_avg_sq"))
-    arrays[variance_name].flat[0] = -1
-    for name in manifest["state"]["files"]:
-        (directory / name).unlink()
-    manifest["state"] = write_bundle(directory, "resume", arrays)
+    payload = read_pt(directory, 'resume', manifest["state"])
+    variance = next(iter(payload['optimizer']['state'].values()))['exp_avg_sq']
+    variance.view(-1)[0] = -1
+    manifest['state'] = rewrite_checkpoint_payload(directory, 'resume', payload)
     atomic_json(directory / "resume.json", manifest)
     torch = learner.torch
     before_weights = {name: value.clone() for name, value in learner.network.state_dict().items()}
@@ -738,7 +741,7 @@ def test_negative_rehashed_adam_variance_rejects_without_live_state_change(make_
     def forbidden(*args, **kwargs):
         pytest.fail("staged model allocated before negative variance rejection")
     monkeypatch.setattr(module, "load_inference", forbidden)
-    with pytest.raises(ContractError, match="negative Adam variance"):
+    with pytest.raises(ContractError, match="variance"):
         learner.restore(directory)
     assert learner.steps == before_steps and torch.equal(torch.get_rng_state(), before_rng)
     assert canonical(learner.shuffle.bit_generator.state) == before_shuffle
@@ -777,7 +780,7 @@ def test_resume_manifest_destinations_preflight_dangling_symlinks(make_input, tm
                            learner.model, learner.binding, RESUME_ID, action_contract=engineering_contract(), purpose="component", synthetic_capacity=True)
     assert not outside.exists()
     assert all((directory / name).read_bytes() == value for name, value in before.items())
-    assert not list(directory.glob("resume-*.npz"))
+    assert not (directory / "resume.pt").exists()
 
 
 @pytest.mark.parametrize("manifest_name", ["inference.json", "inference.json.tmp", "rollout.json", "rollout.json.tmp"])
@@ -819,9 +822,10 @@ def test_actual_1024_frame_sharded_persistence_and_1025_early_rejection(make_inp
     assert len(rollout) == 1024
     directory = tmp_path / "maximum"
     manifest = write_rollout(directory, rollout, shard_bytes=1024**2)
-    assert len(manifest["data"]["shards"]) > 1
-    assert manifest["data"]["tensor_count"] == 1024 * (len(module.FRAME_FIELDS) + len(module.EVENT_FIELDS) + len(module.CANDIDATE_FIELDS) + 1) + 5
-    assert all(sum(item["bytes"] for item in shard["metadata"]["arrays"].values()) <= 1024**2 for shard in manifest["data"]["shards"])
+    assert manifest["data"]["file"] == "rollout.pt"
+    arrays = read_rollout_arrays(directory, manifest['data'])
+    assert len(arrays) == 1024 * (len(module.FRAME_FIELDS) + len(module.EVENT_FIELDS) + len(module.CANDIDATE_FIELDS) + 1) + 5
+    assert manifest['data']['tensor_bytes'] == sum(array.nbytes for array in arrays.values())
     loaded = read_rollout(directory, sha256(directory / "rollout.json"), model, action_contract=engineering_contract(), purpose="component", synthetic_capacity=True)
     assert len(loaded) == 1024 and len(loaded.episodes[0].records.frames) == 1024
     assert loaded.endpoint(1023)[0][-1].frame_hash == frames[1023].frame_hash
@@ -839,7 +843,7 @@ def test_actual_1024_frame_sharded_persistence_and_1025_early_rejection(make_inp
     manifest["episodes"][0]["frames"].append(copy.deepcopy(manifest["episodes"][0]["frames"][-1]))
     manifest["episodes"][0]["selections"].append(copy.deepcopy(manifest["episodes"][0]["selections"][-1]))
     atomic_json(directory / "rollout.json", manifest)
-    monkeypatch.setattr(module, "read_bundle", forbidden)
+    monkeypatch.setattr(module, "read_pt", forbidden)
     monkeypatch.setattr(module, "DecisionFrame", forbidden)
     with pytest.raises(ContractError, match="1024"):
         read_rollout(directory, sha256(directory / "rollout.json"), model, action_contract=engineering_contract(), purpose="component", synthetic_capacity=True)
@@ -857,9 +861,9 @@ def test_complete_rollout_manifest_plan_checks_descriptors_before_packing(make_i
     manifest = write_rollout(original_directory, rollout)
     full_size = (original_directory / "rollout.json").stat().st_size
     assert full_size == json_bytes(manifest)
-    old_incomplete_size = len(canonical(manifest["episodes"]).encode()) + 65536
-    assert old_incomplete_size < full_size
-    scaled_limit = (old_incomplete_size + full_size) // 2
+    base_size = json_bytes({key: value for key, value in manifest.items() if key != 'data'})
+    assert base_size < full_size
+    scaled_limit = base_size - 1
     monkeypatch.setattr(shards, "MAX_MANIFEST_BYTES", scaled_limit)
     monkeypatch.setattr(module, "MAX_MANIFEST_BYTES", scaled_limit)
     def forbidden(*args, **kwargs):
@@ -867,7 +871,7 @@ def test_complete_rollout_manifest_plan_checks_descriptors_before_packing(make_i
     with monkeypatch.context() as patch:
         patch.setattr(module, "_array", forbidden)
         patch.setattr(module, "_blob", forbidden)
-        patch.setattr(module, "write_bundle", forbidden)
+        patch.setattr(module, "save_pt", forbidden)
         with pytest.raises(ContractError, match="complete JSON manifest"):
             write_rollout(tmp_path / "too-large", rollout)
     assert not list((tmp_path / "too-large").iterdir())
@@ -939,7 +943,7 @@ def test_actual_adam_option_types_and_weight_dtype_are_checked_before_copy(tmp_p
     learner.optimizer.param_groups[0]["betas"] = [.9, .999]
     def forbidden(*args, **kwargs):
         pytest.fail("noncanonical save context reached tensor copy")
-    monkeypatch.setattr(module, "_cpu_array", forbidden)
+    monkeypatch.setattr("gf_models.adam_state.cpu_tensor", forbidden)
     with pytest.raises(ContractError, match="Adam option types"):
         learner.save(tmp_path / "bad-betas")
     learner.optimizer.param_groups[0]["betas"] = (.9, .999)

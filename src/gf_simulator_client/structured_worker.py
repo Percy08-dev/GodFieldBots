@@ -14,6 +14,8 @@ from collections.abc import Callable
 from dataclasses import asdict
 from typing import Any, NoReturn, cast
 
+from gf_common.artifact_hash_policy import hash_verification_environment
+from gf_common.checkpoint_mirror import checkpoint_mirror_environment
 from gf_common.diverse_actions import GeneratedCandidates
 from gf_common.domain import ContractError, Json, closed, digest, integer
 from gf_common.structured import ActionConfigV2, DecisionFrame, EventBank, EventDelta, Selection
@@ -75,7 +77,8 @@ class StructuredParticipantWorker(ParticipantWorker):
         self._last_frame: DecisionFrame | None = None
         self._spawn_started = time.monotonic()
         environment = {"PATH": os.defpath, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PYTHONHASHSEED": "0",
-                       "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+                       "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+                       **hash_verification_environment(), **checkpoint_mirror_environment()}
         arguments = [sys.executable, "-E", "-m", "gf_simulator_client.structured_bootstrap"]
         self._spawn(ledger, residency, arguments, environment)
 

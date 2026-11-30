@@ -233,8 +233,8 @@ def test_scheduled_and_explicit_retention_preserve_only_inference_for_old_genera
     active = campaign_config(_schedule(raw, {"enabled": True, "wall_seconds": 100, "updates": [0, 1, 10],
         "retain_updates": [3]}, cap=10), origin=tmp_path)
     operating = rust_player_hpo_spec(_run(active).effective)["operating"]
-    inference = {"inference.json", "weights-000.npz", "weights-001.npz"}
-    complete = inference | {"resume.json", "state-000.npz"}
+    inference = {"inference.json", "weights.pt"}
+    complete = inference | {"resume.json", "resume.pt"}
     records = [{"generation": g, "used_decisions": g * 100, "parent_controls": {"snapshot_pool": [0]},
         "artifact_files": dict.fromkeys(complete, "a" * 64)} for g in range(8)]
     expected = {0: complete, 1: inference, 2: set(), 3: inference, 4: set(), 5: set(), 6: complete, 7: complete}

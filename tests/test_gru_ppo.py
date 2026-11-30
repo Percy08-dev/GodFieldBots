@@ -12,7 +12,7 @@ import pytest
 from gf_cli.config import LoadedConfig, load_config
 from gf_common.domain import CandidateSet, ContractError, DecisionInput, digest
 from gf_common.schedule import serialize_schedule
-from gf_models.arrays import load_arrays, sha256
+from gf_models.arrays import sha256
 from gf_models.config import (
     GRUModelConfig,
     SequenceInferenceConfig,
@@ -159,15 +159,17 @@ def test_banks_shards_empty_episode_no_window_duplication_and_hash_boundaries(tm
     monkeypatch.setattr(module, 'MAX_ARRAY_BYTES', 20000)
     rollout = persisted(tmp_path, learner)
     manifest = read_json(tmp_path / 'rollout' / 'rollout.json')
-    assert [bank['length'] for bank in manifest['banks']] == [4, 0, 7]
-    assert len(manifest['shards']) > 3
+    assert manifest['banks'] == 3
+    assert [len(bank) for bank in rollout.banks] == [4, 0, 7]
+    assert manifest['chunks'] > 3
     assert sum(bank.nbytes for bank in rollout.banks) == 11 * 373 * 4
     tokens, _ = rollout.endpoint(0)
     np.testing.assert_array_equal(tokens, rollout.banks[0][:1])
     np.testing.assert_array_equal(rollout.endpoint(4)[0], rollout.banks[2][:1])
-    assert all(sum(item['bytes'] for item in shard['metadata']['arrays'].values()) <= 20000 for shard in manifest['shards'])
-    manifest['shards'][-1]['bank_sha256'] = '0' * 64
+    assert all(sum(array.nbytes for array in chunk.arrays().values()) <= 20000 for chunk in rollout.shards)
+    manifest['data']['sha256'] = '0' * 64
     atomic_json(tmp_path / 'rollout' / 'rollout.json', manifest)
+    monkeypatch.setenv('GFB_VERIFY_HASHES', '1')
     with pytest.raises(ContractError, match='hash'):
         read_rollout(tmp_path / 'rollout', sha256(tmp_path / 'rollout' / 'rollout.json'), learner.model)
 
@@ -180,8 +182,10 @@ def test_maximum_history_and_no_future_or_cross_episode_inputs(tmp_path):
     assert all(len(rollout.endpoint(i)[0]) <= 1024 for i in (0, 31, 32, 1023, 1024, 1025))
     # Changing future states cannot affect the earlier endpoint's prefix.
     early = rollout.endpoint(30)[0].copy()
-    rollout.banks[0].flags.writeable = True
-    rollout.banks[0][31:] = 1e3
+    modified = rollout.banks[0].copy()
+    modified[31:] = 1e3
+    modified.flags.writeable = False
+    rollout.banks = (modified, *rollout.banks[1:])
     np.testing.assert_array_equal(early, rollout.endpoint(30)[0])
     with pytest.raises(ContractError, match='resource'):
         bulk(learner, (1025,))
@@ -235,15 +239,15 @@ def test_whole_batch_parity_mandatory_cpu_split_before_adam_and_resume_identity(
     assert result['decisions'] == len(rollout)
     assert all(grad for _, grad in split_calls) and any(prefix for prefix, _ in split_calls)
     before = weights(learner.network)
-    bad = rollout.shards[-1].old_value
-    bad.flags.writeable = True
+    bad = rollout.shards[-1].old_value.copy()
     bad[-1] += .1
+    bad.flags.writeable = False
+    corrupted = type(rollout)(rollout.banks, (*rollout.shards[:-1], replace(rollout.shards[-1], old_value=bad)))
     with pytest.raises(ContractError, match='parity'):
-        learner.update(rollout)
+        learner.update(corrupted)
     assert learner.steps == 0 and not learner.optimizer.state
     for key, value in weights(learner.network).items():
         np.testing.assert_array_equal(value, before[key])
-    bad[-1] -= .1
     measured = learner.update(rollout)
     assert measured['cuda_parity_peak_allocated_bytes'] == measured['cuda_parity_peak_reserved_bytes'] == 0
     assert measured['cuda_peak_scope'] == 'optimizer update after parity'
@@ -260,8 +264,13 @@ def test_whole_batch_parity_mandatory_cpu_split_before_adam_and_resume_identity(
         np.testing.assert_array_equal(value, weights(restored.network)[key])
     learner.save(tmp_path / 'final-a', 'a' * 64)
     restored.save(tmp_path / 'final-b', 'a' * 64)
-    for key, value in load_arrays(tmp_path / 'final-a' / 'resume.npz', read_json(tmp_path / 'final-a' / 'resume.json')['arrays']).items():
-        np.testing.assert_array_equal(value, load_arrays(tmp_path / 'final-b' / 'resume.npz', read_json(tmp_path / 'final-b' / 'resume.json')['arrays'])[key])
+    from tests.neural_pt_support import snapshot_tensors
+    a, b = (snapshot_tensors(tmp_path/name, read_json(tmp_path/name/'resume.json')['state'])
+        for name in ('final-a', 'final-b'))
+    assert set(a) == set(b)
+    for key in a:
+        np.testing.assert_array_equal(a[key], b[key])
+
 
 
 def test_policy_incremental_reset_history_bound_and_budget(tmp_path, make_input):
@@ -355,7 +364,7 @@ def test_real_coordinator_worker_gru_two_updates_pause_resume_and_owned_bindings
     validate_chain(directory)
     assert read_json(directory / 'numeric' / 'batch-000000' / 'rollout.json')['schema_version'] == 2
     assert read_json(directory / 'updates' / '000002.json')['metrics']['parity']['checks'][-1] == 'learner-split'
-    assert checkpoint_path(directory, 2).joinpath('resume.npz').is_file()
+    assert checkpoint_path(directory, 2).joinpath('resume.pt').is_file()
     # A healthy complete GRU parent is still outside the legacy fixed-data
     # training contract. Supply the actual chain validation evidence to the
     # source scanner and require rejection before any collection is loaded.

@@ -1,4 +1,4 @@
-"""Synchronously verify and establish durable custody of a closed native collection."""
+"""Establish durable custody of a closed native collection."""
 
 from __future__ import annotations
 
@@ -14,10 +14,10 @@ from gf_common.hpo_storage import safe_storage_path
 from gf_training.group_pack_db import (
     DATABASE,
     CatalogConflictError,
+    admit_database,
     catalog_update,
     descriptor_name,
     fsync_directory,
-    validate_database,
 )
 from gf_training.group_pack_resources import OwnedDescriptor, remaining
 from gf_training.group_pack_source import OriginalFile, _stat_key
@@ -78,7 +78,7 @@ def _copy(source: OriginalFile, fd: int, deadline: float) -> None:
             raise OSError("sealed collection copy incomplete")
         _write(fd, data, deadline)
         offset += len(data)
-    source.recheck()
+    source.check_identity()
 
 
 def _sync_staged_files(database_fd: int, descriptor_fd: int) -> None:
@@ -108,10 +108,11 @@ def promote_collection(
     settings: StorageSettings, deadline: float, max_owned_bytes: int,
     mount_root: Path, mount_device: int | None = None, overlap_file_sync: bool = False,
 ) -> PendingDescriptorOwner:
-    """Return the existing pending owner bound to the verified HDD inodes."""
+    """Bind pending custody to synchronized HDD inodes and the writer's seal."""
     if source.mutable or source.identity.st_size != descriptor["database_bytes"] or source.sha256 != descriptor["database_sha256"]:
         raise ValueError("detached collection does not match its original sealed DB")
-    source.recheck()
+    source.check_identity()
+    remaining(deadline)
     if mount_device is None:
         mount_device = mount_root.stat().st_dev
     device = mount_device
@@ -138,25 +139,25 @@ def promote_collection(
             outgoing.callback(desc_file.close)
             _copy(source, db_file.fd, deadline)
             _write(desc_file.fd, raw, deadline)
-            # Both the auditor and the sync worker must observe the same private bytes.
+            # Bind both checks to the exact private files produced by this copy.
             staged_keys = (
                 _stat_key(os.fstat(db_file.fd)),
                 _stat_key(os.fstat(desc_file.fd)),
-            ) if overlap_file_sync else None
+            )
 
             expected = descriptor["database_sha256"]
 
-            def audit_staged() -> OriginalFile:
-                checked = OriginalFile(stage_path / DATABASE, deadline, database_expected_sha256=expected,
+            def admit_staged() -> OriginalFile:
+                checked = OriginalFile(stage_path / DATABASE, deadline, expected_sha256=expected,
                                        max_bytes=source.identity.st_size)
                 pins.callback(checked.close)
                 if (_location(checked.identity) != _location(os.fstat(db_file.fd))
-                        or checked.identity.st_size != source.identity.st_size or checked.hash() != expected):
-                    raise ValueError("staged HDD database SHA-256 differs from sealed original")
+                        or checked.identity.st_size != source.identity.st_size):
+                    raise ValueError("staged HDD database identity or size differs from sealed original")
                 with closing(sqlite3.connect(f"file:/proc/self/fd/{checked.fd}?mode=ro", uri=True)) as db:
                     db.execute("PRAGMA query_only=ON")
                     db.execute("PRAGMA cache_size=-32768")
-                    facts = validate_database(db, deadline=deadline,
+                    facts = admit_database(db, deadline=deadline,
                         max_pack_bytes=settings.max_pack_bytes, max_owned_bytes=max_owned_bytes)
                 if (facts["seal"]["run_id"] != descriptor["run_id"] or facts["seal"]["seal_id"] != descriptor["seal_id"]
                         or facts["index"]["controls"] != descriptor["controls"]
@@ -171,7 +172,7 @@ def promote_collection(
                     remaining(deadline)
                     synced = executor.submit(_sync_staged_files, db_file.fd, desc_file.fd)
                     try:
-                        audit = audit_staged()
+                        admitted = admit_staged()
                     except BaseException as failure:
                         try:
                             synced.result()
@@ -179,20 +180,20 @@ def promote_collection(
                             failure.add_note(f"concurrent staged HDD file sync failed: {sync_failure}")
                         raise
                     synced.result()
-                audit.recheck()
+                admitted.recheck()
             else:
-                audit = audit_staged()
+                admitted = admit_staged()
                 _sync_staged_files(db_file.fd, desc_file.fd)
 
             os.fsync(staged.fd)
             _checked_directory(directory.parent, parent, device)
             _checked_directory(stage_path, staged, device)
             remaining(deadline)
-            if staged_keys is not None and staged_keys != (
+            if staged_keys != (
                 _stat_key(os.fstat(db_file.fd)),
                 _stat_key(os.fstat(desc_file.fd)),
             ):
-                raise ValueError("staged HDD files changed during sync or audit")
+                raise ValueError("staged HDD files changed during sync or admission")
             os.mkdir(directory.name, mode=0o700, dir_fd=parent.fd)
             final = OwnedDescriptor(os.open(directory.name, _DIRECTORY, dir_fd=parent.fd))
             pins.callback(final.close)
@@ -202,13 +203,13 @@ def promote_collection(
             os.fsync(final.fd)
             os.fsync(staged.fd)
 
-            durable = OriginalFile(directory / DATABASE, deadline, database_expected_sha256=expected,
+            durable = OriginalFile(directory / DATABASE, deadline, expected_sha256=expected,
                                    max_bytes=source.identity.st_size)
             outgoing.callback(durable.close)
-            if (_location(durable.identity) != _location(audit.identity)
-                    or durable.identity.st_size != audit.identity.st_size
-                    or durable.identity.st_mtime_ns != audit.identity.st_mtime_ns):
-                raise ValueError("durable database differs from verified HDD inode")
+            if (_location(durable.identity) != _location(admitted.identity)
+                    or durable.identity.st_size != admitted.identity.st_size
+                    or durable.identity.st_mtime_ns != admitted.identity.st_mtime_ns):
+                raise ValueError("durable database differs from admitted HDD inode")
         os.fsync(parent.fd)
         pending = PendingDescriptorOwner(directory, target_path, _location(os.fstat(desc_file.fd)),
                                          raw, descriptor, desc_file.fd, durable)

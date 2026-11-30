@@ -15,6 +15,7 @@ from gf_common.artifacts import ArtifactPhaseAdmission, json_bound
 from gf_common.domain import ContractError, Json, canonical, clone
 from gf_common.hpo import require_owned_record_version
 from gf_common.hpo_update_bytes import ENCODER_BYTES, encode_update
+from gf_models.pt import payload_files
 from gf_training.hpo_lineage import sync_hpo_ancestry
 from gf_training.hpo_update_storage import compressed_updates, update_name
 from gf_training.lineage import checkpoint_path, generation_path, require_hpo_run_owner
@@ -225,7 +226,7 @@ class OwnedRunRegistry:
         if (self.process is not None or type(process) is not HpoOwnedLearningProcess
                 or process.directory.resolve()!=self.directory or process.budget is not self.budget
                 or getattr(process,'_owned_registry',None) is not None):
-            raise ContractError('registry requires SAME actual fresh Wire7 process/Source account')
+            raise ContractError('registry requires SAME actual fresh Wire8 process/Source account')
         self.process=process
         vars(process)['_owned_registry']=self
 
@@ -258,7 +259,7 @@ class OwnedRunRegistry:
         from gf_training.hpo_owned_process import RemoteModelSnapshot
         self.require()
         if type(snapshot) is not RemoteModelSnapshot or self.process is None:
-            raise ContractError('registry commit requires actual completed Wire7 snapshot')
+            raise ContractError('registry commit requires actual completed Wire8 snapshot')
         snapshot.require_process(self.process)
         if self.process.current_snapshot is not snapshot or snapshot.actor_metadata['inference']['model']['model_id']!=self.state['model_id']:
             raise ContractError('registry snapshot model/current process differs')
@@ -428,7 +429,7 @@ class OwnedRunRegistry:
                 if label!=expected_label or binding!=expected: raise ContractError('foreign owned artifact binding')
                 snapshot=self.snapshots[generation]
                 inference=snapshot.inference_manifest
-                files={'inference.json':snapshot.files['inference.json'],**inference['weights']['files']}
+                files={'inference.json':snapshot.files['inference.json'],**payload_files(inference['weights'], 'weights')}
                 entries[label]=(snapshot.actor_capability,binding,[{'path':name,'sha256':sha,
                     'identity':list(_stat_identity((checkpoint_path(self.directory,generation)/name).lstat()))}
                     for name,sha in sorted(files.items())],inference)
@@ -453,7 +454,7 @@ class OwnedRunRegistry:
         if record['inference_sha256']!=attempt.inference_sha256:
             raise ContractError('owned cache acquisition checkpoint differs from committed snapshot')
         policy_sha=digest(asdict(policy))
-        weights=digest({name:sha for name,sha in record['artifact_files'].items() if name.startswith('weights-')})
+        weights=digest({name:sha for name,sha in record['artifact_files'].items() if name == 'weights.pt'})
         binding={'run_id':self.state['run_id'],'token':attempt.token,'generation':attempt.generation,
             'inference_sha256':attempt.inference_sha256,
             'generation_sha256':self._generation_hash(attempt.generation),**cache_owner(attempt.owner_identity),

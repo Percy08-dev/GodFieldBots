@@ -211,4 +211,4 @@ update_compression = "zstd"
 
 [ppo_source]
 training_data = "rust-ppo-training-v1"
-audit = "sealed-pack-sha256-v1"
+audit = "sealed-pack-custody-v2"

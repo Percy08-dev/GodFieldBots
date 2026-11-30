@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import asdict, dataclass
+from math import prod
 from pathlib import Path
 from typing import Any
 
@@ -31,14 +32,19 @@ from gf_common.domain import (
 from gf_common.structured import GENERATOR_V2, INPUT_RECIPE
 from gf_common.structured_layout import LEGACY_LAYOUT, StructuredLayout, layout_for_contract
 from gf_common.structured_tokens import signature
+from gf_models.adam_state import (
+    capture_adam,
+    capture_weights,
+    restore_adam,
+    validate_adam,
+    weight_shapes,
+)
 from gf_models.arrays import MAX_ARRAY_BYTES, sha256
+from gf_models.pt import file_identity, inspect_pt, pt_descriptor, read_pt, read_weights_pt, save_pt
 from gf_models.sharded_arrays import (
     create_output_directory,
-    inspect_bundle,
     preflight_outputs,
-    read_bundle,
     read_json,
-    write_bundle,
     write_owned_json,
 )
 from gf_models.structured_binding import (
@@ -65,7 +71,7 @@ from gf_models.structured_config import (
     parameter_shapes,
     resource_estimate,
 )
-from gf_models.torch_runtime import NUMERICS, restore_weights, runtime_metadata
+from gf_models.torch_runtime import NUMERICS, runtime_metadata
 
 TRANSFORM = "signed-log1p-fp32-v1"
 REWARD_POLICY = "natural-terminal-v1"
@@ -219,12 +225,6 @@ def semantics_v3(model: ModelConfigV3, *, layout: StructuredLayout, action_contr
             "runtime": runtime_metadata()}
 
 
-def _cpu_array(tensor: Any) -> Any:
-    if tensor.numel() * tensor.element_size() > MAX_ARRAY_BYTES:
-        raise ContractError("single tensor exceeds64MiB before CPU copy")
-    return tensor.detach().cpu().numpy().copy()
-
-
 def adam_recipe(learning_rate: float, beta1: float, beta2: float, epsilon: float) -> Json:
     """Closed configurable Adam descriptor, independent of training modules."""
     import math
@@ -282,10 +282,12 @@ def validate_save_context(network: Any, model: ModelConfigV2 | ModelConfigV3 | M
         raise ContractError("save supplied/network runtime binding mismatch")
     resource_estimate(model, actual_binding, layout=layout)
     expected = parameter_shapes(model, layout=layout)
-    if {name: tuple(value.shape) for name, value in network.state_dict().items()} != expected:
-        raise ContractError("network/config tensor identity mismatch")
+    tensors = network.state_dict()
+    if ({name: tuple(value.shape) for name, value in tensors.items()} != expected
+            or list(tensors) != [name for name, _ in network.named_parameters()]):
+        raise ContractError("network/config tensor identity or parameter order mismatch")
     if any(str(value.dtype) != "torch.float32" or value.numel() * value.element_size() > MAX_ARRAY_BYTES
-           for value in network.state_dict().values()):
+           for value in tensors.values()):
         raise ContractError("save requires bounded FP32 network tensors")
     if optimizer is None:
         return None
@@ -352,18 +354,15 @@ def _save_inference(directory: Path, network: Any, model: Any, action_config_has
     context.bind(network, fresh=True)
     integer(shard_bytes, 1, MAX_ARRAY_BYTES)
     producer = producer_identity(code_revision)
-    create_output_directory(directory, "inference.json")
     if network.device.type == "cuda":
         import torch
         torch.cuda.synchronize(network.device)
-    expected = parameter_shapes(model, **context.options)
-    if {name: tuple(value.shape) for name, value in network.state_dict().items()} != expected:
-        raise ContractError("network/config tensor identity mismatch")
-    arrays = {name: _cpu_array(tensor) for name, tensor in network.state_dict().items()}
+    tensors = capture_weights(network)
+    create_output_directory(directory, "inference.json")
     manifest = {"schema_version": context.schema, "kind": "structured-inference", **classification, **context.semantics(model),
                 "model": inference_model(model), "architecture_identity": architecture_identity(model, **context.options),
                 "action_config_hash": action_config_hash, "producer": producer,
-                "weights": write_bundle(directory, "weights", arrays, shard_bytes=shard_bytes)}
+                "weights": save_pt(directory, "weights", tensors)}
     write_owned_json(directory / "inference.json", manifest)
     return manifest
 
@@ -378,6 +377,7 @@ def _inspect_inference(directory: Path, *, expected_digest: str | None = None,
     manifest = read_json(directory / "inference.json", expected_digest=expected_digest,
                          max_owned_bytes=min(model.resources.max_owned_bytes if model is not None else 12 * 1024**3,
                                              binding.managed_budget_bytes if binding is not None else 12 * 1024**3))
+    pt_descriptor(manifest.get("weights"), "weights")
     required = {"schema_version", "kind", "model", "architecture_identity", "action_config_hash", "producer", "weights"} | set(classification) | set(context.semantics(context.default_model()))
     closed(manifest, required)
     context.check({key: manifest[key] for key in classification})
@@ -407,23 +407,26 @@ def _inspect_inference(directory: Path, *, expected_digest: str | None = None,
         raise ContractError("closed active inference binding required")
     active_binding = InferenceBindingV2() if binding is None else binding
     resource_estimate(active, active_binding, **context.options)  # before archive decoding/network allocation.
-    metadata = inspect_bundle(directory, manifest["weights"], max_decoded_bytes=active.resources.max_owned_bytes)
+    metadata = inspect_pt(directory, "weights", manifest["weights"], max_bytes=active.resources.max_owned_bytes)
     expected = parameter_shapes(active, **context.options)
-    if set(metadata) != set(expected) or any(metadata[name]["dtype"] != "float32" or metadata[name]["shape"] != list(shape)
-                                             for name, shape in expected.items()):
-        raise ContractError("weight keys/shape/dtype mismatch before construction")
+    if metadata["tensor_bytes"] != 4 * sum(prod(shape) for shape in expected.values()):
+        raise ContractError("weight tensor storage does not match model")
     return manifest, active
 
 
-def _load_inference(directory: Path, *, _context: _ArtifactContext | None = None, **options: Any) -> tuple[Any, Json]:
+def _load_inference(directory: Path, *, _context: _ArtifactContext | None = None, _durable_only: bool = False,
+                    **options: Any) -> tuple[Any, Json]:
     context = _context or _ArtifactContext(options["action_contract"], options["purpose"], options["synthetic_capacity"])
     manifest, model = _inspect_inference(directory, **options, _context=context)
     binding = options.get("binding") or InferenceBindingV2()
-    arrays = read_bundle(directory, manifest["weights"], max_decoded_bytes=model.resources.max_owned_bytes)
+    maximum = model.resources.max_owned_bytes
+    tensors = (read_pt(directory, 'weights', manifest['weights'], max_bytes=maximum) if _durable_only else
+        read_weights_pt(directory, manifest['weights'], max_bytes=maximum))
+    weight_shapes(tensors, parameter_shapes(model, **context.options))
     from gf_models.structured_network import make_network
     network = make_network(model, 0, binding, **context.options)
     context.bind(network, fresh=True)
-    restore_weights(network, arrays)
+    network.load_state_dict(tensors, strict=True)
     network.eval()
     return network, manifest
 
@@ -454,29 +457,14 @@ def _save_resume(directory: Path, network: Any, optimizer: Any, shuffle: Any, st
     integer(shard_bytes, 1, MAX_ARRAY_BYTES)
     if binding.device != "cpu":
         torch.cuda.synchronize(binding.device)
-    arrays = {"rng.torch_cpu": _cpu_array(torch.get_rng_state())}
-    cuda_states = torch.cuda.get_rng_state_all() if binding.device != "cpu" else []
-    for index, value in enumerate(cuda_states):
-        arrays[f"rng.torch_cuda.{index}"] = _cpu_array(value)
-    presence: Json = {}
-    for name, parameter in network.named_parameters():
-        state = optimizer.state.get(parameter)
-        present = bool(state)
-        presence[name] = {"present": present}
-        if present:
-            integer(int(state["step"].item()), 1, steps)
-            arrays[f"adam.{name}.step"] = np.asarray(int(state["step"].item()), dtype=np.int64)
-            for key in ("exp_avg", "exp_avg_sq"):
-                arrays[f"adam.{name}.{key}"] = _cpu_array(state[key])
+    payload = capture_adam(network, optimizer, shuffle, steps, binding.device)
     manifest = {"schema_version": context.schema, "kind": "structured-resume",
                 **({"action_config_hash": context.action_config_hash} if context.schema >= 4 else {}), **classification, **context.semantics(model), **metadata,
                 "inference_digest": sha256(directory / "inference.json"), "model": asdict(model),
                 "binding": asdict(binding), "resume_identity": resume_identity,
                 "producer": producer_identity(), "optimizer_steps": steps,
-                "optimizer_recipe": recipe,
-                "parameter_states": presence, "cuda_rng_count": len(cuda_states),
-                "shuffle_rng": shuffle.bit_generator.state,
-                "state": write_bundle(directory, "resume", arrays, shard_bytes=shard_bytes)}
+                "optimizer_recipe": recipe, "cuda_rng_count": len(payload["torch_cuda_rng"]),
+                "state": save_pt(directory, "resume", payload)}
     write_owned_json(directory / "resume.json", manifest)
     return manifest
 
@@ -492,8 +480,9 @@ def _validate_resume_header(manifest: Json, model: Any, resume_identity: str, *,
     producer_revision = manifest["producer"]["code_revision"]
     if producer_revision is not None and (not isinstance(producer_revision, str) or re.fullmatch(r"[0-9a-f]{40}", producer_revision) is None):
         raise ContractError("invalid resume producer revision")
+    pt_descriptor(manifest.get("state"), "resume", max_bytes=model.resources.max_owned_bytes)
     keys = {"schema_version", "kind", "inference_digest", "model", "binding", "resume_identity", "producer",
-            "optimizer_steps", "optimizer_recipe", "parameter_states", "cuda_rng_count", "shuffle_rng", "state"} | ({"action_config_hash"} if context.schema >= 4 else set()) | set(classification) | set(context.semantics(model)) | set(metadata)
+            "optimizer_steps", "optimizer_recipe", "cuda_rng_count", "state"} | ({"action_config_hash"} if context.schema >= 4 else set()) | set(classification) | set(context.semantics(model)) | set(metadata)
     closed(manifest, keys)
     if context.schema >= 4 and manifest["action_config_hash"] != context.action_config_hash:
         raise ContractError("resume4 action-config binding mismatch")
@@ -554,8 +543,9 @@ def _read_resume(directory: Path, model: Any, binding: InferenceBindingV2,
                 _optimizer_recipe: Json | None = None, _resume_metadata: Json | None = None,
                 expected_resume_sha256: str | None = None) -> tuple[Json, dict[str, Any]]:
     context = _context or _ArtifactContext(action_contract, purpose, synthetic_capacity)
-    manifest = read_json(directory / "resume.json",
-                         expected_digest=expected_resume_sha256,
+    control = directory / "resume.json"
+    before = file_identity(control.lstat())
+    manifest = read_json(control, expected_digest=expected_resume_sha256,
                          max_owned_bytes=min(model.resources.max_owned_bytes, binding.managed_budget_bytes))
     _validate_resume_header(manifest,model,resume_identity,context=context,
         _optimizer_recipe=_optimizer_recipe,_resume_metadata=_resume_metadata)
@@ -564,90 +554,12 @@ def _read_resume(directory: Path, model: Any, binding: InferenceBindingV2,
     count=_validate_resume_manifest(manifest,model,binding,resume_identity,context=context,
         expected_inference_digest=sha256(directory/'inference.json'),
         _optimizer_recipe=_optimizer_recipe,_resume_metadata=_resume_metadata)
-    descriptors = inspect_bundle(directory, manifest["state"], max_decoded_bytes=model.resources.max_owned_bytes)
-    expected: Json = {"rng.torch_cpu": ("uint8", None)}
-    expected.update({f"rng.torch_cuda.{index}": ("uint8", None) for index in range(count)})
-    parameters = parameter_shapes(model, **context.options)
-    if not isinstance(manifest["parameter_states"], dict) or set(manifest["parameter_states"]) != set(parameters):
-        raise ContractError("resume stable parameter ownership mismatch")
-    for name, parameter in parameters.items():
-        state = closed(manifest["parameter_states"][name], {"present"})
-        if type(state["present"]) is not bool:
-            raise ContractError("optimizer presence must be boolean")
-        if state["present"]:
-            expected[f"adam.{name}.step"] = ("int64", [])
-            for key in ("exp_avg", "exp_avg_sq"):
-                expected[f"adam.{name}.{key}"] = ("float32", list(parameter))
-    if set(expected) != set(descriptors):
-        raise ContractError("resume tensor presence mismatch")
-    for key, (dtype, shape) in expected.items():
-        if descriptors[key]["dtype"] != dtype or (shape is not None and descriptors[key]["shape"] != shape):
-            raise ContractError("resume tensor dtype/shape mismatch")
-    arrays = read_bundle(directory, manifest["state"], max_decoded_bytes=model.resources.max_owned_bytes)
-    _validate_resume_arrays(manifest, arrays, model, binding, context=context)
-    return manifest, arrays
-
-
-def _validate_resume_arrays(manifest: Json, arrays: Any, model: Any, binding: Any, *, context: Any) -> None:
-    """Validate decoded state without I/O or publishing global RNG."""
-    import torch
-
-    from gf_models.sharded_arrays import validate_bundle_metadata
-    integer(manifest['optimizer_steps'], 0, 2**31-1)
-    count = integer(manifest['cuda_rng_count'], 0, 1024)
-    if count != (torch.cuda.device_count() if binding.device != 'cpu' else 0):
-        raise ContractError('resume CUDA RNG ownership mismatch')
-    parameters = parameter_shapes(model, **context.options)
-    descriptors = validate_bundle_metadata(manifest['state'], max_decoded_bytes=model.resources.max_owned_bytes)
-    expected: Json = {'rng.torch_cpu': ('uint8', None)}
-    expected.update({f'rng.torch_cuda.{index}': ('uint8', None) for index in range(count)})
-    if type(manifest['parameter_states']) is not dict or set(manifest['parameter_states']) != set(parameters):
-        raise ContractError('resume stable parameter ownership mismatch')
-    for name, parameter_shape in parameters.items():
-        state = closed(manifest['parameter_states'][name], {'present'})
-        if type(state['present']) is not bool: raise ContractError('optimizer presence must be boolean')
-        if state['present']:
-            expected[f'adam.{name}.step'] = ('int64', [])
-            expected.update({f'adam.{name}.{key}': ('float32', list(parameter_shape)) for key in ('exp_avg','exp_avg_sq')})
-    if set(arrays) != set(expected) or set(descriptors) != set(expected):
-        raise ContractError('resume tensor presence mismatch')
-    for name, (dtype, shape) in expected.items():
-        array=arrays[name]
-        if (str(array.dtype) != dtype or shape is not None and list(array.shape) != shape
-                or descriptors[name]['dtype'] != dtype or list(array.shape) != descriptors[name]['shape']
-                or not np.isfinite(array).all()):
-            raise ContractError('resume tensor dtype/shape/finite mismatch')
-    # Every second moment is a variance, not merely a finite-shaped tensor.
-    # Reject rehashed negative values before model staging/RNG publication.
-    for name in parameters:
-        if manifest["parameter_states"][name]["present"] and np.any(arrays[f"adam.{name}.exp_avg_sq"] < 0):
-            raise ContractError("negative Adam variance in resume state")
-    # Validate all RNG/Adam data into temporary owners before publishing state.
-    probe = torch.Generator(device="cpu")
-    try:
-        probe.set_state(torch.from_numpy(arrays["rng.torch_cpu"].copy()))
-    except RuntimeError as exc:
-        raise ContractError("invalid CPU RNG payload") from exc
-    cuda_rng = []
-    for index in range(count):
-        cuda_state = torch.from_numpy(arrays[f"rng.torch_cuda.{index}"].copy())
-        torch.Generator(device=f"cuda:{index}").set_state(cuda_state)
-        cuda_rng.append(cuda_state)
-    shuffle_state = closed(manifest["shuffle_rng"], {"bit_generator", "state", "has_uint32", "uinteger"})
-    nested_state = closed(shuffle_state["state"], {"state", "inc"})
-    if shuffle_state["bit_generator"] != "PCG64":
-        raise ContractError("unsupported shuffle RNG")
-    integer(nested_state["state"], 0, 2**128 - 1)
-    integer(nested_state["inc"], 1, 2**128 - 1)
-    integer(shuffle_state["has_uint32"], 0, 1)
-    integer(shuffle_state["uinteger"], 0, 2**32 - 1)
-    if nested_state["inc"] % 2 != 1:
-        raise ContractError("invalid PCG64 stream increment")
-    probe_shuffle = np.random.Generator(np.random.PCG64(0))
-    probe_shuffle.bit_generator.state = shuffle_state
-    for name in parameters:
-        if manifest["parameter_states"][name]["present"]:
-            integer(int(arrays[f"adam.{name}.step"]), 1, manifest["optimizer_steps"])
+    payload = read_pt(directory, "resume", manifest["state"], max_bytes=model.resources.max_owned_bytes)
+    validate_adam(payload, parameter_shapes(model, **context.options), steps=manifest["optimizer_steps"],
+        cuda_count=count, options={key: value for key, value in manifest["optimizer_recipe"].items() if key != "name"})
+    if file_identity(control.lstat()) != before:
+        raise ContractError('resume control changed during acquisition')
+    return manifest, payload
 
 
 def _restore_resume(directory: Path, network: Any, optimizer: Any, shuffle: Any,
@@ -670,29 +582,9 @@ def _restore_resume(directory: Path, network: Any, optimizer: Any, shuffle: Any,
 
 
 def _apply_resume_state(network: Any, optimizer: Any, shuffle: Any, model: Any, binding: Any,
-                        manifest: Json, arrays: Any, *, context: Any) -> int:
-    """Original named Adam math; all temporary allocations precede RNG publication."""
-    import torch
+                        manifest: Json, payload: Json, *, context: Any) -> int:
     context.bind(network, fresh=True)
-    parameters = dict(network.named_parameters())
-    count = manifest["cuda_rng_count"]
-    states = {}
-    for name, parameter in parameters.items():
-        if manifest["parameter_states"][name]["present"]:
-            step = int(arrays[f"adam.{name}.step"])
-            integer(step, 1, manifest["optimizer_steps"])
-            states[parameter] = {"step": torch.tensor(float(step), dtype=torch.float32),
-                                 **{key: torch.from_numpy(arrays[f"adam.{name}.{key}"].copy()).to(binding.device)
-                                    for key in ("exp_avg", "exp_avg_sq")}}
-    optimizer.state.clear()
-    optimizer.state.update(states)
-    cpu_rng = torch.from_numpy(arrays['rng.torch_cpu'].copy())
-    cuda_rng = [torch.from_numpy(arrays[f'rng.torch_cuda.{index}'].copy()) for index in range(count)]
-    shuffle.bit_generator.state = manifest['shuffle_rng']
-    torch.set_rng_state(cpu_rng)
-    if count:
-        torch.cuda.set_rng_state_all(cuda_rng)
-    return int(manifest["optimizer_steps"])
+    return restore_adam(network, optimizer, shuffle, payload, binding.device, steps=manifest["optimizer_steps"])
 
 
 # Legacy entry points retain their exact signatures and closed schema3 context.
@@ -885,8 +777,8 @@ def inspect_game_inference_v4(directory: Path, *, expected_digest: str, model: M
 
 def load_game_inference_v4(directory: Path, *, expected_digest: str, model: ModelConfigV4,
                             binding: InferenceBindingV2, action_config_hash: str,
-                            action_contract: CardInstanceContract, rules: CardInstanceRules) -> tuple[Any, Json]:
+                            action_contract: CardInstanceContract, rules: CardInstanceRules, _durable_only: bool = False) -> tuple[Any, Json]:
     _hash(expected_digest)
     return _load_inference(directory, expected_digest=expected_digest, model=model, binding=binding,
         action_config_hash=action_config_hash, action_contract=action_contract, purpose="qualified_game", synthetic_capacity=False,
-        _context=_game_context_v4(action_contract, rules, action_config_hash))
+        _context=_game_context_v4(action_contract, rules, action_config_hash), _durable_only=_durable_only)

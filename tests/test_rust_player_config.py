@@ -28,7 +28,7 @@ ROOT = Path(__file__).parents[1]
 BASE = ROOT / "configs/experiments/mlp-shared-inference-base.toml"
 NORMAL_BASE = ROOT / "configs/experiments/mlp-shared-inference-scaling-base.toml"
 RUN_ID = "00000000-0000-0000-0000-000000000017"
-PPO_SOURCE = {"training_data": "rust-ppo-training-v1", "audit": "sealed-pack-sha256-v1"}
+PPO_SOURCE = {"training_data": "rust-ppo-training-v1", "audit": "sealed-pack-custody-v2"}
 
 
 def runtime(**changes):

@@ -11,13 +11,12 @@ from gf_common.card_instance import ActionConfigV3
 from gf_common.card_instance_rules import CardInstanceRules
 from gf_common.domain import ContractError, Json, canonical, closed, digest, integer
 from gf_models.arrays import MAX_ARRAY_BYTES, sha256
+from gf_models.pt import payload_files
 from gf_models.structured_artifacts import (
     _game_context_v4,
     _read_resume,
-    _restore_resume,
     _save_resume,
     adam_recipe,
-    inspect_game_inference_v4,
     load_game_inference_v4,
     save_game_inference_v4,
     validate_save_context,
@@ -44,23 +43,18 @@ def checked_phase_limits(value: Json | None = None) -> Json:
 
 def save_estimate(model: ModelConfigV4, *, shard_bytes: int = MAX_ARRAY_BYTES,
                   cuda_devices: int = 1) -> Json:
-    """Conservative additional CPU snapshot/codec/sealed-inspection envelope.
-
-    Full Adam moments are admitted even at G0. SealedScan's largest scratch is
-    32*archive +3*decoded. ZIP/header overhead and named metadata are separately
-    reserved; learner/network residency is not charged to this phase twice.
-    """
+    """CPU tensor exports plus the bounded, separate serialization metadata."""
     from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT
     integer(shard_bytes,1,MAX_ARRAY_BYTES)
     integer(cuda_devices,0,1024)
     shapes=parameter_shapes(model,layout=CORRECTED_CARD_INSTANCE_LAYOUT)
     weights=4*sum(math.prod(shape) for shape in shapes.values())
-    state=2*weights+8*len(shapes)+(cuda_devices+1)*65536
-    metadata=65536*(len(shapes)+cuda_devices+8)
-    largest=min(shard_bytes,max(weights,state))+4096*(len(shapes)+cuda_devices+8)
-    additional=max(weights,state)+35*largest+metadata
-    return {'recipe':'hpo-save-envelope-v1','weights_bytes':weights,'resume_bytes':state,
+    state=2*weights+4*len(shapes)+(cuda_devices+1)*65536
+    metadata=4096*(len(shapes)+cuda_devices+8)
+    additional=weights+state+metadata
+    return {'recipe':'hpo-save-envelope-pt-v1','weights_bytes':weights,'resume_bytes':state,
         'metadata_bytes':metadata,'additional_bytes':additional}
+
 
 
 def _recipe_options(training: HPOTrainingConfig) -> dict[str, Any]:
@@ -104,7 +98,7 @@ def save_learner(learner: HpoLearner, directory: Path, *, code_revision: str | N
         _context=learner._context, **options)
     return {"inference_digest": sha256(directory / "inference.json"),
         "resume_digest": sha256(directory / "resume.json"),
-        "files": {**manifest["weights"]["files"], **resume["state"]["files"],
+        "files": {**payload_files(manifest["weights"], "weights"), **payload_files(resume["state"], "resume"),
             "inference.json": sha256(directory / "inference.json"), "resume.json": sha256(directory / "resume.json")}}
 
 
@@ -126,19 +120,18 @@ def restore_learner(learner: HpoLearner, directory: Path) -> None:
     inference_options: dict[str, Any] = {"model": learner.model, "binding": learner.binding,
         "action_config_hash": learner.action_config_hash, "action_contract": learner.action_contract,
         "rules": learner._context.rules, "expected_digest": sha256(directory / "inference.json")}
-    inspect_game_inference_v4(directory, **inference_options)
-    _read_resume(directory, learner.model, learner.binding, learner.resume_identity,
+    from gf_models.structured_artifacts import _apply_resume_state
+    manifest, payload = _read_resume(directory, learner.model, learner.binding, learner.resume_identity,
         action_contract=learner.action_contract, purpose="qualified_game", synthetic_capacity=False,
         _context=learner._context, **options)
-    network, _ = load_game_inference_v4(directory, **inference_options)
+    network, _ = load_game_inference_v4(directory, _durable_only=True, **inference_options)
     optimizer = learner._optimizer(network)
     # Shuffle is staged as well; _restore_resume publishes global RNG only after
     # every array and all temporary Adam state has passed validation/allocation.
     import numpy as np
     shuffle = np.random.Generator(np.random.PCG64(0))
-    steps = _restore_resume(directory, network, optimizer, shuffle, learner.model, learner.binding,
-        learner.resume_identity, action_contract=learner.action_contract, purpose="qualified_game", synthetic_capacity=False,
-        _context=learner._context, **options)
+    steps = _apply_resume_state(network, optimizer, shuffle, learner.model, learner.binding,
+        manifest, payload, context=learner._context)
     learner.network, learner.optimizer, learner.shuffle, learner.steps = network, optimizer, shuffle, steps
 
 
@@ -146,12 +139,10 @@ def _restore_owned_learner(learner: HpoLearner, *, inference: Any, resume: Any,
                           actor_metadata: Json | None, resume_manifest: Json, generation: int,
                           budget: Any, actions: ActionConfigV3, local_snapshot: Any = None,
                           restored_policy: Any = None) -> None:
-    """Actual owned receiver, with explicit local snapshot or historical Wire7."""
+    """Actual owned receiver, with explicit local snapshot or Wire8."""
     from gf_models.hpo_owned_inference import load_owned_inference
-    from gf_models.sharded_arrays import validate_bundle_metadata
     from gf_models.structured_artifacts import (
         _apply_resume_state,
-        _validate_resume_arrays,
         _validate_resume_manifest,
     )
     from gf_training.hpo_numeric import HpoLearner
@@ -194,9 +185,7 @@ def _restore_owned_learner(learner: HpoLearner, *, inference: Any, resume: Any,
     context=learner._context
     _validate_resume_manifest(resume_manifest,learner.model,learner.binding,learner.resume_identity,
         context=context,expected_inference_digest=inference_digest,**options)
-    arrays={name:resume.array(name) for name in resume.names}
-    validate_bundle_metadata(resume_manifest['state'],max_decoded_bytes=learner.model.resources.max_owned_bytes)
-    _validate_resume_arrays(resume_manifest,arrays,learner.model,learner.binding,context=context)
+
     tensors=[*learner.network.parameters(),*learner.network.buffers()]
     existing=sum(value.numel()*value.element_size() for value in tensors)
     staged=resource_estimate(learner.model,learner.binding,suffix_decisions=learner.training.tbptt_length,**learner._options)['total_bytes']
@@ -212,7 +201,7 @@ def _restore_owned_learner(learner: HpoLearner, *, inference: Any, resume: Any,
     optimizer=learner._optimizer(network)
     import numpy as np
     shuffle=np.random.Generator(np.random.PCG64(0))
-    steps=_apply_resume_state(network,optimizer,shuffle,learner.model,learner.binding,resume_manifest,arrays,context=context)
+    steps=_apply_resume_state(network,optimizer,shuffle,learner.model,learner.binding,resume_manifest,resume,context=context)
     learner.network,learner.optimizer,learner.shuffle,learner.steps=network,optimizer,shuffle,steps
     learner._owned_generation=generation
     learner._owned_source_budget=budget

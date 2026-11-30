@@ -1,4 +1,4 @@
-"""Explicit opaque-NPZ metadata fixtures; never numerical/source verification."""
+"""Explicit opaque PT inventory fixtures for structural Rust controls."""
 from dataclasses import asdict
 
 from gf_cli.config import ExperimentConfig, RunConfigV2
@@ -15,7 +15,7 @@ from gf_common.structured import GENERATOR_V2, INPUT_RECIPE, ActionConfigV2
 from gf_common.structured_tokens import signature
 from gf_models.arrays import atomic_json, sha256
 from gf_models.config import PPOTrainingConfig
-from gf_models.sharded_arrays import plan_bundle
+from gf_models.pt import FORMAT, payload_files
 from gf_models.structured_binding import ConfiguredNeuralModelV2, input_binding
 from gf_models.structured_config import InferenceBindingV2, architecture_identity, parameter_shapes
 from gf_models.structured_sealed import ADAM, NUMERICS
@@ -43,31 +43,28 @@ def metadata_parent(root, model):
     execution = {key: {'binding': asdict(binding), 'cuda_visible_devices': ''} for key in ('learner', 'inference')}
     identity = {'recorded': 'metadata-only-component'}
     resume = resume_identity(digest(config), identity, execution, classification)
-    def opaque_bundle(prefix, descriptors):
-        manifest = plan_bundle(prefix, descriptors)
-        for shard in manifest['shards']:
-            path = artifact / shard['file']
-            path.write_bytes(b'EXPLICIT OPAQUE NPZ; NOT A NUMERICAL ARTIFACT')
-            shard['metadata']['sha256'] = sha256(path)
-            atomic_json(path.with_suffix('.json'), shard['metadata'])
-            manifest['files'][path.name] = sha256(path)
-            manifest['files'][path.with_suffix('.json').name] = sha256(path.with_suffix('.json'))
-        return manifest
-    weights = opaque_bundle('weights', {name: {'dtype': 'float32', 'shape': list(shape),
-        'bytes': int(np.prod(shape, dtype=object)) * 4} for name, shape in parameter_shapes(model).items()})
+    def opaque_payload(prefix, tensor_bytes):
+        path = artifact / f'{prefix}.pt'
+        with path.open('wb') as stream:
+            stream.write(b'OPAQUE PT INVENTORY TEST')
+            stream.truncate(tensor_bytes + 512)
+        return {'format': FORMAT, 'file': path.name, 'size': path.stat().st_size,
+            'tensor_bytes': tensor_bytes, 'sha256': sha256(path)}
+    weights = opaque_payload('weights', 4 * sum(int(np.prod(shape, dtype=object))
+        for shape in parameter_shapes(model).values()))
     producer = {'source_digest': 'a' * 64, 'code_revision': None}
     inference = {'schema_version': 3, 'kind': 'structured-inference', 'model': asdict(model),
         'architecture_identity': architecture_identity(model), 'action_config_hash': digest(asdict(actions)),
         'producer': producer, 'weights': weights, **semantic, **classification}
     atomic_json(artifact / 'inference.json', inference)
-    state_bundle = opaque_bundle('resume', {'rng.torch_cpu': {'dtype': 'uint8', 'shape': [8], 'bytes': 8}})
+    state_bundle = opaque_payload('resume', 8)
     rng = np.random.Generator(np.random.PCG64(17))
     saved = {'schema_version': 3, 'kind': 'structured-resume', 'inference_digest': sha256(artifact / 'inference.json'),
         'model': asdict(model), 'binding': asdict(binding), 'resume_identity': resume, 'producer': producer,
-        'optimizer_steps': 0, 'optimizer_recipe': ADAM, 'parameter_states': {name: {'present': False} for name in parameter_shapes(model)},
-        'cuda_rng_count': 0, 'shuffle_rng': rng.bit_generator.state, 'state': state_bundle, **semantic, **classification}
+        'optimizer_steps': 0, 'optimizer_recipe': ADAM,
+        'cuda_rng_count': 0, 'state': state_bundle, **semantic, **classification}
     atomic_json(artifact / 'resume.json', saved)
-    files = {**weights['files'], **state_bundle['files'], 'inference.json': sha256(artifact / 'inference.json'),
+    files = {**payload_files(weights, 'weights'), **payload_files(state_bundle, 'resume'), 'inference.json': sha256(artifact / 'inference.json'),
              'resume.json': sha256(artifact / 'resume.json')}
     record = {'schema_version': 2, 'run_id': 'opaque-component', 'generation': 0, 'parent_sha256': None,
         'model_id': model.model_id, 'model_version': '2', 'input_recipe': INPUT_RECIPE,

@@ -249,18 +249,19 @@ class StructuredLearningProcess(LearningProcess):
         output = Path(request['restore'] or request['output']) if command == 'initialize' else Path(request['output'])
         scan = SealedScan(max_owned_bytes=min(self.model.resources.max_owned_bytes,self.identity['phase_limits']['save_budget_bytes'])
             if self.hpo_training is not None else self.model.resources.max_owned_bytes, deadline=deadline)
+        # The numerical child owns the save receipt or the restore acquisition.
         if self.hpo_training is not None:
             from gf_models.structured_artifacts import adam_recipe
             from gf_models.structured_sealed import inspect_retained_game_artifact_v4
             recipe = self.hpo_training
             assert self.actions is not None
             artifact = inspect_retained_game_artifact_v4(output, expected_inference_digest=reply['artifact']['inference_digest'],
-                actions=self.actions, rules=card_instance_rules(), scan=scan, training_recipe=asdict(recipe),
+                actions=self.actions, rules=card_instance_rules(), scan=scan, _verify_hashes=False, training_recipe=asdict(recipe),
                 optimizer_recipe=adam_recipe(recipe.adam_learning_rate, recipe.adam_beta1, recipe.adam_beta2, recipe.adam_epsilon))
         else:
-            artifact = (inspect_retained_game_artifact_v3(output, expected_inference_digest=reply['artifact']['inference_digest'], actions=self.actions, rules=card_instance_rules(), scan=scan) if self.actions is not None else
+            artifact = (inspect_retained_game_artifact_v3(output, expected_inference_digest=reply['artifact']['inference_digest'], actions=self.actions, rules=card_instance_rules(), scan=scan, _verify_hashes=False) if self.actions is not None else
                 inspect_retained_artifact(output, expected_inference_digest=reply['artifact']['inference_digest'],
-                action_contract=self.action_contract, purpose='component', synthetic_capacity=False, scan=scan))
+                action_contract=self.action_contract, purpose='component', synthetic_capacity=False, scan=scan, _verify_hashes=False))
         if artifact.resume is None:
             raise ContractError('wire3 requires retained resume metadata')
         from gf_models.structured_binding import inference_model

@@ -19,6 +19,7 @@ from gf_models.torch_runtime import hardware
 from gf_training.hpo_config import HPOTrainingConfig, effective_settings
 from gf_training.hpo_numeric import HpoLearner
 from gf_training.lineage import checkpoint_path, generation_path
+from tests.neural_pt_support import write_rollout_arrays
 from tests.test_card_instance_baseline_runtime import receipt
 from tests.test_card_instance_learning import ACTIONS, LAYOUT, RULES
 from tests.test_hpo_network import small_model4
@@ -128,7 +129,7 @@ def advanced_hpo_chain(directory: Path, *, updates=2, budget=6, complete=True):
     """Actual learner saves with skeletal numeric facts, deliberately no originals."""
     import copy
 
-    from gf_models.sharded_arrays import read_json, write_bundle
+    from gf_models.sharded_arrays import read_json
     from gf_models.structured_binding import policy_label_game_v4, safe_options_game_v4
     from gf_models.structured_config import architecture_identity
     from tests.test_hpo_numeric import rollout_for
@@ -175,7 +176,7 @@ def advanced_hpo_chain(directory: Path, *, updates=2, budget=6, complete=True):
                 actions=ACTIONS, rules=RULES)}
         # Typed bundle bytes are real; full token/raw-array correspondence is
         # intentionally absent and only a real original Source may qualify it.
-        data = write_bundle(numeric, "rollout", {"controlled": np.asarray(indices, dtype=np.int64)})
+        data = write_rollout_arrays(numeric, {"controlled": np.asarray(indices, dtype=np.int64)})
         episodes = [{"actor": 1, "episode": f"episode-{index}", "frames": [{}] * count,
             "selections": [{}] * count, "end_kind": "natural", "outcome": "draw", "reason": None,
             "has_targets": bool(count), **classification} for index, count in enumerate(selection["episode_counts"])]
@@ -200,7 +201,7 @@ def advanced_hpo_chain(directory: Path, *, updates=2, budget=6, complete=True):
             "metrics": metrics, "planned_games": 8, "actual_games": 8, "health": {},
             "policy_bindings": policies, "learner_seats": {f"episode-{index}": 1 for index in range(8)},
             "collection_seconds": .1, "update_seconds": .2, "model_id": "mlp", "model_version": "4",
-            "input_recipe": LAYOUT.input_recipe, "numeric_files": {"rollout.json": numeric_sha, **data["files"]},
+            "input_recipe": LAYOUT.input_recipe, "numeric_files": {"rollout.json": numeric_sha, "rollout.pt": data["sha256"]},
             "hpo_spec_sha256": state["hpo_spec_sha256"], **classification}
         atomic_json(directory / "updates" / f"{generation:06}.json", update)
         state["used_decisions"] += used
@@ -264,7 +265,7 @@ def prune_fixture_files(directory: Path, generation: int, *, inference=True):
     registry = read_json(directory / "artifact-registry.json")
     files = registry["generations"][str(generation)]["files"]
     for name, entry in files.items():
-        if not inference and (name == "inference.json" or name.startswith("weights-")):
+        if not inference and name in {"inference.json", "weights.pt"}:
             continue
         path = checkpoint_path(directory, generation) / name
         identity = list(_stat_identity(path.stat()))

@@ -1,4 +1,4 @@
-"""Wire7 clean numerical child. Update data arrives only through owned FDs."""
+"""Wire8 clean numerical child. Update data arrives only through owned FDs."""
 from __future__ import annotations
 
 import json
@@ -117,7 +117,7 @@ def _receive_numeric(channel: RamBankChannel, request: Json, learner: Any,
                 or digest({'generation': generation, 'metadata': metadata}) != request['batch_identity']
                 or canonical(metadata.get('training_recipe')) != canonical(asdict(learner.training))
                 or metadata.get('policy_version') != request['policy_version']):
-            raise ContractError('Wire7 batch metadata/model snapshot mismatch')
+            raise ContractError('Wire8 batch metadata/model snapshot mismatch')
         deliveries = []
         total = 0
         for index in range(integer(request['bank_count'], 1, 65536)):
@@ -128,14 +128,14 @@ def _receive_numeric(channel: RamBankChannel, request: Json, learner: Any,
             deliveries.append(delivery)
         banks = ReadonlyRamBankSet(tuple(delivery.bank for delivery in deliveries))
         if banks.admitted_bytes + banks.size + control.admitted_bytes > numeric_limit:
-            raise ContractError("Wire7 aggregate numeric/descriptor/control admission exceeded")
+            raise ContractError("Wire8 aggregate numeric/descriptor/control admission exceeded")
         _validate_owned_layout(metadata, banks, model=learner.model, actions=actions)
         batch = OwnedNumericBatch(_TOKEN, banks, metadata, model=learner.model, training=learner.training,
             context=_RolloutContext(actions, learner._context.rules),
             budget=budget, generation=generation)
         batch.resident_bytes += control.admitted_bytes
         batch._numeric_limit = numeric_limit
-        batch._state = 'PERSISTED'  # only actual bound Wire7 sender can enter this receiver
+        batch._state = 'PERSISTED'  # only actual bound Wire8 sender can enter this receiver
         return batch, deliveries, control
     except BaseException as error:
         try:
@@ -173,22 +173,22 @@ def _send_snapshot_admitted(channel: RamBankChannel, snapshot: Any, *, request: 
         'hardware':hardware(learner.binding.device),'timings':dict(snapshot.timings),
         'optimizer_steps': snapshot.optimizer_steps, 'generation': snapshot.generation,
         'snapshot_identity': snapshot.identity, 'metrics': metrics,
-        'inference_banks': len(snapshot.inference.banks), 'resume_banks': len(snapshot.resume.banks)}
+        'inference_banks': len(snapshot.inference.banks), 'resume_manifest': json.loads(ack._resume_manifest),
+        'file_identities': ack.file_identities}
     if snapshot.resident_bytes+extra_bytes+35*json_bound(control)+65536>snapshot._save_budget_limit:
         raise ContractError('owned save control transfer envelope exceeded')
     bank = _control_bank(control, budget)
-    print(canonical({'protocol_version': 7, 'kind': 'SNAPSHOT_READY', 'transaction': transaction,
+    print(canonical({'protocol_version': 8, 'kind': 'SNAPSHOT_READY', 'transaction': transaction,
         'identity': identity, 'generation': snapshot.generation, 'snapshot_identity': snapshot.identity}), flush=True)
     leases = [channel.send(bank, purpose='save', generation=snapshot.generation, identity=snapshot.identity+':metadata')]
-    for kind, banks in (('inference', snapshot.inference), ('resume', snapshot.resume)):
-        for index, backing in enumerate(banks.banks):
-            leases.append(channel.send(backing, purpose='save', generation=snapshot.generation,
-                identity=snapshot.identity+f':{kind}:{index}'))
+    for index, backing in enumerate(snapshot.inference.banks):
+        leases.append(channel.send(backing, purpose='save', generation=snapshot.generation,
+            identity=snapshot.identity+f':inference:{index}'))
     for lease in leases:
         channel.accept_completion(lease)
     bank.close()
     snapshot.close()
-    print(canonical({'protocol_version': 7, 'kind': 'SAVED', 'transaction': transaction,
+    print(canonical({'protocol_version': 8, 'kind': 'SAVED', 'transaction': transaction,
         'identity': identity, 'generation': snapshot.generation, 'optimizer_steps': learner.steps,
         'snapshot_identity': snapshot.identity, 'files_sha256': digest(ack.files)}), flush=True)
 
@@ -224,9 +224,23 @@ def _restore_initial(channel: RamBankChannel, request: Json, learner: Any, budge
                     budget=budget,max_bytes=_remaining_snapshot_bytes(identity['phase_limits']['save_budget_bytes'],total))
                 deliveries.append(delivery); banks.append(delivery.bank); total+=delivery.bank.size+delivery.bank.admitted_bytes
             banksets.append(ReadonlyRamBankSet(tuple(banks)))
+        from gf_models.pt import pt_descriptor, read_pt_stream
         from gf_training.hpo_artifacts import _restore_owned_learner
-        _restore_owned_learner(learner,inference=banksets[0],resume=banksets[1],actor_metadata=facts['actor_metadata'],
-            resume_manifest=facts['resume_manifest'],generation=generation,budget=budget,actions=actions)
+        descriptor = pt_descriptor(facts['resume_manifest']['state'], 'resume',
+            max_bytes=identity['phase_limits']['save_budget_bytes'])
+        resume_bank, = banksets[1].banks
+        if (resume_bank.size != descriptor['size'] or resume_bank.descriptors[0].name != 'resume.pt'
+                or resume_bank.descriptors[0].dtype != '|u1' or resume_bank.descriptors[0].shape != (descriptor['size'],)
+                or descriptor['sha256'] != facts['files']['resume.pt']):
+            raise ContractError('restored sealed resume PT differs from declared checkpoint')
+        decoded_bound = descriptor['tensor_bytes'] + 8 * (descriptor['size'] - descriptor['tensor_bytes'])
+        if total + decoded_bound + descriptor['tensor_bytes'] > identity['phase_limits']['save_budget_bytes']:
+            raise ContractError('restored PT tensors and live Adam state exceed phase budget')
+        with budget.reserve(decoded_bound), open(f'/proc/self/fd/{resume_bank.fileno()}', 'rb') as source:
+            payload = read_pt_stream(source, descriptor)
+            _restore_owned_learner(learner,inference=banksets[0],resume=payload,actor_metadata=facts['actor_metadata'],
+                resume_manifest=facts['resume_manifest'],generation=generation,budget=budget,actions=actions)
+            del payload
         if learner.steps!=request['optimizer_steps']: raise ContractError('restored optimizer steps mismatch')
         learner.synchronize()
         for delivery in deliveries: delivery.complete(learner.synchronize)
@@ -234,7 +248,7 @@ def _restore_initial(channel: RamBankChannel, request: Json, learner: Any, budge
         snapshot_identity=facts['snapshot_identity']
         control.close()
         from gf_models.torch_runtime import hardware
-        print(canonical({'protocol_version':7,'kind':'RESTORED','identity':identity,'transaction':request['transaction'],
+        print(canonical({'protocol_version':8,'kind':'RESTORED','identity':identity,'transaction':request['transaction'],
             'generation':generation,'optimizer_steps':learner.steps,'snapshot_identity':snapshot_identity,
             'files_sha256':files_sha,'hardware':hardware(learner.binding.device)}),flush=True)
         return snapshot_identity
@@ -272,8 +286,8 @@ def main() -> None:
     restoring=initial.get('command')=='restore_owned'
     closed(initial, {'protocol_version','command','identity','model','seed','transaction'} |
         ({'generation','optimizer_steps','snapshot_identity','inference_banks','resume_banks'} if restoring else {'output'}))
-    if type(initial['protocol_version']) is not int or initial['protocol_version'] != 7 or initial['command'] not in ('initialize_owned','restore_owned'):
-        raise ContractError('Wire7 initialize required')
+    if type(initial['protocol_version']) is not int or initial['protocol_version'] != 8 or initial['command'] not in ('initialize_owned','restore_owned'):
+        raise ContractError('Wire8 initialize required')
     from gf_common.card_instance import action_config_v3
     from gf_common.card_instance_rules import card_instance_rules
     from gf_common.group_pack import StorageSettings
@@ -293,13 +307,13 @@ def main() -> None:
         actions=actions, cuda_visible_devices=identity['execution']['cuda_visible_devices'],
         storage_binding=identity.get('storage_binding'), phase_limits=identity['phase_limits'])
     if canonical(identity) != canonical(expected):
-        raise ContractError('Wire7 initialization identity mismatch')
+        raise ContractError('Wire8 initialization identity mismatch')
     _select_visibility(initial, binding, identity['execution']['cuda_visible_devices'])
     from gf_training.hpo_artifacts import checked_phase_limits, save_estimate
     limits=checked_phase_limits(identity['phase_limits'])
     integer(limits['numeric_budget_bytes'],1,MAX_BANK_BYTES)
     if save_estimate(model)['additional_bytes']>limits['save_budget_bytes']:
-        raise ContractError('Wire7 additional save envelope insufficient before learner allocation')
+        raise ContractError('Wire8 additional save envelope insufficient before learner allocation')
     if execution is not None and (restoring or reservation is None
             or reservation > min(model.resources.max_owned_bytes,binding.managed_budget_bytes)
             or execution.variant == 'shared-prefix' and model.model_id == 'mlp'):
@@ -343,19 +357,19 @@ def main() -> None:
         request = json.loads(line)
         if request.get('command') == 'close':
             closed(request, {'protocol_version', 'command', 'identity'})
-            if request['protocol_version'] != 7 or canonical(request['identity']) != canonical(identity):
-                raise ContractError('Wire7 close identity mismatch')
-            print(canonical({'protocol_version':7,'command':'close','identity':identity,'closed':True}),flush=True)
+            if request['protocol_version'] != 8 or canonical(request['identity']) != canonical(identity):
+                raise ContractError('Wire8 close identity mismatch')
+            print(canonical({'protocol_version':8,'command':'close','identity':identity,'closed':True}),flush=True)
             channel.close()
             return
         closed(request, {'protocol_version', 'command', 'identity', 'transaction', 'generation',
             'expected_steps', 'batch_identity', 'bank_count', 'policy_version', 'output'})
-        if (request['protocol_version'] != 7 or type(request['protocol_version']) is not int
+        if (request['protocol_version'] != 8 or type(request['protocol_version']) is not int
                 or request['command'] != 'update_owned' or canonical(request['identity']) != canonical(identity)
                 or request['generation'] != generation or type(request['generation']) is not int
                 or type(request['expected_steps']) is not int or request['expected_steps'] != learner.steps
                 or request['transaction'] == last_transaction):
-            raise ContractError('Wire7 original update generation/transaction mismatch')
+            raise ContractError('Wire8 original update generation/transaction mismatch')
         last_transaction = request['transaction']
         observation = None
         cuda_begin = cuda_end = None
@@ -467,7 +481,7 @@ def main() -> None:
                         original_completed=original_completed)
                 except BaseException:  # noqa: BLE001, S110 - helper validates missing/incomplete sidecar after real reap
                     pass
-    raise ContractError('Wire7 EOF before owned close')
+    raise ContractError('Wire8 EOF before owned close')
 
 
 if __name__ == '__main__':

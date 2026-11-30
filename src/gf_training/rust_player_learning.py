@@ -65,7 +65,10 @@ class LocalSavedPair:
         if token is not _SAVED:
             raise ContractError("actual local completed save required")
         self._owner, self.directory, self.snapshot = owner, directory, snapshot
+        from gf_models.adam_state import stat_identities
         self._files = dict(result["files"])
+        self.file_identities = (snapshot.save_ack.file_identities if snapshot is not None
+            else stat_identities(directory, self._files))
         self.inference_digest = self._files["inference.json"]
         self.resume_digest = self._files["resume.json"]
 
@@ -79,8 +82,9 @@ class LocalSavedPair:
             raise ContractError("saved pair differs from original local writer")
         if self.snapshot is not None:
             self.snapshot.save_ack.require(self.snapshot)
-        for name, expected in self._files.items():
-            if sha256(self.directory / name) != expected:
+        from gf_models.pt import file_identity
+        for name, expected in self.file_identities.items():
+            if file_identity((self.directory / name).lstat()) != expected:
                 raise ContractError("actual saved pair original changed")
 
     def __reduce__(self) -> Any:
@@ -134,12 +138,9 @@ class _LocalLearner:
             operation.fail(error, references={'learner': getattr(self, 'learner', None)})
             raise
 
-    def _resume_moment_bytes(self, metadata: Json) -> int:
-        from math import prod
-
-        from gf_models.structured_config import parameter_shapes
-        shapes = parameter_shapes(self.learner.model, **self.learner._options)
-        return 8 * sum(prod(shapes[name]) for name, facts in metadata['parameter_states'].items() if facts['present'])
+    def _resume_moment_bytes(self, payload: Json) -> int:
+        return sum(state[key].numel() * state[key].element_size()
+            for state in payload['optimizer']['state'].values() for key in ('exp_avg', 'exp_avg_sq'))
 
     def retire_device_failure(self) -> None:
         """Terminal cleanup after the original numerical frames stopped."""
@@ -250,13 +251,30 @@ class LocalGameLearner(_LocalLearner):
         if type(policy) is not RustRestoredPolicy:
             raise ContractError('actual fully audited restored policy required')
         self.require()
-        if policy.resume_manifest is None:
-            raise ContractError('actual full restored resume metadata required')
+        if policy.resume_manifest is None or policy.resume is None or policy.inference is None:
+            raise ContractError('actual full restored resume metadata/state required')
         policy.require_restore(self, policy.resume_manifest)
         with serialized_torch(), self._device_phase('restore', moment_bytes=(
-                self._resume_moment_bytes(policy.resume_manifest) if self.device_account is not None else 0)):
-            self.learner.restore(policy.directory,
-                expected_resume_sha256=policy._held['resume.json'].sha256)
+                self._resume_moment_bytes(policy.resume) if self.device_account is not None else 0)):
+            import numpy as np
+
+            from gf_models.adam_state import restore_adam
+            from gf_models.structured_artifacts import _validate_resume_manifest
+            from gf_models.structured_network import make_network
+            from gf_models.torch_runtime import restore_weights
+
+            learner = self.learner
+            context = learner._context
+            _validate_resume_manifest(policy.resume_manifest, learner.model, learner.binding, learner.resume_identity,
+                context=context, expected_inference_digest=policy.files['inference.json'])
+            network = make_network(learner.model, 0, learner.binding, **learner._options)
+            context.bind(network, fresh=True)
+            restore_weights(network, {name: policy.inference.array(name) for name in policy.inference.names})
+            optimizer = learner.torch.optim.Adam(network.parameters(), lr=3e-4, betas=(.9, .999), eps=1e-8)
+            shuffle = np.random.Generator(np.random.PCG64(0))
+            steps = restore_adam(network, optimizer, shuffle, policy.resume, learner.binding.device,
+                steps=policy.resume_manifest['optimizer_steps'])
+            learner.network, learner.optimizer, learner.shuffle, learner.steps = network, optimizer, shuffle, steps
         self._device_generation = policy.generation
         policy.require()
 
@@ -334,8 +352,8 @@ class LocalHpoLearner(_LocalLearner):
         if type(policy) is not RustRestoredPolicy:
             raise ContractError('actual fully audited restored policy required')
         self.require()
-        if policy.resume_manifest is None:
-            raise ContractError('actual full restored resume metadata required')
+        if policy.resume_manifest is None or policy.resume is None or policy.inference is None:
+            raise ContractError('actual full restored resume metadata/state required')
         policy.require_restore(self, policy.resume_manifest)
         with serialized_torch(), self._device_phase('restore', moment_bytes=(
                 2 * self.device_account.learner_profile.parameter_bytes if self.device_account is not None else 0)):
@@ -484,7 +502,6 @@ class RustGameOperations:
 
     def integration_identity(self, config: Any, deadline: float) -> Json:
         from gf_common.card_instance import reviewed_specs
-        from gf_models.arrays import sha256
         receipt = self.runtime.preflight()
         return {'binary_sha256': receipt['binary']['sha256'],
             'server_config_sha256': sha256(Path(config.server.config), deadline),
@@ -581,24 +598,25 @@ class RustGameOperations:
         for name, value in learner.network.state_dict().items():
             if not np.array_equal(value.detach().cpu().numpy(), policy.inference.array(name)):
                 raise ContractError('actual restored named weights differ from held banks')
-        for name, parameter in learner.network.named_parameters():
-            saved = policy.resume_manifest['parameter_states'][name]['present']
+        saved_states = policy.resume['optimizer']['state']
+        for index, (name, parameter) in enumerate(learner.network.named_parameters()):
+            if policy.resume['parameter_names'][index] != name:
+                raise ContractError('actual restored named Adam parameter differs')
+            saved = saved_states.get(index)
             actual = learner.optimizer.state.get(parameter)
-            if saved != bool(actual):
+            if bool(saved) != bool(actual):
                 raise ContractError('actual restored named Adam presence differs')
             if saved:
-                for key in ('exp_avg', 'exp_avg_sq'):
-                    if not np.array_equal(actual[key].detach().cpu().numpy(), policy.resume.array(f'adam.{name}.{key}')):
+                for key in ('step', 'exp_avg', 'exp_avg_sq'):
+                    if not np.array_equal(actual[key].detach().cpu().numpy(), saved[key].numpy()):
                         raise ContractError('actual restored named Adam tensor differs')
-                if int(actual['step'].item()) != int(policy.resume.array(f'adam.{name}.step')):
-                    raise ContractError('actual restored named Adam step differs')
-        if not np.array_equal(learner.torch.get_rng_state().numpy(), policy.resume.array('rng.torch_cpu')):
+        if not np.array_equal(learner.torch.get_rng_state().numpy(), policy.resume['torch_cpu_rng'].numpy()):
             raise ContractError('actual restored CPU RNG differs')
         if learner.binding.device != 'cpu':
-            for index, value in enumerate(learner.torch.cuda.get_rng_state_all()):
-                if not np.array_equal(value.numpy(), policy.resume.array(f'rng.torch_cuda.{index}')):
+            for value, saved in zip(learner.torch.cuda.get_rng_state_all(), policy.resume['torch_cuda_rng'], strict=True):
+                if not np.array_equal(value.numpy(), saved.numpy()):
                     raise ContractError('actual restored CUDA RNG differs')
-        if canonical(learner.shuffle.bit_generator.state) != canonical(policy.resume_manifest['shuffle_rng']):
+        if canonical(learner.shuffle.bit_generator.state) != canonical(policy.resume['shuffle_rng']):
             raise ContractError('actual restored PCG64 differs')
         self.writer.write(self._ownership.directory / 'retirement' / f'restore-{self.admission.observation["invocation_id"]}.json',
             {'schema_version': 1, 'kind': 'rust-player-restored-state-comparison-v1',

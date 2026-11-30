@@ -6562,34 +6562,23 @@
                 "identity": [
                   1,
                   2,
-                  3,
+                  4731,
                   4,
                   5
                 ],
                 "path": "inference.json",
-                "sha256": "e9a864f585915ebc151774c5f1e51e1dbc8954d746442d4235df772b087072b1"
+                "sha256": "2a5aede43e2c3dd87ca9d38bd7cd384b6200a8aa0ab05f7b7826424845cb83b6"
               },
               {
                 "identity": [
                   1,
-                  2,
                   3,
+                  344808,
                   4,
                   5
                 ],
-                "path": "weights-000000.npz",
-                "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
-              },
-              {
-                "identity": [
-                  1,
-                  2,
-                  3,
-                  4,
-                  5
-                ],
-                "path": "weights-000000.json",
-                "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                "path": "weights.pt",
+                "sha256": "91cf29e799b6bc4df94e4fdc1fc4e1eb3fa97acc6d8c5399afa0b8e0d3235380"
               }
             ],
             "inference_manifest": {
@@ -6734,456 +6723,11 @@
               "synthetic_capacity": false,
               "token_signature": "b7c7577180bcadd14b9e0c7643547a8c6584e0652b972a6b428062b540cb7c7f",
               "weights": {
-                "decoded_bytes": 343784,
-                "files": {
-                  "weights-000000.json": "0000000000000000000000000000000000000000000000000000000000000000",
-                  "weights-000000.npz": "0000000000000000000000000000000000000000000000000000000000000000"
-                },
-                "prefix": "weights",
-                "schema_version": 1,
-                "shards": [
-                  {
-                    "file": "weights-000000.npz",
-                    "metadata": {
-                      "arrays": {
-                        "ability_embedding.weight": {
-                          "bytes": 992,
-                          "dtype": "float32",
-                          "shape": [
-                            62,
-                            4
-                          ]
-                        },
-                        "actor.0.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "actor.0.weight": {
-                          "bytes": 9728,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            304
-                          ]
-                        },
-                        "actor.2.bias": {
-                          "bytes": 4,
-                          "dtype": "float32",
-                          "shape": [
-                            1
-                          ]
-                        },
-                        "actor.2.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            1,
-                            8
-                          ]
-                        },
-                        "card_encoder.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "card_encoder.weight": {
-                          "bytes": 4032,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            126
-                          ]
-                        },
-                        "critic.0.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "critic.0.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "critic.2.bias": {
-                          "bytes": 4,
-                          "dtype": "float32",
-                          "shape": [
-                            1
-                          ]
-                        },
-                        "critic.2.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            1,
-                            8
-                          ]
-                        },
-                        "definition_embedding.weight": {
-                          "bytes": 4768,
-                          "dtype": "float32",
-                          "shape": [
-                            298,
-                            4
-                          ]
-                        },
-                        "event_encoder.bias_hh_l0": {
-                          "bytes": 96,
-                          "dtype": "float32",
-                          "shape": [
-                            24
-                          ]
-                        },
-                        "event_encoder.bias_ih_l0": {
-                          "bytes": 96,
-                          "dtype": "float32",
-                          "shape": [
-                            24
-                          ]
-                        },
-                        "event_encoder.weight_hh_l0": {
-                          "bytes": 768,
-                          "dtype": "float32",
-                          "shape": [
-                            24,
-                            8
-                          ]
-                        },
-                        "event_encoder.weight_ih_l0": {
-                          "bytes": 38880,
-                          "dtype": "float32",
-                          "shape": [
-                            24,
-                            405
-                          ]
-                        },
-                        "frame_projection.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "frame_projection.weight": {
-                          "bytes": 16992,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            531
-                          ]
-                        },
-                        "hand_attention.0.feedforward1.bias": {
-                          "bytes": 512,
-                          "dtype": "float32",
-                          "shape": [
-                            128
-                          ]
-                        },
-                        "hand_attention.0.feedforward1.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            128,
-                            8
-                          ]
-                        },
-                        "hand_attention.0.feedforward2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.feedforward2.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            128
-                          ]
-                        },
-                        "hand_attention.0.key.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.key.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.0.norm1.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.norm1.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.norm2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.norm2.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.output.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.output.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.0.query.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.query.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.0.value.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.value.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.feedforward1.bias": {
-                          "bytes": 512,
-                          "dtype": "float32",
-                          "shape": [
-                            128
-                          ]
-                        },
-                        "hand_attention.1.feedforward1.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            128,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.feedforward2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.feedforward2.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            128
-                          ]
-                        },
-                        "hand_attention.1.key.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.key.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.norm1.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.norm1.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.norm2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.norm2.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.output.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.output.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.query.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.query.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.value.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.value.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_encoder.0.bias": {
-                          "bytes": 512,
-                          "dtype": "float32",
-                          "shape": [
-                            128
-                          ]
-                        },
-                        "hand_encoder.0.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            128,
-                            8
-                          ]
-                        },
-                        "hand_encoder.2.bias": {
-                          "bytes": 512,
-                          "dtype": "float32",
-                          "shape": [
-                            128
-                          ]
-                        },
-                        "hand_encoder.2.weight": {
-                          "bytes": 65536,
-                          "dtype": "float32",
-                          "shape": [
-                            128,
-                            128
-                          ]
-                        },
-                        "state_encoder.0.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "state_encoder.0.weight": {
-                          "bytes": 175968,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            5499
-                          ]
-                        },
-                        "state_encoder.2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "state_encoder.2.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        }
-                      },
-                      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
-                    }
-                  }
-                ],
-                "tensor_count": 58
+                "file": "weights.pt",
+                "format": "torch-weights-only-v1",
+                "sha256": "91cf29e799b6bc4df94e4fdc1fc4e1eb3fa97acc6d8c5399afa0b8e0d3235380",
+                "size": 344808,
+                "tensor_bytes": 343784
               }
             },
             "input_contract": "retained-external-inference-v1",
@@ -7204,7 +6748,7 @@
               },
               "checkpoint": "/diagnostic/artifacts/mlp-attention",
               "cuda_visible_devices": "",
-              "expected_manifest_digest": "e9a864f585915ebc151774c5f1e51e1dbc8954d746442d4235df772b087072b1",
+              "expected_manifest_digest": "2a5aede43e2c3dd87ca9d38bd7cd384b6200a8aa0ab05f7b7826424845cb83b6",
               "inference": {
                 "candidate_chunk": 4,
                 "device": "cpu",
@@ -7304,7 +6848,7 @@
             "tail_working_bytes_per_candidate": 288,
             "version": "proposal-cost-v1"
           },
-          "policy": "mlp-ppo-v3-e9a864f585915ebc151774c5f1e51e1dbc8954d746442d4235df772b087072b1-b52072aa65eb0a43871deabd4d00e82c22ceacbc5e5e64a2cc9c1283d4d05b6a",
+          "policy": "mlp-ppo-v3-2a5aede43e2c3dd87ca9d38bd7cd384b6200a8aa0ab05f7b7826424845cb83b6-b52072aa65eb0a43871deabd4d00e82c22ceacbc5e5e64a2cc9c1283d4d05b6a",
           "policy_input_version": "player-card-refs-v2",
           "protocol_version": 3,
           "purpose": "qualified_game",
@@ -9324,7 +8868,7 @@
           "selection": {
             "index": 0,
             "logprob": -1.0,
-            "policy_version": "mlp-ppo-v3-e9a864f585915ebc151774c5f1e51e1dbc8954d746442d4235df772b087072b1-b52072aa65eb0a43871deabd4d00e82c22ceacbc5e5e64a2cc9c1283d4d05b6a",
+            "policy_version": "mlp-ppo-v3-2a5aede43e2c3dd87ca9d38bd7cd384b6200a8aa0ab05f7b7826424845cb83b6-b52072aa65eb0a43871deabd4d00e82c22ceacbc5e5e64a2cc9c1283d4d05b6a",
             "table_hash": "28545c58c9131a7896a44429ec18e36325baa8d59038bf8c9c985e66df6ce860",
             "value": 0.0
           },
@@ -11683,34 +11227,23 @@
                 "identity": [
                   1,
                   2,
-                  3,
+                  4731,
                   4,
                   5
                 ],
                 "path": "inference.json",
-                "sha256": "dde46d27f88ec634261601e6761754897305e944e8b41e7b11893cad1862ec9d"
+                "sha256": "f606c4f3126715ef7299e7ce248fc4fd1125bcfbf9e97d7e7904d136722db06d"
               },
               {
                 "identity": [
                   1,
-                  2,
                   3,
+                  346536,
                   4,
                   5
                 ],
-                "path": "weights-000000.npz",
-                "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
-              },
-              {
-                "identity": [
-                  1,
-                  2,
-                  3,
-                  4,
-                  5
-                ],
-                "path": "weights-000000.json",
-                "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                "path": "weights.pt",
+                "sha256": "3c4b4f2c423a6770b231c0e4c10806d329edd05807bbdac915d57526268aebd1"
               }
             ],
             "inference_manifest": {
@@ -11855,486 +11388,11 @@
               "synthetic_capacity": false,
               "token_signature": "b7c7577180bcadd14b9e0c7643547a8c6584e0652b972a6b428062b540cb7c7f",
               "weights": {
-                "decoded_bytes": 345512,
-                "files": {
-                  "weights-000000.json": "0000000000000000000000000000000000000000000000000000000000000000",
-                  "weights-000000.npz": "0000000000000000000000000000000000000000000000000000000000000000"
-                },
-                "prefix": "weights",
-                "schema_version": 1,
-                "shards": [
-                  {
-                    "file": "weights-000000.npz",
-                    "metadata": {
-                      "arrays": {
-                        "ability_embedding.weight": {
-                          "bytes": 992,
-                          "dtype": "float32",
-                          "shape": [
-                            62,
-                            4
-                          ]
-                        },
-                        "actor.0.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "actor.0.weight": {
-                          "bytes": 9728,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            304
-                          ]
-                        },
-                        "actor.2.bias": {
-                          "bytes": 4,
-                          "dtype": "float32",
-                          "shape": [
-                            1
-                          ]
-                        },
-                        "actor.2.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            1,
-                            8
-                          ]
-                        },
-                        "card_encoder.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "card_encoder.weight": {
-                          "bytes": 4032,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            126
-                          ]
-                        },
-                        "critic.0.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "critic.0.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "critic.2.bias": {
-                          "bytes": 4,
-                          "dtype": "float32",
-                          "shape": [
-                            1
-                          ]
-                        },
-                        "critic.2.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            1,
-                            8
-                          ]
-                        },
-                        "definition_embedding.weight": {
-                          "bytes": 4768,
-                          "dtype": "float32",
-                          "shape": [
-                            298,
-                            4
-                          ]
-                        },
-                        "event_encoder.bias_hh_l0": {
-                          "bytes": 96,
-                          "dtype": "float32",
-                          "shape": [
-                            24
-                          ]
-                        },
-                        "event_encoder.bias_ih_l0": {
-                          "bytes": 96,
-                          "dtype": "float32",
-                          "shape": [
-                            24
-                          ]
-                        },
-                        "event_encoder.weight_hh_l0": {
-                          "bytes": 768,
-                          "dtype": "float32",
-                          "shape": [
-                            24,
-                            8
-                          ]
-                        },
-                        "event_encoder.weight_ih_l0": {
-                          "bytes": 38880,
-                          "dtype": "float32",
-                          "shape": [
-                            24,
-                            405
-                          ]
-                        },
-                        "frame_projection.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "frame_projection.weight": {
-                          "bytes": 16992,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            531
-                          ]
-                        },
-                        "hand_attention.0.feedforward1.bias": {
-                          "bytes": 512,
-                          "dtype": "float32",
-                          "shape": [
-                            128
-                          ]
-                        },
-                        "hand_attention.0.feedforward1.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            128,
-                            8
-                          ]
-                        },
-                        "hand_attention.0.feedforward2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.feedforward2.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            128
-                          ]
-                        },
-                        "hand_attention.0.key.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.key.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.0.norm1.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.norm1.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.norm2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.norm2.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.output.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.output.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.0.query.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.query.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.0.value.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.value.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.feedforward1.bias": {
-                          "bytes": 512,
-                          "dtype": "float32",
-                          "shape": [
-                            128
-                          ]
-                        },
-                        "hand_attention.1.feedforward1.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            128,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.feedforward2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.feedforward2.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            128
-                          ]
-                        },
-                        "hand_attention.1.key.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.key.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.norm1.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.norm1.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.norm2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.norm2.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.output.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.output.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.query.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.query.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.value.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.value.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_encoder.0.bias": {
-                          "bytes": 512,
-                          "dtype": "float32",
-                          "shape": [
-                            128
-                          ]
-                        },
-                        "hand_encoder.0.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            128,
-                            8
-                          ]
-                        },
-                        "hand_encoder.2.bias": {
-                          "bytes": 512,
-                          "dtype": "float32",
-                          "shape": [
-                            128
-                          ]
-                        },
-                        "hand_encoder.2.weight": {
-                          "bytes": 65536,
-                          "dtype": "float32",
-                          "shape": [
-                            128,
-                            128
-                          ]
-                        },
-                        "state_encoder.0.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "state_encoder.0.weight": {
-                          "bytes": 175968,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            5499
-                          ]
-                        },
-                        "state_encoder.2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "state_encoder.2.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "temporal.bias_hh_l0": {
-                          "bytes": 96,
-                          "dtype": "float32",
-                          "shape": [
-                            24
-                          ]
-                        },
-                        "temporal.bias_ih_l0": {
-                          "bytes": 96,
-                          "dtype": "float32",
-                          "shape": [
-                            24
-                          ]
-                        },
-                        "temporal.weight_hh_l0": {
-                          "bytes": 768,
-                          "dtype": "float32",
-                          "shape": [
-                            24,
-                            8
-                          ]
-                        },
-                        "temporal.weight_ih_l0": {
-                          "bytes": 768,
-                          "dtype": "float32",
-                          "shape": [
-                            24,
-                            8
-                          ]
-                        }
-                      },
-                      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
-                    }
-                  }
-                ],
-                "tensor_count": 62
+                "file": "weights.pt",
+                "format": "torch-weights-only-v1",
+                "sha256": "3c4b4f2c423a6770b231c0e4c10806d329edd05807bbdac915d57526268aebd1",
+                "size": 346536,
+                "tensor_bytes": 345512
               }
             },
             "input_contract": "retained-external-inference-v1",
@@ -12355,7 +11413,7 @@
               },
               "checkpoint": "/diagnostic/artifacts/gru-attention",
               "cuda_visible_devices": "",
-              "expected_manifest_digest": "dde46d27f88ec634261601e6761754897305e944e8b41e7b11893cad1862ec9d",
+              "expected_manifest_digest": "f606c4f3126715ef7299e7ce248fc4fd1125bcfbf9e97d7e7904d136722db06d",
               "inference": {
                 "candidate_chunk": 4,
                 "device": "cpu",
@@ -12455,7 +11513,7 @@
             "tail_working_bytes_per_candidate": 288,
             "version": "proposal-cost-v1"
           },
-          "policy": "gru-ppo-v3-dde46d27f88ec634261601e6761754897305e944e8b41e7b11893cad1862ec9d-b52072aa65eb0a43871deabd4d00e82c22ceacbc5e5e64a2cc9c1283d4d05b6a",
+          "policy": "gru-ppo-v3-f606c4f3126715ef7299e7ce248fc4fd1125bcfbf9e97d7e7904d136722db06d-b52072aa65eb0a43871deabd4d00e82c22ceacbc5e5e64a2cc9c1283d4d05b6a",
           "policy_input_version": "player-card-refs-v2",
           "protocol_version": 3,
           "purpose": "qualified_game",
@@ -14475,7 +13533,7 @@
           "selection": {
             "index": 0,
             "logprob": -1.0,
-            "policy_version": "gru-ppo-v3-dde46d27f88ec634261601e6761754897305e944e8b41e7b11893cad1862ec9d-b52072aa65eb0a43871deabd4d00e82c22ceacbc5e5e64a2cc9c1283d4d05b6a",
+            "policy_version": "gru-ppo-v3-f606c4f3126715ef7299e7ce248fc4fd1125bcfbf9e97d7e7904d136722db06d-b52072aa65eb0a43871deabd4d00e82c22ceacbc5e5e64a2cc9c1283d4d05b6a",
             "table_hash": "395da40b5d8c3ffaf08f3996e4c88422001eea79961870642194c6bd9a3d9d45",
             "value": 0.0
           },
@@ -16834,34 +15892,23 @@
                 "identity": [
                   1,
                   2,
-                  3,
+                  4747,
                   4,
                   5
                 ],
                 "path": "inference.json",
-                "sha256": "aa15cb02c3bb580cc8c0b98e70d983c7ab03f771a2c1a71b1ff1f58beb7c92f5"
+                "sha256": "4d7b0487fe608c1d1556d85c9c849b477ab2efa83640e9a7d256ebb610a22359"
               },
               {
                 "identity": [
                   1,
-                  2,
                   3,
+                  363528,
                   4,
                   5
                 ],
-                "path": "weights-000000.npz",
-                "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
-              },
-              {
-                "identity": [
-                  1,
-                  2,
-                  3,
-                  4,
-                  5
-                ],
-                "path": "weights-000000.json",
-                "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                "path": "weights.pt",
+                "sha256": "43d8c2941a49a48fa3dd233a53a4c2402332d61a40aa919c525999a387cb1d95"
               }
             ],
             "inference_manifest": {
@@ -17006,574 +16053,11 @@
               "synthetic_capacity": false,
               "token_signature": "b7c7577180bcadd14b9e0c7643547a8c6584e0652b972a6b428062b540cb7c7f",
               "weights": {
-                "decoded_bytes": 362504,
-                "files": {
-                  "weights-000000.json": "0000000000000000000000000000000000000000000000000000000000000000",
-                  "weights-000000.npz": "0000000000000000000000000000000000000000000000000000000000000000"
-                },
-                "prefix": "weights",
-                "schema_version": 1,
-                "shards": [
-                  {
-                    "file": "weights-000000.npz",
-                    "metadata": {
-                      "arrays": {
-                        "ability_embedding.weight": {
-                          "bytes": 992,
-                          "dtype": "float32",
-                          "shape": [
-                            62,
-                            4
-                          ]
-                        },
-                        "actor.0.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "actor.0.weight": {
-                          "bytes": 9728,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            304
-                          ]
-                        },
-                        "actor.2.bias": {
-                          "bytes": 4,
-                          "dtype": "float32",
-                          "shape": [
-                            1
-                          ]
-                        },
-                        "actor.2.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            1,
-                            8
-                          ]
-                        },
-                        "card_encoder.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "card_encoder.weight": {
-                          "bytes": 4032,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            126
-                          ]
-                        },
-                        "critic.0.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "critic.0.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "critic.2.bias": {
-                          "bytes": 4,
-                          "dtype": "float32",
-                          "shape": [
-                            1
-                          ]
-                        },
-                        "critic.2.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            1,
-                            8
-                          ]
-                        },
-                        "definition_embedding.weight": {
-                          "bytes": 4768,
-                          "dtype": "float32",
-                          "shape": [
-                            298,
-                            4
-                          ]
-                        },
-                        "event_encoder.bias_hh_l0": {
-                          "bytes": 96,
-                          "dtype": "float32",
-                          "shape": [
-                            24
-                          ]
-                        },
-                        "event_encoder.bias_ih_l0": {
-                          "bytes": 96,
-                          "dtype": "float32",
-                          "shape": [
-                            24
-                          ]
-                        },
-                        "event_encoder.weight_hh_l0": {
-                          "bytes": 768,
-                          "dtype": "float32",
-                          "shape": [
-                            24,
-                            8
-                          ]
-                        },
-                        "event_encoder.weight_ih_l0": {
-                          "bytes": 38880,
-                          "dtype": "float32",
-                          "shape": [
-                            24,
-                            405
-                          ]
-                        },
-                        "frame_projection.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "frame_projection.weight": {
-                          "bytes": 16992,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            531
-                          ]
-                        },
-                        "hand_attention.0.feedforward1.bias": {
-                          "bytes": 512,
-                          "dtype": "float32",
-                          "shape": [
-                            128
-                          ]
-                        },
-                        "hand_attention.0.feedforward1.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            128,
-                            8
-                          ]
-                        },
-                        "hand_attention.0.feedforward2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.feedforward2.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            128
-                          ]
-                        },
-                        "hand_attention.0.key.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.key.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.0.norm1.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.norm1.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.norm2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.norm2.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.output.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.output.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.0.query.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.query.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.0.value.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.0.value.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.feedforward1.bias": {
-                          "bytes": 512,
-                          "dtype": "float32",
-                          "shape": [
-                            128
-                          ]
-                        },
-                        "hand_attention.1.feedforward1.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            128,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.feedforward2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.feedforward2.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            128
-                          ]
-                        },
-                        "hand_attention.1.key.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.key.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.norm1.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.norm1.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.norm2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.norm2.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.output.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.output.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.query.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.query.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_attention.1.value.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "hand_attention.1.value.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "hand_encoder.0.bias": {
-                          "bytes": 512,
-                          "dtype": "float32",
-                          "shape": [
-                            128
-                          ]
-                        },
-                        "hand_encoder.0.weight": {
-                          "bytes": 4096,
-                          "dtype": "float32",
-                          "shape": [
-                            128,
-                            8
-                          ]
-                        },
-                        "hand_encoder.2.bias": {
-                          "bytes": 512,
-                          "dtype": "float32",
-                          "shape": [
-                            128
-                          ]
-                        },
-                        "hand_encoder.2.weight": {
-                          "bytes": 65536,
-                          "dtype": "float32",
-                          "shape": [
-                            128,
-                            128
-                          ]
-                        },
-                        "state_encoder.0.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "state_encoder.0.weight": {
-                          "bytes": 175968,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            5499
-                          ]
-                        },
-                        "state_encoder.2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "state_encoder.2.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "temporal.0.feedforward1.bias": {
-                          "bytes": 1024,
-                          "dtype": "float32",
-                          "shape": [
-                            256
-                          ]
-                        },
-                        "temporal.0.feedforward1.weight": {
-                          "bytes": 8192,
-                          "dtype": "float32",
-                          "shape": [
-                            256,
-                            8
-                          ]
-                        },
-                        "temporal.0.feedforward2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "temporal.0.feedforward2.weight": {
-                          "bytes": 8192,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            256
-                          ]
-                        },
-                        "temporal.0.key.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "temporal.0.key.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "temporal.0.norm1.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "temporal.0.norm1.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "temporal.0.norm2.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "temporal.0.norm2.weight": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "temporal.0.output.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "temporal.0.output.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "temporal.0.query.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "temporal.0.query.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        },
-                        "temporal.0.value.bias": {
-                          "bytes": 32,
-                          "dtype": "float32",
-                          "shape": [
-                            8
-                          ]
-                        },
-                        "temporal.0.value.weight": {
-                          "bytes": 256,
-                          "dtype": "float32",
-                          "shape": [
-                            8,
-                            8
-                          ]
-                        }
-                      },
-                      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
-                    }
-                  }
-                ],
-                "tensor_count": 74
+                "file": "weights.pt",
+                "format": "torch-weights-only-v1",
+                "sha256": "43d8c2941a49a48fa3dd233a53a4c2402332d61a40aa919c525999a387cb1d95",
+                "size": 363528,
+                "tensor_bytes": 362504
               }
             },
             "input_contract": "retained-external-inference-v1",
@@ -17594,7 +16078,7 @@
               },
               "checkpoint": "/diagnostic/artifacts/transformer-attention",
               "cuda_visible_devices": "",
-              "expected_manifest_digest": "aa15cb02c3bb580cc8c0b98e70d983c7ab03f771a2c1a71b1ff1f58beb7c92f5",
+              "expected_manifest_digest": "4d7b0487fe608c1d1556d85c9c849b477ab2efa83640e9a7d256ebb610a22359",
               "inference": {
                 "candidate_chunk": 4,
                 "device": "cpu",
@@ -17694,7 +16178,7 @@
             "tail_working_bytes_per_candidate": 288,
             "version": "proposal-cost-v1"
           },
-          "policy": "transformer-ppo-v3-aa15cb02c3bb580cc8c0b98e70d983c7ab03f771a2c1a71b1ff1f58beb7c92f5-b52072aa65eb0a43871deabd4d00e82c22ceacbc5e5e64a2cc9c1283d4d05b6a",
+          "policy": "transformer-ppo-v3-4d7b0487fe608c1d1556d85c9c849b477ab2efa83640e9a7d256ebb610a22359-b52072aa65eb0a43871deabd4d00e82c22ceacbc5e5e64a2cc9c1283d4d05b6a",
           "policy_input_version": "player-card-refs-v2",
           "protocol_version": 3,
           "purpose": "qualified_game",
@@ -19714,7 +18198,7 @@
           "selection": {
             "index": 0,
             "logprob": -1.0,
-            "policy_version": "transformer-ppo-v3-aa15cb02c3bb580cc8c0b98e70d983c7ab03f771a2c1a71b1ff1f58beb7c92f5-b52072aa65eb0a43871deabd4d00e82c22ceacbc5e5e64a2cc9c1283d4d05b6a",
+            "policy_version": "transformer-ppo-v3-4d7b0487fe608c1d1556d85c9c849b477ab2efa83640e9a7d256ebb610a22359-b52072aa65eb0a43871deabd4d00e82c22ceacbc5e5e64a2cc9c1283d4d05b6a",
             "table_hash": "7d5feb986e823dfab33fd46188e5c0fe2fd475e9eb41f7ad80da215b2f2e07d9",
             "value": 0.0
           },

@@ -475,12 +475,12 @@ def test_worker_off_has_no_observer_markers_and_original_phase_order(tmp_path,mo
     monkeypatch.setattr(learner.torch.cuda,'Event',lambda **kwargs:pytest.fail('CPU/off event marker'))
     if not observe:
         monkeypatch.setattr(observation,'ProcessObservation',lambda *args,**kwargs:pytest.fail('off sampler created'))
-    initial={'protocol_version':7,'command':'initialize_owned','identity':identity,'model':asdict(learner.model),
+    initial={'protocol_version':8,'command':'initialize_owned','identity':identity,'model':asdict(learner.model),
         'seed':17,'transaction':'initial','output':str(tmp_path/'g0')}
-    request={'protocol_version':7,'command':'update_owned','identity':identity,'transaction':'update',
+    request={'protocol_version':8,'command':'update_owned','identity':identity,'transaction':'update',
         'generation':0,'expected_steps':0,'batch_identity':'a'*64,'bank_count':1,
         'policy_version':'fixture','output':str(tmp_path/'g1')}
-    closing={'protocol_version':7,'command':'close','identity':identity}
+    closing={'protocol_version':8,'command':'close','identity':identity}
     monkeypatch.setattr('sys.stdin',io.StringIO('\n'.join(json.dumps(row) for row in (initial,request,closing))+'\n'))
     argv=['worker','-1','fixture','--model4-execution-cap',str(learner._training_reservation_bytes)]
     if observe:

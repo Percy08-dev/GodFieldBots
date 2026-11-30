@@ -23,7 +23,7 @@ def test_service_pin_rejects_registration_for_another_config_or_run(tmp_path):
     generation=tmp_path/'generations/000000.json'
     generation.parent.mkdir()
     atomic_json(generation,{'inference_sha256':'d'*64})
-    record={'inference_sha256':'d'*64,'artifact_files':{'weights-000000.npz':'e'*64}}
+    record={'inference_sha256':'d'*64,'artifact_files':{'weights.pt':'e'*64}}
     record['parent_controls']={'snapshot_pool':[0]}
     binding={'run_id':'run-a','token':'f'*32,'generation':0,'inference_sha256':'d'*64,
         'generation_sha256':sha256(generation),'policy_sha256':'1'*64,

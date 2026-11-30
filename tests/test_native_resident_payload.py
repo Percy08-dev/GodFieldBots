@@ -1,6 +1,7 @@
 """Installed native Collection7/Proof4 cohorts; explicitly unqualified CPU only."""
 import pytest
 
+from tests.neural_pt_support import read_rollout_arrays
 from tests.test_hpo_resident_custody import global_root as global_root  # noqa: PLC0414
 
 
@@ -23,7 +24,7 @@ def test_real_native_packed_payload_projection_preserves_full_proof_and_rejects_
 
     from gf_common.domain import ContractError, canonical, digest
     from gf_common.preprocessing import preparation_config
-    from gf_models.sharded_arrays import read_bundle, read_json
+    from gf_models.sharded_arrays import read_json
     from gf_training.hpo_lineage import validate_hpo_chain
     from gf_training.native_backend import load_native
     from gf_training.native_card_instance import _NativeGameInputs
@@ -90,8 +91,8 @@ def test_real_native_packed_payload_projection_preserves_full_proof_and_rejects_
                 output=tmp_path/'assessment'
                 manifest=owner.compare_recorded(0,output)
                 original=read_json(directory/'numeric/batch-000000/rollout.json')
-                left=read_bundle(directory/'numeric/batch-000000',original['data'])
-                right=read_bundle(output,manifest['data'])
+                left=read_rollout_arrays(directory/'numeric/batch-000000',original['data'])
+                right=read_rollout_arrays(output,manifest['data'])
                 assert left.keys()==right.keys()
                 for key in left: np.testing.assert_array_equal(left[key],right[key])
                 assert canonical(owner.summary['collections'][0]['source_proof'])==before

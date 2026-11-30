@@ -6,6 +6,7 @@ import pytest
 
 from gf_common.domain import ContractError, clone
 from gf_training.group_pack_resources import ByteBudget
+from tests.neural_pt_support import read_rollout_arrays
 
 MIB=1024**2
 GIB=1024**3
@@ -99,7 +100,7 @@ def test_exhausted_audit_ownership_refuses_before_decoder_entry(adapter_case,mon
 def real_numeric6(tmp_path):
     pytest.importorskip('torch')
     from gf_models.arrays import sha256
-    from gf_models.sharded_arrays import read_json, validate_bundle_metadata
+    from gf_models.sharded_arrays import json_bytes, read_json
     from gf_training.hpo_collection import selection_for_counts
     from gf_training.hpo_owned_rollout import encode_owned_batch
     from gf_training.structured_rollout import _read_reservation
@@ -115,11 +116,13 @@ def real_numeric6(tmp_path):
     try:
         numeric.persist(tmp_path/'numeric')
         manifest=read_json(tmp_path/'numeric/rollout.json')
-        base=_read_reservation(manifest,validate_bundle_metadata(manifest['data']))
-        sizes={name:(tmp_path/'numeric'/name).stat().st_size for name in manifest['data']['files']}
-        required=base+32*sum(sizes.values())+65536
+        data = manifest['data']
+        decode_bytes = data['tensor_bytes'] + 8 * (data['size'] - data['tensor_bytes']) + 32 * json_bytes(manifest)
+        reconstruction_bytes = _read_reservation(manifest, read_rollout_arrays(tmp_path/'numeric', data))
+        required = max(decode_bytes, reconstruction_bytes)
         case=SimpleNamespace(root=tmp_path/'numeric',sha=sha256(tmp_path/'numeric/rollout.json'),
-            learner=learner,record=record,selection=selection,snapshot=snapshot,required=required,actions=ACTIONS,rules=RULES)
+            learner=learner,record=record,selection=selection,snapshot=snapshot,required=required,
+            decode_bytes=decode_bytes,actions=ACTIONS,rules=RULES)
         yield case
     finally:
         numeric.close();batch.close();snapshot.close()
@@ -132,7 +135,7 @@ def real_numeric6(tmp_path):
 
 @pytest.mark.parametrize('fits',[True,False])
 def test_numeric6_strict_decoder_preserves_correspondence_and_refuses_before_arrays(real_numeric6,monkeypatch,fits):
-    from gf_models import arrays
+    from gf_training import structured_rollout
     from gf_training.hpo_owned_restore import _AuditNumericPeak
     from gf_training.hpo_rollout import read_hpo_rollout
     case=real_numeric6
@@ -142,13 +145,13 @@ def test_numeric6_strict_decoder_preserves_correspondence_and_refuses_before_arr
         def check(self):pass
     peak=_AuditNumericPeak(Original())
     def forbidden(*args,**kwargs):pytest.fail('insufficient audit decode opened arrays')
-    if not fits:monkeypatch.setattr(arrays,'load_arrays',forbidden)
+    if not fits:monkeypatch.setattr(structured_rollout, 'read_pt', forbidden)
     def read():return read_hpo_rollout(case.root,case.sha,case.learner.model,case.learner.training,
         actions=case.actions,rules=case.rules,expected_selection=case.selection,
         expected_records=(case.record,),expected_snapshot_identity=case.snapshot.identity,
-        max_owned_bytes=512*MIB,numeric_budget_bytes=case.required if fits else case.required-1,reserve=peak)
+        max_owned_bytes=512*MIB,numeric_budget_bytes=case.required if fits else case.decode_bytes-1,reserve=peak)
     if not fits:
-        with pytest.raises(ContractError,match='before arrays'):read()
+        with pytest.raises(ContractError,match='PT decode reservation'):read()
         assert peak.peak==pool.used==0
     else:
         result=read()

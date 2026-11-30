@@ -6,6 +6,9 @@ import os
 import re
 import sys
 
+from gf_common.artifact_hash_policy import hash_verification_environment
+from gf_common.checkpoint_mirror import install_child_checkpoint_mirror
+
 _CONTROL = tuple(sys.argv[1:])
 _CONTROL_ERROR = None
 _MANAGED = None
@@ -17,6 +20,8 @@ elif _CONTROL:
         _CONTROL_ERROR = 'Tree3 managed limit outside1..2^63-1'
 del _CONTROL
 sys.argv[:] = ["gf-card-instance-policy-worker"]
+_hash_environment = hash_verification_environment()
+install_child_checkpoint_mirror()
 os.environ.clear()
 os.environ.update(
     {
@@ -28,6 +33,7 @@ os.environ.update(
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
         "CUDA_VISIBLE_DEVICES": "",
+        **_hash_environment,
     }
 )
 

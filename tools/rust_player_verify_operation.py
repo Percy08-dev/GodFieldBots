@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
+from gf_common.artifact_hash_policy import add_verify_hashes, hash_verification
 from gf_common.domain import ContractError, Json, canonical, closed, integer
 from gf_common.performance_metrics import (
     COUNTERS,
@@ -707,7 +708,8 @@ def _legacy_hpo_binding(parent: Path, loaded: Any, *, config_path: Path,
     namespace = Path(loaded.config.run.output_dir) / '.operation-control' / context['campaign_id'] / context['run_id']
     invocation = scan.object(namespace / 'invocations' / (context['operation_id'] + '.json'))
     closed(invocation, {'schema_version', 'kind', 'context', 'campaign_config_sha256', 'config_sha256',
-        'config_inputs', 'mode', 'pause_after_update', 'launcher_path', 'launcher_sha256', 'python_executable'})
+        'config_inputs', 'mode', 'pause_after_update', 'launcher_path', 'launcher_sha256', 'python_executable'},
+        {'pt_hash_verification'})
     campaign = load_hpo_config(config_path, expected_sha256=invocation['campaign_config_sha256'])
     pause = argument('--pause-after-update', optional=True)
     if (type(invocation['schema_version']) is not int or invocation['schema_version'] != 1
@@ -1301,16 +1303,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--learning-seed', type=int)
     parser.add_argument('--full-source-audit', action='store_true',
         help='decode original Journals, Replays and numeric inputs for a Python reference comparison')
+    add_verify_hashes(parser)
     args = parser.parse_args(argv)
     try:
-        value = verify_operation(config_path=args.config, parent=args.run_dir, observer_directory=args.observer,
-            telemetry_directory=args.telemetry, observation_id=args.observation_id, lane=args.lane,
-            run_id=args.run_id, learning_seed=args.learning_seed, full_source_audit=args.full_source_audit)
+        with hash_verification(args.verify_hashes):
+            value = verify_operation(config_path=args.config, parent=args.run_dir, observer_directory=args.observer,
+                telemetry_directory=args.telemetry, observation_id=args.observation_id, lane=args.lane,
+                run_id=args.run_id, learning_seed=args.learning_seed, full_source_audit=args.full_source_audit)
     except (ContractError, OSError, ValueError, TimeoutError, KeyError, TypeError, RuntimeError) as error:
         print(canonical({'verified': False, 'source_authority': False, 'adoption': None,
             'error': type(error).__name__, 'reason': str(error)}))
         return 2
-    print(canonical(value))
+    print(canonical({**value, 'pt_hash_verification': 'enabled' if args.verify_hashes else 'omitted'}))
     return 0
 
 

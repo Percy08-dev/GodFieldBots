@@ -7,6 +7,7 @@ from pathlib import Path
 
 from gf_common.card_instance import ActionConfigV3
 from gf_common.card_instance_rules import CardInstanceRules
+from gf_common.checkpoint_mirror import active_checkpoint_mirror
 from gf_common.domain import (
     ContractError,
     Json,
@@ -18,6 +19,7 @@ from gf_common.domain import (
     integer,
 )
 from gf_common.structured_layout import layout_for_contract
+from gf_models.pt import payload_files
 from gf_models.structured_binding import (
     ConfiguredNeuralModelV3,
     ConfiguredNeuralModelV4,
@@ -60,7 +62,7 @@ def validate_neural_metadata(raw: Json, *, actions: ActionConfigV3, rules: CardI
     expected_model = {key: value for key, value in safe["model"].items() if key != "resources"} if v4 else safe["model"]
     if canonical(manifest["model"]) != canonical(expected_model):
         raise ContractError("sealed model differs from own execution model")
-    expected = {"inference.json": safe["expected_manifest_digest"], **manifest["weights"]["files"]}
+    expected = {"inference.json": safe["expected_manifest_digest"], **payload_files(manifest['weights'], 'weights')}
     files = raw["files"]
     if type(files) is not list or len(files) != len(expected):
         raise ContractError("external inference file inventory mismatch")
@@ -217,8 +219,10 @@ class RetainedGameArtifacts:
             manifest_digest = self._scan.files[directory / "inference.json"][1]
             v4 = type(configured) is ConfiguredNeuralModelV4
             inspect = inspect_retained_game_inference_v4 if v4 else inspect_retained_game_inference_v3
+            mirror = active_checkpoint_mirror()
+            live = mirror is not None and mirror.generation(directory) is not None
             artifact = inspect(directory, expected_inference_digest=manifest_digest,
-                actions=actions, rules=rules, scan=self._scan)
+                actions=actions, rules=rules, scan=self._scan, _verify_hashes=False if live else None)
             if canonical(manifest["model"]) != canonical(inference_model(model)):
                 raise ContractError("external artifact differs from configured Model3")
             options = {"version": configured.version, "checkpoint": str(directory), "expected_manifest_digest": manifest_digest,
@@ -227,7 +231,7 @@ class RetainedGameArtifacts:
                 **input_binding_game_v3(actions.action_contract, rules), "action_config_hash": digest(asdict(actions))}
             entry = {"input_contract": EXTERNAL_INPUT_CONTRACT, "policy_options": options,
                 "inference_manifest": artifact.inference, "files": [
-                    {"path": name, "sha256": checksum, "identity": list(self._scan.files[directory / name][0])}
+                    {"path": name, "sha256": checksum, "identity": list(self._scan.original_identity(directory / name))}
                     for name, checksum in sorted(artifact.files.items())]}
             _, label = validate_neural_metadata(entry, actions=actions, rules=rules)
             if frozen is not None and (label != frozen[0] or canonical(options) != canonical(frozen[1])):
@@ -287,4 +291,6 @@ class RetainedGameArtifacts:
         self._entries.clear()
         self._models.clear()
         self._scan.files.clear()
+        self._scan.payloads.clear()
+        self._scan.payload_hashes.clear()
         self._scan.inventories.clear()

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
+from gf_common.artifact_hash_policy import verify_hashes_enabled
 from gf_common.domain import (
     ContractError,
     Json,
@@ -26,6 +27,7 @@ from gf_common.domain import (
 )
 from gf_models.arrays import sha256
 from gf_models.ppo_identity import model_id
+from gf_models.pt import inspect_pt, open_pt, payload_files, pt_descriptor
 from gf_training.journal import atomic_json
 
 
@@ -218,12 +220,27 @@ def checkpoint_path(directory: Path, generation: int) -> Path:
     return directory / 'artifacts' / f'{generation:06}'
 
 
-def artifact_hashes(path: Path, deadline: float = float("inf"), *, session: Any = None) -> Json:
-    return {name: session.hash_file(path / name) if session is not None else sha256(path / name, deadline)
-            for name in ('inference.json', 'weights.npz', 'weights.json', 'resume.json', 'resume.npz')}
+def artifact_hashes(path: Path, deadline: float = float("inf"), *, session: Any = None,
+                   verify_hashes: bool | None = None) -> Json:
+    verify = verify_hashes_enabled() if verify_hashes is None else verify_hashes
+    inference, resume = (read_json(path / name, session=session) for name in ('inference.json', 'resume.json'))
+    hashes = {name: session.hash_file(path / name) if session is not None else sha256(path / name, deadline)
+              for name in ('inference.json', 'resume.json')}
+    if resume.get('inference_digest') != hashes['inference.json']:
+        raise ContractError('generation resume pairs with another inference manifest')
+    for prefix, document, field in [('weights', inference, 'weights'), ('resume', resume, 'state')]:
+        metadata = inspect_pt(path, prefix, document.get(field))
+        if verify:
+            payload = path / metadata['file']
+            with open_pt(payload, metadata) as (source, _):
+                if sha256(payload, deadline, _source=source) != metadata['sha256']:
+                    raise ContractError('generation neural PT checksum differs')
+        hashes.update(payload_files(metadata, prefix))
+    return hashes
 
 
-def validate_chain(directory: Path, *, require_complete: bool = True, require_artifacts: bool = False, deadline: float = float("inf"), session: Any = None) -> tuple[Json, list[Json]]:
+def validate_chain(directory: Path, *, require_complete: bool = True, require_artifacts: bool = False,
+                   deadline: float = float("inf"), session: Any = None, verify_hashes: bool | None = None) -> tuple[Json, list[Json]]:
     def _hash(path: Path) -> str:
         return session.hash_file(path) if session is not None else sha256(path, deadline)
     def _read(path: Path) -> Json:
@@ -286,19 +303,19 @@ def validate_chain(directory: Path, *, require_complete: bool = True, require_ar
         inference = _read(path / 'inference.json')
         if model_id(inference.get('model', {})) != identity:
             raise ContractError('generation model differs from parent identity')
-        if inference['weights']['sha256'] != record['weights_sha256']:
+        if pt_descriptor(inference.get('weights'), 'weights')['sha256'] != record['weights_sha256']:
             raise ContractError('generation weights identity mismatch')
         retained = number == 0 or number % 10 == 0 or number == count
         receipt = registry.get(str(number))
         if receipt is None or receipt.get('inference_sha256') != record['inference_sha256']:
             raise ContractError('missing artifact registry identity')
         if retained or require_artifacts:
-            if artifact_hashes(path, deadline, session=session) != record['artifact_hashes'] or receipt.get('status') != 'retained':
+            if artifact_hashes(path, deadline, session=session, verify_hashes=verify_hashes) != record['artifact_hashes'] or receipt.get('status') != 'retained':
                 raise ContractError('retained generation artifacts mismatch')
         elif receipt.get('status') == 'deleted':
-            if receipt.get('deletion_intent') is not True or any((path / name).exists() for name in ('weights.npz', 'resume.npz', 'resume.json', 'resume.json.tmp')):
+            if receipt.get('deletion_intent') is not True or any((path / name).exists() for name in ('weights.pt', 'resume.pt', 'resume.json', 'resume.json.tmp')):
                 raise ContractError('artifact deletion receipt mismatch')
-        elif receipt.get('status') != 'retained' or artifact_hashes(path, deadline, session=session) != record['artifact_hashes']:
+        elif receipt.get('status') != 'retained' or artifact_hashes(path, deadline, session=session, verify_hashes=verify_hashes) != record['artifact_hashes']:
             raise ContractError('unrecognized generation artifact state')
         if number:
             update_path = directory / 'updates' / f'{number:06}.json'
@@ -324,7 +341,7 @@ def validate_chain(directory: Path, *, require_complete: bool = True, require_ar
 def qualify_ppo(checkpoint: Path, expected_digest: str) -> Json:
     directory = checkpoint.resolve().parent.parent
     with run_lock(directory):
-        state, records = validate_chain(directory)
+        state, records = validate_chain(directory, verify_hashes=False)
         if checkpoint.resolve() != checkpoint_path(directory, state['updates']).resolve() or records[-1]['inference_sha256'] != expected_digest:
             raise ContractError('formal PPO binding requires final committed policy')
         return state
@@ -339,20 +356,22 @@ def owned_binding(directory: Path, generation: int) -> tuple[str, RuntimePolicyB
     # Caller holds the coordinator lifetime lock; do not relax general qualification.
     record = read_json(generation_path(directory, generation))
     path = checkpoint_path(directory, generation)
-    if sha256(path / 'inference.json') != record['inference_sha256'] or sha256(path / 'weights.npz') != record['weights_sha256']:
+    inference = read_json(path / 'inference.json')
+    weights = inspect_pt(path, 'weights', inference.get('weights'))
+    if sha256(path / 'inference.json') != record['inference_sha256'] or weights['sha256'] != record['weights_sha256']:
         raise ContractError('owned frozen policy artifact changed')
     sha = record['inference_sha256']
-    identity = model_id(read_json(path / 'inference.json')['model'])
+    identity = model_id(inference['model'])
     return identity + '-' + sha, RuntimePolicyBinding(identity, {'checkpoint': str(path.resolve()), 'expected_manifest_digest': sha})
 
 
 def commit_generation(directory: Path, state: Json, *, generation: int, update: Json | None, controls: Json, deadline: float = float("inf")) -> Json:
     path = checkpoint_path(directory, generation)
-    hashes = artifact_hashes(path, deadline)
+    hashes = artifact_hashes(path, deadline, verify_hashes=False)
     parent = state.get('generation_sha256')
     update_hash = immutable_json(directory / 'updates' / f'{generation:06}.json', update) if update is not None else None
     record = {'schema_version': 1, 'run_id': state['run_id'], 'generation': generation, 'parent_sha256': parent,
-              'inference_sha256': hashes['inference.json'], 'weights_sha256': hashes['weights.npz'],
+              'inference_sha256': hashes['inference.json'], 'weights_sha256': hashes['weights.pt'],
               'artifact_hashes': hashes, 'accepted_decisions': state.get('accepted_decisions', 0),
               'optimizer_steps': state.get('optimizer_steps', 0), 'update_sha256': update_hash, 'parent_controls': controls}
     if time.monotonic() >= deadline:
@@ -381,7 +400,7 @@ def retain(directory: Path, generation: int, *, deadline: float = float("inf")) 
     registry[str(predecessor)]['deletion_intent'] = True
     atomic_json(directory / 'artifact-registry.json', registry)
     path = checkpoint_path(directory, predecessor)
-    for name in ('weights.npz', 'resume.npz', 'resume.json'):
+    for name in ('weights.pt', 'resume.pt', 'resume.json'):
         if time.monotonic() >= deadline:
             raise TimeoutError('retention deadline')
         (path / name).unlink()
@@ -431,7 +450,8 @@ def validate_collection_parent(manifest: Json, collection_directory: Path, *, on
     if key not in parent_cache:
         if parent not in _OWNED_LOCKS:
             locks.enter_context(run_lock(parent))
-        parent_cache[key] = validate_chain(parent, require_complete=online_context is None, deadline=deadline, session=session)
+        parent_cache[key] = validate_chain(parent, require_complete=online_context is None, deadline=deadline, session=session,
+            verify_hashes=False if online_context is not None else None)
     state, records = parent_cache[key]
     integration = state['identity']['integration']
     if manifest.get('binary_sha256') != integration['binary_sha256'] or manifest.get('server_config_sha256') != integration['server_config_sha256'] or manifest.get('simulator', {}).get('revision') != integration['source_revision'] or manifest.get('simulator', {}).get('spec_sha256') != integration['source_spec_sha256']:

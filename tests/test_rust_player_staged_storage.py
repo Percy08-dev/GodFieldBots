@@ -144,6 +144,22 @@ def test_returns_same_verified_hdd_files_and_final_catalog(tmp_path: Path, seale
         owner.close()
 
 
+def test_normal_promotion_uses_pinned_copy_without_payload_audit(tmp_path: Path, sealed, monkeypatch) -> None:
+    from gf_training import group_pack_db
+    from gf_training import rust_player_promotion as promotion
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("promotion re-read already sealed payloads")
+
+    monkeypatch.setattr(group_pack_db, "verified_pack", unexpected)
+    monkeypatch.setattr(promotion, "validate_database", unexpected, raising=False)
+    monkeypatch.setattr(OriginalFile, "hash", unexpected)
+    _, owner = _promote(tmp_path, sealed)
+    with closing(owner):
+        owner.recheck()
+        assert owner.descriptor["database_sha256"] == sealed[1]["database_sha256"]
+
+
 @pytest.mark.parametrize("number", [errno.EIO, errno.ENOSPC])
 def test_failed_copy_leaves_no_completed_destination_and_can_reuse_same_seal(
     tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch, number: int,
@@ -179,7 +195,7 @@ def test_corrupt_hdd_bytes_are_refused_before_sync_or_publication(
         return write(fd, buffer)
 
     monkeypatch.setattr(os, "write", mutate)
-    with pytest.raises(ValueError, match="SHA-256"):
+    with pytest.raises(sqlite3.DatabaseError, match="not a database"):
         _promote(tmp_path, sealed)
     assert corrupted
     assert not (tmp_path / "hdd/catalog/catalog.sqlite3").exists()
@@ -214,7 +230,7 @@ def test_durable_order_verifies_staged_inodes_before_publish(
 ) -> None:
     from gf_training import rust_player_promotion as promotion
 
-    audit, sync, rename, catalog = promotion.validate_database, os.fsync, os.rename, promotion.catalog_update
+    audit, sync, rename, catalog = promotion.admit_database, os.fsync, os.rename, promotion.catalog_update
     observed = []
 
     def verification(*args, **kwargs):
@@ -235,7 +251,7 @@ def test_durable_order_verifies_staged_inodes_before_publish(
         observed.append("catalog")
         return catalog(*args, **kwargs)
 
-    monkeypatch.setattr(promotion, "validate_database", verification)
+    monkeypatch.setattr(promotion, "admit_database", verification)
     monkeypatch.setattr(promotion, "catalog_update", catalog_seal)
     monkeypatch.setattr(os, "fsync", file_sync)
     monkeypatch.setattr(os, "rename", install)
@@ -284,7 +300,7 @@ def test_overlap_joins_staged_file_sync_and_audit_before_publication_or_cleanup(
 ) -> None:
     from gf_training import rust_player_promotion as promotion
 
-    audit, sync, rename = promotion.validate_database, os.fsync, os.rename
+    audit, sync, rename = promotion.admit_database, os.fsync, os.rename
     audit_failure = ValueError("injected staged audit failure")
     sync_failure = OSError(errno.EIO, "injected staged file sync failure")
     sync_started, audit_done, sync_done = (threading.Event() for _ in range(3))
@@ -325,7 +341,7 @@ def test_overlap_joins_staged_file_sync_and_audit_before_publication_or_cleanup(
         final_renames.append(target)
         return rename(source, target, **kwargs)
 
-    monkeypatch.setattr(promotion, "validate_database", verification)
+    monkeypatch.setattr(promotion, "admit_database", verification)
     monkeypatch.setattr(os, "fsync", file_sync)
     monkeypatch.setattr(os, "rename", install)
     if failure is None:
@@ -382,7 +398,7 @@ def test_overlap_rejects_rewrite_and_restore_before_audit(
     monkeypatch.setattr(promotion, "_sync_staged_files", sync_then_restore)
     monkeypatch.setattr(promotion, "OriginalFile", open_original)
     monkeypatch.setattr(os, "rename", install)
-    with pytest.raises(ValueError, match="staged HDD files changed during sync or audit"):
+    with pytest.raises(ValueError, match="staged HDD files changed during sync or admission"):
         _promote(tmp_path, sealed, overlap_file_sync=True)
     assert not final.exists()
     assert not (tmp_path / "hdd/catalog/catalog.sqlite3").exists()

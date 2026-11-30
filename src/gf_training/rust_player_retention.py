@@ -551,7 +551,8 @@ def _audit_artifact_generation(parent_directory: Path, state: Json, prepared: Js
         if row['status'] == 'retained':
             if row['deletion_intent'] is not None or row['deletion_receipt'] is not None:
                 raise ContractError('retained artifact has retirement records')
-            original = OriginalFile(directory / name, deadline)
+            original = OriginalFile(directory / name, deadline,
+                **({"expected_sha256": checksum} if name.endswith(".pt") else {}))
             try:
                 if original.sha256 != checksum:
                     raise ContractError('retained artifact checksum differs')

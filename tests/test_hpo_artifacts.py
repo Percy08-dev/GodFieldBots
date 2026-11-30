@@ -5,7 +5,6 @@ import sys
 import time
 from dataclasses import asdict, replace
 
-import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -13,7 +12,8 @@ torch = pytest.importorskip("torch")
 from gf_common.domain import ContractError, canonical
 from gf_models.arrays import atomic_json, sha256
 from gf_models.hpo_config import model_defaults_v5
-from gf_models.sharded_arrays import read_bundle, read_json, write_bundle
+from gf_models.pt import read_pt
+from gf_models.sharded_arrays import read_json
 from gf_models.structured_artifacts import (
     inspect_game_inference_v3,
     inspect_game_inference_v4,
@@ -25,6 +25,7 @@ from gf_models.structured_sealed import SealedScan, inspect_retained_game_infere
 from gf_training.hpo_artifacts import read_resume
 from gf_training.hpo_config import HPOTrainingConfig
 from gf_training.hpo_numeric import HpoLearner
+from tests.neural_pt_support import rewrite_checkpoint_payload
 from tests.test_card_instance_learning import ACTIONS, RESUME, RULES
 from tests.test_hpo_numeric import learner_for, rollout_for
 from tests.test_structured_learning import assert_same_learners
@@ -163,26 +164,24 @@ def test_configured_adam_recipe_and_exact_resume_continue(tmp_path):
 def test_rehashed_resume_corruption_atomic_rejection(tmp_path, corruption):
     _learner, directory, _ = saved(tmp_path)
     manifest = read_json(directory / "resume.json")
-    arrays = {key: value.copy() for key, value in read_bundle(directory, manifest["state"]).items()}
+    payload = read_pt(directory, 'resume', manifest['state'])
     if corruption == "pcg":
-        manifest["shuffle_rng"]["state"]["inc"] = 2
+        payload['shuffle_rng']['state']['inc'] = 2
     elif corruption == "recipe":
         manifest["training_recipe"]["epochs"] += 1
     elif corruption == "adam":
         manifest["optimizer_recipe"]["lr"] = .001
     else:
-        key = next(name for name in arrays if name.endswith("exp_avg_sq"))
+        moment = next(iter(payload['optimizer']['state'].values()))
         if corruption == "negative_moment":
-            arrays[key].flat[0] = -1
+            moment['exp_avg_sq'].view(-1)[0] = -1
         elif corruption == "step":
-            arrays[next(name for name in arrays if name.endswith(".step"))] = np.asarray(0, np.int64)
+            moment['step'].zero_()
         elif corruption == "missing_tensor":
-            del arrays[key]
+            del moment['exp_avg_sq']
         else:
-            arrays["rng.torch_cpu"] = np.ones(3, np.uint8)
-        for name in manifest["state"]["files"]:
-            (directory / name).unlink()
-        manifest["state"] = write_bundle(directory, "resume", arrays, shard_bytes=524288)
+            payload['torch_cpu_rng'] = torch.ones(3, dtype=torch.uint8)
+    manifest['state'] = rewrite_checkpoint_payload(directory, 'resume', payload)
     atomic_json(directory / "resume.json", manifest)
     pristine = learner_for()
     before = {name: value.clone() for name, value in pristine.network.state_dict().items()}
@@ -211,11 +210,9 @@ def test_missing_weight_and_legacy_format_not_reinterpreted(tmp_path):
         inspect_game_inference_v3(directory, **{**inference_args(learner, receipt),
             "expected_digest": sha256(directory / "inference.json")})
     manifest["schema_version"] = 5
-    arrays = {key: value for key, value in read_bundle(directory, manifest["weights"]).items()}
-    arrays.pop(next(iter(arrays)))
-    for name in manifest["weights"]["files"]:
-        (directory / name).unlink()
-    manifest["weights"] = write_bundle(directory, "weights", arrays, shard_bytes=524288)
+    payload = read_pt(directory, 'weights', manifest['weights'])
+    payload.pop(next(iter(payload)))
+    manifest['weights'] = rewrite_checkpoint_payload(directory, 'weights', payload)
     atomic_json(directory / "inference.json", manifest)
     with pytest.raises(ContractError):
         inspect_game_inference_v4(directory, **{**inference_args(learner, receipt),

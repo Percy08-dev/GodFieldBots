@@ -1,7 +1,6 @@
 """Lazy Torch model, public inference artifacts and exact numerical recipe."""
 from __future__ import annotations
 
-import json
 import math
 from dataclasses import asdict
 from pathlib import Path
@@ -18,16 +17,17 @@ from gf_common.domain import (
     canonical,
     closed,
 )
-from gf_models.arrays import atomic_json, load_arrays, save_arrays, sha256
+from gf_models.adam_state import capture_weights, restore_pt_weights
+from gf_models.arrays import MAX_ARRAY_BYTES, atomic_json
 from gf_models.config import MLPModelConfig, mlp_model_config
 from gf_models.encoder import feature_names, signature
 from gf_models.features import critic_indices
+from gf_models.pt import inspect_pt, read_weights_pt, save_pt
+from gf_models.sharded_arrays import read_json
 from gf_models.torch_runtime import (
     NUMERICS,
-    restore_weights,
     runtime_metadata,
     torch_runtime,
-    weights,
 )
 
 
@@ -57,8 +57,9 @@ def make_network(model: MLPModelConfig, seed: int) -> Any:
 
 
 def save_artifact(network: Any, directory: Path, model: MLPModelConfig, action_hash: str) -> Json:
+    captured = capture_weights(network)
     directory.mkdir(parents=True, exist_ok=False)
-    tensors = save_arrays(directory / 'weights.npz', weights(network))
+    tensors = save_pt(directory, 'weights', captured)
     result = {"schema_version": 1, "model": {**asdict(model), "checkpoint": None},
               "runtime": runtime_metadata(), "numerics": NUMERICS, "transform": "signed-log1p-fp32-v1",
               "encoder_signature": signature(model.encoder), "features": feature_names(model.encoder),
@@ -76,9 +77,7 @@ def inspect_artifact(directory: Path, *, expected_digest: str | None = None, act
     import time
     if time.monotonic() >= deadline:
         raise TimeoutError('MLP artifact deadline')
-    if expected_digest is not None and sha256(directory / 'inference.json') != expected_digest:
-        raise ContractError('MLP manifest hash mismatch')
-    result = json.loads((directory / 'inference.json').read_text())
+    result = read_json(directory / 'inference.json', expected_digest=expected_digest)
     closed(result, {'schema_version', 'model', 'runtime', 'numerics', 'transform', 'encoder_signature', 'features',
                     'critic_indices', 'weights', 'simulator_contract_revision', 'policy_input_version', 'catalog',
                     'end_projection_version', 'reward_version', 'generator_version', 'scorer_version', 'action_config_hash'})
@@ -95,13 +94,14 @@ def inspect_artifact(directory: Path, *, expected_digest: str | None = None, act
         raise ContractError('MLP model recipe mismatch')
     if action_config_hash is not None and result['action_config_hash'] != action_config_hash:
         raise ContractError('MLP action recipe mismatch')
-    load_arrays(directory / 'weights.npz', result['weights'])
+    inspect_pt(directory, 'weights', result['weights'], max_bytes=MAX_ARRAY_BYTES)
     return result
 
 
 def load_artifact(directory: Path, **options: Any) -> tuple[Any, Json]:
     result = inspect_artifact(directory, **options)
     network = make_network(mlp_model_config(result['model']), 0)
-    restore_weights(network, load_arrays(directory / 'weights.npz', result['weights']))
+    restore_pt_weights(network, read_weights_pt(directory, result['weights'],
+        max_bytes=MAX_ARRAY_BYTES, deadline=options.get('deadline', float('inf'))))
     network.eval()
     return network, result

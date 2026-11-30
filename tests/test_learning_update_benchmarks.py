@@ -36,7 +36,7 @@ def test_prepare_resolves_each_numeric_directory_and_preserves_repeated_basename
             numeric=parent/'numeric'/f'batch-{generation:06d}'
             numeric.mkdir(parents=True)
             immutable_json(numeric/'rollout.json',{'generation':generation})
-            blob=numeric/'rollout-000000.json'
+            blob=numeric/'rollout.pt'
             immutable_json(blob,{'unique':f'{kind}-{generation}'})
             expected[str(blob)]=sha256(blob)
             update=parent/f'update-{generation}.json'

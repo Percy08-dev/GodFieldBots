@@ -10,6 +10,7 @@ import pytest
 from gf_common.domain import canonical
 from gf_training.native_structured_session import NativeStructuredSource
 from gf_training.structured_ppo import _train_component_ppo
+from tests.neural_pt_support import snapshot_tensors
 from tests.structured_ppo_support import component_http as fresh_component_http
 from tests.structured_ppo_support import configuration
 
@@ -156,7 +157,6 @@ def test_native_exact_continuous_two_vs_one_boundary_pause_resume(tmp_path, monk
 
     from gf_cli.config import LoadedConfig
     from gf_common.domain import digest
-    from gf_models.sharded_arrays import read_bundle
     from gf_training.structured_ppo import _NativeComponentOps, _train_native_component_ppo
     loaded = configuration(tmp_path)
     config = replace(loaded.config, preprocessing=replace(loaded.config.preprocessing, backend='rust'))
@@ -180,14 +180,17 @@ def test_native_exact_continuous_two_vs_one_boundary_pause_resume(tmp_path, monk
         right = tmp_path / 'resumed/artifacts/000002'
         original = json.loads((left / manifest_name).read_text())
         restored = json.loads((right / manifest_name).read_text())
-        arrays1, arrays2 = read_bundle(left, original[bundle_key]), read_bundle(right, restored[bundle_key])
+        arrays1, arrays2 = snapshot_tensors(left, original[bundle_key]), snapshot_tensors(right, restored[bundle_key])
         assert arrays1.keys() == arrays2.keys()
         for key in arrays1:
             assert arrays1[key].dtype == arrays2[key].dtype and arrays1[key].shape == arrays2[key].shape
             assert arrays1[key].tobytes() == arrays2[key].tobytes(), key
         if manifest_name == 'resume.json':
-            assert canonical(original['parameter_states']) == canonical(restored['parameter_states'])
-            assert canonical(original['shuffle_rng']) == canonical(restored['shuffle_rng'])
+            from gf_models.pt import read_pt
+            one = read_pt(left, 'resume', original['state'])
+            two = read_pt(right, 'resume', restored['state'])
+            assert one['parameter_names'] == two['parameter_names']
+            assert one['shuffle_rng'] == two['shuffle_rng']
     for number in (0, 1, 2):
         left = json.loads((tmp_path / 'continuous/generations' / f'{number:06}.json').read_text())
         right = json.loads((tmp_path / 'resumed/generations' / f'{number:06}.json').read_text())

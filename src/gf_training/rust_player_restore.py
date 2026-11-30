@@ -16,13 +16,14 @@ from gf_common.rust_player import (
     validate_operation,
     validate_prepared,
 )
+from gf_models.pt import file_identity, payload_files
 from gf_models.structured_sealed import (
     inspect_retained_game_artifact_v3,
     inspect_retained_game_artifact_v4,
 )
 from gf_training.group_pack_pool import PackedArtifactPool
 from gf_training.group_pack_source import OriginalFile
-from gf_training.hpo_owned_restore import _ColdScan, _decode_banks_data
+from gf_training.hpo_owned_restore import _ColdScan, _decode_banks_data, _decode_checkpoint
 from gf_training.hpo_update_storage import (
     check_cold_update_inventory,
     compressed_updates,
@@ -163,12 +164,12 @@ class RustResumeAudit:
                 recipe = loaded.config.hpo_spec['training_recipe']
                 self.artifact = inspect_retained_game_artifact_v4(target,
                     expected_inference_digest=self.current['inference_sha256'], actions=loaded.config.actions,
-                    rules=card_instance_rules(), scan=self.scan, training_recipe=recipe,
+                    rules=card_instance_rules(), scan=self.scan, _verify_hashes=False, training_recipe=recipe,
                     optimizer_recipe=adam_recipe(recipe['adam_learning_rate'], recipe['adam_beta1'], recipe['adam_beta2'], recipe['adam_epsilon']))
             else:
                 self.artifact = inspect_retained_game_artifact_v3(target,
                     expected_inference_digest=self.current['inference_sha256'], actions=loaded.config.actions,
-                    rules=card_instance_rules(), scan=self.scan)
+                    rules=card_instance_rules(), scan=self.scan, _verify_hashes=False)
             assert self.artifact.resume is not None
             if self.artifact.files != self.current['artifact_files'] or self.artifact.resume['resume_identity'] != self.state['resume_identity']:
                 raise ContractError('actual full saved pair differs from paused generation')
@@ -276,11 +277,11 @@ class RustRestoredPolicy:
         self.manifest = audit.scan.object(self.directory / 'inference.json', record['inference_sha256'])
         self.resume_manifest = audit.scan.object(self.directory / 'resume.json', record['resume_sha256']) if generation == audit.state['updates'] else None
         try:
-            for name, checksum in {'inference.json': record['inference_sha256'], **self.manifest['weights']['files'],
-                    **({'resume.json': record['resume_sha256'], **self.resume_manifest['state']['files']} if self.resume_manifest else {})}.items():
-                original = OriginalFile(self.directory / name, audit.deadline)
+            for name, checksum in {'inference.json': record['inference_sha256'], **payload_files(self.manifest['weights'], 'weights'),
+                    **({'resume.json': record['resume_sha256'], **payload_files(self.resume_manifest['state'], 'resume')} if self.resume_manifest else {})}.items():
+                original = OriginalFile(self.directory / name, audit.deadline, expected_sha256=checksum)
                 self._held[name] = original
-                if original.sha256 != checksum:
+                if self.files.get(name) != checksum:
                     raise ContractError('actual held restored saved original differs')
             self.inference = _decode_banks_data(self.directory, self.manifest['weights'], model=self.model,
                 maximum=MAX_BANK_BYTES, budget=audit.budget, scan=audit.scan,
@@ -304,10 +305,13 @@ class RustRestoredPolicy:
                         raise ContractError('restored Model3 inference tensor content differs')
                     del array
             if self.resume_manifest is not None:
-                self.resume = _decode_banks_data(self.directory, self.resume_manifest['state'], model=self.model,
-                    maximum=MAX_BANK_BYTES - self.inference.admitted_bytes, budget=audit.budget, scan=audit.scan,
-                    partial_banks=audit._partial_banks, decodes=audit._decodes)
-                audit._partial_banks.remove(self.resume)
+                self.resume = _decode_checkpoint(self.directory, 'resume', self.resume_manifest['state'],
+                    model=self.model, scan=audit.scan, decodes=audit._decodes)
+            for name, original in self._held.items():
+                original.recheck()
+                path = self.directory / name
+                if name.endswith('.pt') and file_identity(original.identity) != audit.scan.payloads[path][0]:
+                    raise ContractError('held restored PT inode differs from acquired data')
             self._inference_backings = _backings(self.inference)
             self.current_bank_identity = digest({'kind': 'rust-player-restored-backing-v1',
                 'original_lineage_identity': self.identity, 'inference_backings': self._inference_backings})
@@ -343,7 +347,7 @@ class RustRestoredPolicy:
         return {'input_contract': EXTERNAL_INPUT_CONTRACT, 'policy_options': binding.policy_options,
             'inference_manifest': self.manifest, 'files': [{'path': name, 'sha256': original.sha256,
                 'identity': [getattr(original.identity, key) for key in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')]}
-                for name, original in sorted(self._held.items()) if name == 'inference.json' or name.startswith('weights-')]}
+                for name, original in sorted(self._held.items()) if name == 'inference.json' or name == 'weights.pt']}
 
     def retain(self, owner: object) -> _PolicyLease:
         self.require()
@@ -354,9 +358,8 @@ class RustRestoredPolicy:
     def retire_resume(self) -> None:
         self.require()
         if self.resume is not None:
-            self.resume.close()
             self.resume = None
-        inference_files = {'inference.json', *self.manifest['weights']['files']}
+        inference_files = {'inference.json', *payload_files(self.manifest['weights'], 'weights')}
         for name, original in tuple(self._held.items()):
             if name not in inference_files:
                 original.close()
@@ -369,7 +372,7 @@ class RustRestoredPolicy:
         if self._consumers:
             raise ContractError('actual restored-policy consumers remain live')
         if self.resume is not None:
-            self.resume.close()
+            self.resume = None
         if self.inference is not None:
             self.inference.close()
         from gf_training.group_pack_resources import close_resources

@@ -237,7 +237,7 @@ def test_external_original_mutation_after_load_invalidates_finalization(tmp_path
     directory = Path(execution.policy_options["checkpoint"])
     artifacts.load_game_inference_v3(directory, expected_digest=sha256(directory / "inference.json"),
         model=model, binding=binding, action_config_hash=ACTION_HASH, action_contract=LAYOUT.action_contract, rules=RULES)
-    path = next(directory.glob("weights-*.npz"))
+    path = next(directory.glob("weights.pt"))
     if mutation == "append":
         path.write_bytes(path.read_bytes() + b"late mutation")
     elif mutation == "replace":
@@ -524,7 +524,7 @@ def test_retained_original_expectations_are_independent_of_all_returned_nested_m
     returned["policy_options"]["inference"]["device"] = "cuda:0"
     returned["files"][0]["identity"][0] += 1
     final = owner.finalize(deadline=time.monotonic() + 30)
-    final["policies"][label]["inference_manifest"]["weights"]["files"].clear()
+    final["policies"][label]["inference_manifest"]["weights"].clear()
     assert owner.journal_metadata(label) == original
     assert owner.finalize(deadline=time.monotonic() + 30)["policies"][label] == original
     owner.release()
@@ -533,7 +533,7 @@ def test_retained_original_expectations_are_independent_of_all_returned_nested_m
 @pytest.mark.parametrize("phase", ["before_child_load", "after_child_load"])
 def test_original_mutation_around_real_worker_load_never_yields_healthy_inputs(tmp_path, phase):
     owner, _, execution, _, _, _, _ = saved(tmp_path)
-    path = next(Path(execution.policy_options["checkpoint"]).glob("weights-*.npz"))
+    path = next(Path(execution.policy_options["checkpoint"]).glob("weights.pt"))
 
     async def run():
         ledger = ReservationLedger()

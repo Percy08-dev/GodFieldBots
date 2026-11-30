@@ -16,6 +16,7 @@ from typing import Any
 from gf_common.domain import ContractError, Json, RuntimePolicyBinding, digest
 from gf_common.structured import INPUT_RECIPE, ActionConfigV2
 from gf_models.config import PPOTrainingConfig, SequencePPOTrainingConfig
+from gf_models.pt import payload_files
 from gf_models.sharded_arrays import read_json
 from gf_models.structured_binding import (
     ConfiguredNeuralModelV2,
@@ -187,7 +188,7 @@ def project(plan: CollectionPlan, numeric: Path, config: Any, learner_label: str
         count = len(rollout)
         del rollout
         source._snapshot.recheck()  # original evidence before the first Adam request.
-        yield count, source.proof, {'rollout.json': numeric_hash, **manifest['data']['files']}
+        yield count, source.proof, {'rollout.json': numeric_hash, **payload_files(manifest['data'], 'rollout')}
 
 
 async def _train_component_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 'fresh',

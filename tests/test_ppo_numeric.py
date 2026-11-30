@@ -9,7 +9,8 @@ from gf_common.domain import ContractError
 from gf_models.config import MLPModelConfig
 from gf_models.encoder import feature_names
 from gf_models.mlp.features import critic_indices, encode_decision
-from gf_models.mlp.model import make_network, weights
+from gf_models.mlp.model import make_network
+from gf_models.torch_runtime import weights
 from gf_training.ppo import RolloutDecision, gae, normalize_advantages, read_rollout, write_rollout
 
 
@@ -97,8 +98,11 @@ def test_rollout_hashes_typed_arrays_and_exact_optimizer_restore(tmp_path):
     from gf_models.mlp.arrays import sha256
     from gf_training.ppo_numeric import Learner
     learner, decisions = synthetic_decisions()
+    from gf_training.ppo import EpisodeRollout
+    decisions = EpisodeRollout(decisions, (0, 0, len(decisions)))
     write_rollout(tmp_path / 'rollout', decisions)
     loaded = read_rollout(tmp_path / 'rollout', sha256(tmp_path / 'rollout' / 'rollout.json'))
+    assert loaded.episode_offsets == (0, 0, len(decisions))
     for actual, expected in zip(loaded, decisions, strict=True):
         np.testing.assert_array_equal(actual.actor, expected.actor)
         assert actual.selected == expected.selected
@@ -119,9 +123,9 @@ def test_rollout_hashes_typed_arrays_and_exact_optimizer_restore(tmp_path):
     assert learner.steps == restored.steps
     for name, tensor in weights(learner.network).items():
         np.testing.assert_array_equal(tensor, weights(restored.network)[name])
-    path = tmp_path / 'generation' / 'resume.npz'
+    path = tmp_path / 'generation' / 'resume.pt'
     path.write_bytes(path.read_bytes() + b'x')
-    with pytest.raises(ContractError, match='hash'):
+    with pytest.raises(ContractError, match='size'):
         restored.restore(tmp_path / 'generation')
 
 

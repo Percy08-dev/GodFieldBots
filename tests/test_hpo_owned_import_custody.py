@@ -143,12 +143,12 @@ def test_actual_decoder_failure_keeps_envelope_through_arrays_and_trace(tmp_path
 def test_decode_admission_failure_does_not_leave_unbacked_live_receipt(paused_parent,monkeypatch):
     import inspect
     lock,imported,account,phase=cold(paused_parent)
-    reserve=account.reserve
+    reserve=phase.reserve
     primary=ValueError('decode admission denied before allocation')
     def denied(size,**options):
-        if inspect.currentframe().f_back.f_code.co_name=='_decode_banks_data': raise primary
+        if inspect.currentframe().f_back.f_code.co_name=='_decode_checkpoint': raise primary
         return reserve(size,**options)
-    monkeypatch.setattr(account,'reserve',denied)
+    monkeypatch.setattr(phase,'reserve',denied)
     try:
         with pytest.raises(ValueError) as failed: load(imported)
         assert failed.value is primary and imported._closed

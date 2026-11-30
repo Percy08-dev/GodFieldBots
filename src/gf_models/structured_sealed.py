@@ -6,20 +6,17 @@ admission or current producer equality is used. Active C1 loaders remain strict.
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 import re
 import stat
 import time
-import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from math import prod
 from pathlib import Path
 from typing import Any, BinaryIO
-
-import numpy as np
 
 from gf_common import hpo_update_bytes
 from gf_common.action_contract import ActionContract
@@ -39,7 +36,9 @@ from gf_common.domain import (
 )
 from gf_common.structured import GENERATOR_V2, INPUT_RECIPE
 from gf_common.structured_layout import StructuredLayout, layout_for_contract
-from gf_models.sharded_arrays import MAX_MANIFEST_BYTES, _pairs, validate_bundle_metadata
+from gf_models.arrays import sha256
+from gf_models.pt import open_pt, payload_files, pt_descriptor, read_pt_stream
+from gf_models.sharded_arrays import MAX_MANIFEST_BYTES, _pairs
 from gf_models.structured_binding import (
     check_input_binding,
     check_input_binding_game_v3,
@@ -104,6 +103,8 @@ class SealedScan:
         integer(max_owned_bytes, 1, MAX_SEALED_SCAN_BYTES)
         self.limit, self.deadline, self.retained, self.peak = max_owned_bytes, deadline, 0, 0
         self.files: dict[Path, tuple[tuple[int, ...], str]] = {}
+        self.payloads: dict[Path, tuple[tuple[int, ...], Json]] = {}
+        self.payload_hashes: set[Path] = set()
         self.inventories: dict[Path, tuple[str, ...]] = {}
         self.directory_inventories: dict[Path, tuple[Any,tuple[str,...]]] = {}
 
@@ -267,6 +268,7 @@ class SealedScan:
 
     def finalize(self) -> None:
         self.check()
+        self.recheck_pt()
         self.recheck_directories()
         self.charge(128 * len(self.files) + 512, temporary=True)
         snapshots = list(self.files.items())
@@ -284,48 +286,48 @@ class SealedScan:
             self.check()
         self.check()
 
-    def bundle(self, directory: Path, bundle: Json, *, optimizer_steps: int | None = None) -> Json:
-        descriptors = validate_bundle_metadata(bundle, max_decoded_bytes=12 * 1024**3)
-        self.charge(128 * len(descriptors) + 512)
-        for name, sha in bundle['files'].items():
-            basename(name)
-            checksum(sha)
-        for shard in bundle['shards']:
-            name, metadata = shard['file'], shard['metadata']
-            sidecar = self.object(directory / name.replace('.npz', '.json'), bundle['files'][name.replace('.npz', '.json')])
-            if canonical(sidecar) != canonical(metadata):
-                raise ContractError('sealed shard sidecar differs from inline metadata')
-            with self.file(directory / name, bundle['files'][name]) as (source, info):
-                decoded = sum(item['bytes'] for item in metadata['arrays'].values())
-                self.charge(32 * info.st_size + 3 * decoded + 65536, temporary=True)
-                with zipfile.ZipFile(source) as archive:
-                    entries = archive.infolist()
-                    if len(entries) != len(metadata['arrays']) or {item.filename for item in entries} != {key + '.npy' for key in metadata['arrays']}:
-                        raise ContractError('sealed archive member ownership mismatch')
-                    for entry in entries:
-                        self.check()
-                        spec = metadata['arrays'][entry.filename[:-4]]
-                        if entry.file_size > spec['bytes'] + 4096:
-                            raise ContractError('sealed NPY member exceeds admitted bytes')
-                        with archive.open(entry) as raw:
-                            version = np.lib.format.read_magic(raw)
-                            reader = {(1, 0): np.lib.format.read_array_header_1_0, (2, 0): np.lib.format.read_array_header_2_0}.get(version)
-                            if reader is None:
-                                raise ContractError('unsupported sealed NPY version')
-                            shape, _, dtype = reader(raw, max_header_size=4096)
-                            if list(shape) != spec['shape'] or str(dtype) != spec['dtype'] or dtype.hasobject or raw.tell() + spec['bytes'] != entry.file_size:
-                                raise ContractError('sealed NPY header/payload mismatch')
-                    for entry in entries:
-                        self.check()
-                        encoded = archive.read(entry)
-                        value = np.load(io.BytesIO(encoded), allow_pickle=False)
-                        if not np.isfinite(value).all() or entry.filename.endswith('.exp_avg_sq.npy') and np.any(value < 0):
-                            raise ContractError('invalid sealed tensor value/Adam variance')
-                        if entry.filename.endswith('.step.npy') and optimizer_steps is not None:
-                            integer(int(value), 1, optimizer_steps)
-                        del value, encoded
-                        self.check()
-        return descriptors
+    def pt(self, directory: Path, prefix: str, raw: Any, *, decode: bool = False,
+           verify_hashes: bool | None = None, _admitted_decode: bool = False) -> Any:
+        """Hold the expected checksum and exact identity independently of I/O."""
+        from gf_common.artifact_hash_policy import verify_hashes_enabled
+        info = pt_descriptor(raw, prefix)
+        path = directory / info['file']
+        verify = verify_hashes_enabled() if verify_hashes is None else verify_hashes
+        verify = verify and path not in self.payload_hashes
+        self.check()
+        with open_pt(path, info) as (source, before):
+            current = (_identity(before), info.copy())
+            previous = self.payloads.get(path)
+            if previous is not None and previous != current:
+                raise ContractError('sealed neural PT identity/descriptor mismatch')
+            if verify:
+                self.charge(min(info['size'], 1024**2), temporary=True)
+                if sha256(path, self.deadline, _source=source) != info['sha256']:
+                    raise ContractError('sealed neural PT hash mismatch')
+            if decode:
+                if not _admitted_decode:
+                    self.charge(info['tensor_bytes'] + 8 * (info['size'] - info['tensor_bytes']), temporary=True)
+                payload = read_pt_stream(source, info)
+            else:
+                payload = None
+        if previous is None:
+            self.charge(1024 + len(str(path).encode()))
+            self.payloads[path] = current
+        if verify:
+            self.payload_hashes.add(path)
+        self.check()
+        return payload
+
+    def original_identity(self, path: Path) -> tuple[int, ...]:
+        if path in self.payloads:
+            return self.payloads[path][0]
+        return self.files[path][0]
+
+    def recheck_pt(self) -> None:
+        for path, (identity, _) in self.payloads.items():
+            self.check()
+            if _identity(path.lstat()) != identity:
+                raise ContractError('sealed neural payload changed')
 
 
 def validate_recorded_semantics(value: Json, model: Any) -> None:
@@ -501,6 +503,7 @@ def _inference_document(inference: Json, action_contract: Any, purpose: str, syn
                         context: _SealedContextV3 | None = None) -> tuple[Json, Any, Json]:
     semantic_keys, class_keys = (SEMANTIC_KEYS, CLASSIFICATION) if context is None else (context.semantic_keys, context.class_keys)
     schema = 3 if context is None else context.schema
+    weights = pt_descriptor(inference.get('weights'), 'weights')
     closed(inference, {'schema_version', 'kind', 'model', 'architecture_identity', 'action_config_hash', 'producer', 'weights'} | semantic_keys | class_keys)
     if context is None:
         check_input_binding({key: inference[key] for key in class_keys}, action_contract=action_contract, purpose=purpose, synthetic_capacity=synthetic_capacity)
@@ -519,26 +522,25 @@ def _inference_document(inference: Json, action_contract: Any, purpose: str, syn
     if inference['architecture_identity'] != recorded_architecture_identity(model, **options):
         raise ContractError('sealed architecture identity mismatch')
     checksum(inference['action_config_hash'])
-    if inference['weights'].get('prefix') != 'weights':
-        raise ContractError('sealed inference weights prefix mismatch')
-    weights = validate_bundle_metadata(inference['weights'])
     expected_weights = parameter_shapes(model, **options)
-    if set(weights) != set(expected_weights) or any(weights[key]['dtype'] != 'float32' or weights[key]['shape'] != list(shape) for key, shape in expected_weights.items()):
-        raise ContractError('sealed named weight descriptors mismatch')
+    if weights['tensor_bytes'] != 4 * sum(prod(shape) for shape in expected_weights.values()):
+        raise ContractError('sealed named weight storage mismatch')
     return inference, model, expected_weights
 
 
 def _inspect_retained_artifact(directory: Path, *, expected_inference_digest: str, action_contract: Any,
-                              purpose: str, synthetic_capacity: bool, scan: SealedScan, context: _SealedContextV3 | None = None) -> SealedArtifact:
+                              purpose: str, synthetic_capacity: bool, scan: SealedScan, context: _SealedContextV3 | None = None,
+                              decode: bool = False, verify_hashes: bool | None = None) -> SealedArtifact:
     semantic_keys, class_keys = (SEMANTIC_KEYS, CLASSIFICATION) if context is None else (context.semantic_keys, context.class_keys)
     schema = 3 if context is None else context.schema
-    inference, model, expected_weights = _inference_metadata(directory, expected_inference_digest, action_contract,
+    inference, model, shapes = _inference_metadata(directory, expected_inference_digest, action_contract,
                                                             purpose, synthetic_capacity, scan, context)
     resume = scan.object(directory / 'resume.json')
     metadata = {} if context is None else context.resume_metadata()
     optimizer_recipe = ADAM if context is None else context.optimizer(model)
+    pt_descriptor(resume.get('state'), 'resume')
     closed(resume, {'schema_version', 'kind', 'inference_digest', 'model', 'binding', 'resume_identity', 'producer',
-        'optimizer_steps', 'optimizer_recipe', 'parameter_states', 'cuda_rng_count', 'shuffle_rng', 'state'} | ({'action_config_hash'} if context is not None else set()) | semantic_keys | class_keys | set(metadata))
+        'optimizer_steps', 'optimizer_recipe', 'cuda_rng_count', 'state'} | ({'action_config_hash'} if context is not None else set()) | semantic_keys | class_keys | set(metadata))
     if context is None:
         check_input_binding({key: resume[key] for key in class_keys}, action_contract=action_contract, purpose=purpose, synthetic_capacity=synthetic_capacity)
     else:
@@ -569,42 +571,24 @@ def _inspect_retained_artifact(directory: Path, *, expected_inference_digest: st
     integer(resume['optimizer_steps'], 0, 2**31 - 1)
     integer(resume['cuda_rng_count'], 0, 1024)
     if (binding.device == 'cpu' and resume['cuda_rng_count'] != 0
-            or binding.device != 'cpu' and resume['cuda_rng_count'] == 0 or resume['state'].get('prefix') != 'resume'):
-        raise ContractError('sealed recorded device/RNG/state prefix mismatch')
-    states = resume['parameter_states']
-    if not isinstance(states, dict) or set(states) != set(expected_weights):
-        raise ContractError('sealed Adam parameter ownership mismatch')
-    expected: Json = {'rng.torch_cpu': {'dtype': 'uint8', 'shape': None}}
-    expected.update({f'rng.torch_cuda.{index}': {'dtype': 'uint8', 'shape': None} for index in range(resume['cuda_rng_count'])})
-    for name, shape in expected_weights.items():
-        state = closed(states[name], {'present'})
-        if type(state['present']) is not bool:
-            raise ContractError('sealed Adam presence boolean required')
-        if state['present']:
-            expected['adam.' + name + '.step'] = {'dtype': 'int64', 'shape': []}
-            for key in ('exp_avg', 'exp_avg_sq'):
-                expected[f'adam.{name}.{key}'] = {'dtype': 'float32', 'shape': list(shape)}
-    descriptors = validate_bundle_metadata(resume['state'])
-    if set(expected) != set(descriptors) or any(descriptors[key]['dtype'] != item['dtype'] or item['shape'] is not None and descriptors[key]['shape'] != item['shape'] for key, item in expected.items()):
-        raise ContractError('sealed Adam/RNG descriptors mismatch')
-    for key in expected:
-        if key.startswith('rng.') and (len(descriptors[key]['shape']) != 1 or descriptors[key]['shape'][0] == 0):
-            raise ContractError('sealed RNG byte vector required')
-    shuffle = closed(resume['shuffle_rng'], {'bit_generator', 'state', 'has_uint32', 'uinteger'})
-    nested = closed(shuffle['state'], {'state', 'inc'})
-    if shuffle['bit_generator'] != 'PCG64':
-        raise ContractError('sealed PCG64 required')
-    integer(nested['state'], 0, 2**128 - 1)
-    integer(nested['inc'], 1, 2**128 - 1)
-    if nested['inc'] % 2 != 1:
-        raise ContractError('sealed PCG64 odd increment required')
-    integer(shuffle['has_uint32'], 0, 1)
-    integer(shuffle['uinteger'], 0, 2**32 - 1)
-    files = {**inference['weights']['files'], **resume['state']['files'], 'inference.json': expected_inference_digest,
-             'resume.json': scan.files[directory / 'resume.json'][1]}
+            or binding.device != 'cpu' and resume['cuda_rng_count'] == 0):
+        raise ContractError('sealed recorded device/RNG mismatch')
+    files = {**payload_files(inference['weights'], 'weights'), **payload_files(resume['state'], 'resume'),
+             'inference.json': expected_inference_digest, 'resume.json': scan.files[directory / 'resume.json'][1]}
     scan.inventory(directory, set(files))
-    scan.bundle(directory, inference['weights'])
-    scan.bundle(directory, resume['state'], optimizer_steps=resume['optimizer_steps'])
+    weights = scan.pt(directory, 'weights', inference['weights'], decode=decode, verify_hashes=verify_hashes)
+    if decode:
+        from gf_models.adam_state import weight_shapes
+        weight_shapes(weights, shapes)
+        weight_order = list(weights)
+        del weights
+    state = scan.pt(directory, 'resume', resume['state'], decode=decode, verify_hashes=verify_hashes)
+    if decode:
+        from gf_models.adam_state import validate_adam
+        validate_adam(state, shapes, steps=resume['optimizer_steps'], cuda_count=resume['cuda_rng_count'],
+            parameter_order=weight_order,
+            options={key: value for key, value in optimizer_recipe.items() if key != 'name'})
+        del state
     scan.finalize()
     return SealedArtifact(inference, resume, files, True)
 
@@ -622,13 +606,12 @@ def inspect_pruned_inference(directory: Path, *, expected_inference_digest: str,
     for name, sha in original_files.items():
         basename(name)
         checksum(sha)
-    required = {'inference.json': expected_inference_digest, 'resume.json': expected_resume_digest, **inference['weights']['files']}
+    required = {'inference.json': expected_inference_digest, 'resume.json': expected_resume_digest, **payload_files(inference['weights'], 'weights')}
     if not set(required).issubset(original_files) or any(original_files[name] != sha for name, sha in required.items()):
         raise ContractError('pruned original inference/resume file map mismatch')
     states = set(original_files) - set(required)
-    count = len(states) // 2
-    if not count or states != {f'resume-{index:06}.{suffix}' for index in range(count) for suffix in ('npz', 'json')}:
-        raise ContractError('pruned original resume shard map invalid')
+    if states != {'resume.pt'}:
+        raise ContractError('pruned original resume PT map invalid')
     receipt = closed(deletion_receipt, {'status', 'inference_sha256', 'original_files', 'deletion_intent', 'deletion_receipt'})
     intent = closed(receipt['deletion_intent'], {'files', 'staging_basename'})
     staging = pruning_basename(intent['staging_basename'])
@@ -651,9 +634,9 @@ def inspect_pruned_inference(directory: Path, *, expected_inference_digest: str,
 
 
 def inspect_retained_artifact(directory: Path, *, expected_inference_digest: str, action_contract: ActionContract,
-                              purpose: str, synthetic_capacity: bool, scan: SealedScan) -> SealedArtifact:
+                              purpose: str, synthetic_capacity: bool, scan: SealedScan, _verify_hashes: bool | None = None) -> SealedArtifact:
     return _inspect_retained_artifact(directory, expected_inference_digest=expected_inference_digest,
-        action_contract=action_contract, purpose=purpose, synthetic_capacity=synthetic_capacity, scan=scan)
+        action_contract=action_contract, purpose=purpose, synthetic_capacity=synthetic_capacity, scan=scan, verify_hashes=_verify_hashes)
 
 
 def inspect_retained_artifact_v3(directory: Path, *, expected_inference_digest: str,
@@ -685,19 +668,20 @@ def validate_game_inference_metadata(inference: Json, *, actions: ActionConfigV3
 
 def inspect_retained_game_inference_v3(directory: Path, *, expected_inference_digest: str,
                                         actions: ActionConfigV3, rules: CardInstanceRules,
-                                        scan: SealedScan) -> SealedArtifact:
+                                        scan: SealedScan, _verify_hashes: bool | None = None) -> SealedArtifact:
     """Own just inference and its referenced shards; a resume is not required."""
     inference = scan.object(directory / "inference.json", expected_inference_digest)
     validate_game_inference_metadata(inference, actions=actions, rules=rules)
-    scan.bundle(directory, inference["weights"])
-    files = {"inference.json": expected_inference_digest, **inference["weights"]["files"]}
+    scan.pt(directory, 'weights', inference['weights'], verify_hashes=_verify_hashes)
+    files = {"inference.json": expected_inference_digest, **payload_files(inference["weights"], "weights")}
     scan.finalize()
     return SealedArtifact(inference, None, files, True)
 
 
 def inspect_retained_game_artifact_v3(directory: Path, *, expected_inference_digest: str,
                                       actions: ActionConfigV3, rules: CardInstanceRules,
-                                      scan: SealedScan) -> SealedArtifact:
+                                      scan: SealedScan, _decode: bool = False,
+                                      _verify_hashes: bool | None = None) -> SealedArtifact:
     from dataclasses import asdict
 
     from gf_common.domain import digest
@@ -706,7 +690,7 @@ def inspect_retained_game_artifact_v3(directory: Path, *, expected_inference_dig
         rules, 'qualified_game', False, digest(asdict(actions)), True)
     return _inspect_retained_artifact(directory, expected_inference_digest=expected_inference_digest,
         action_contract=actions.action_contract, purpose='qualified_game', synthetic_capacity=False,
-        scan=scan, context=context)
+        scan=scan, context=context, decode=_decode, verify_hashes=_verify_hashes)
 
 
 def inspect_pruned_game_inference_v3(directory: Path, *, expected_inference_digest: str,
@@ -748,24 +732,25 @@ def validate_game_inference_metadata_v4(inference: Json, *, actions: ActionConfi
 
 def inspect_retained_game_inference_v4(directory: Path, *, expected_inference_digest: str,
                                         actions: ActionConfigV3, rules: CardInstanceRules,
-                                        scan: SealedScan) -> SealedArtifact:
+                                        scan: SealedScan, _verify_hashes: bool | None = None) -> SealedArtifact:
     inference = scan.object(directory / "inference.json", checksum(expected_inference_digest))
     validate_game_inference_metadata_v4(inference, actions=actions, rules=rules)
-    scan.bundle(directory, inference["weights"])
+    scan.pt(directory, 'weights', inference['weights'], verify_hashes=_verify_hashes)
     scan.finalize()
     return SealedArtifact(inference, None,
-        {"inference.json": expected_inference_digest, **inference["weights"]["files"]}, True)
+        {"inference.json": expected_inference_digest, **payload_files(inference["weights"], "weights")}, True)
 
 
 def inspect_retained_game_artifact_v4(directory: Path, *, expected_inference_digest: str,
                                       actions: ActionConfigV3, rules: CardInstanceRules,
                                       training_recipe: Json, optimizer_recipe: Json,
-                                      scan: SealedScan) -> SealedArtifact:
+                                      scan: SealedScan, _decode: bool = False,
+                                      _verify_hashes: bool | None = None) -> SealedArtifact:
     context = _game_sealed_context_v4(actions, rules, training_recipe=training_recipe,
         optimizer_recipe=optimizer_recipe)
     return _inspect_retained_artifact(directory, expected_inference_digest=expected_inference_digest,
         action_contract=actions.action_contract, purpose="qualified_game", synthetic_capacity=False,
-        scan=scan, context=context)
+        scan=scan, context=context, decode=_decode, verify_hashes=_verify_hashes)
 
 
 def inspect_pruned_game_inference_v4(directory: Path, *, expected_inference_digest: str,

@@ -30,6 +30,7 @@ from gf_common.structured import INPUT_RECIPE, action_config_v2
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as GAME_LAYOUT
 from gf_common.validation import result as validate_result
 from gf_models.config import PPOTrainingConfig, training_config
+from gf_models.pt import payload_files
 from gf_models.sharded_arrays import json_bytes
 from gf_models.structured_binding import (
     child_cuda_visibility,
@@ -604,7 +605,7 @@ def _relative(directory: Path, value: Any) -> Path:
 
 
 def _update(directory: Path, update: Json, state: Json, previous: Json, scan: SealedScan, model: Any,
-            inference_declaration: Json, *, _game: bool = False) -> int:
+            inference_declaration: Json, *, _game: bool = False, verify_hashes: bool | None = None) -> int:
     classification = GAME_CLASSIFICATION if _game else CLASSIFICATION
     packed = _game and state['schema_version'] == 4
     shared=_game and 'service' in state['execution']
@@ -696,11 +697,11 @@ def _update(directory: Path, update: Json, state: Json, previous: Json, scan: Se
     checksum(proof.get('source_set_sha256'))
     if integer(proof.get('accepted_decisions'), 0) < count:
         raise ContractError('both-view Source count below selected learner count')
-    expected_files = {**rollout['data']['files'], 'rollout.json': update['numeric_sha256']}
+    expected_files = {**payload_files(rollout['data'], 'rollout'), 'rollout.json': update['numeric_sha256']}
     if canonical(expected_files) != canonical(update['numeric_files']):
         raise ContractError('numeric exact original file map mismatch')
     scan.inventory(numeric, set(expected_files))
-    scan.bundle(numeric, rollout['data'])
+    scan.pt(numeric, 'rollout', rollout['data'], verify_hashes=verify_hashes)
     _number(update['collection_seconds'])
     _number(update['update_seconds'])
     return count
@@ -713,7 +714,9 @@ def validate_component_chain(directory: Path, *, require_complete: bool = True, 
     return _validate_component_chain(directory, require_complete=require_complete, require_retained=require_retained, scan=scan)
 
 
-def _validate_component_chain(directory: Path, *, require_complete: bool, require_retained: bool, scan: _ChainScan, _game: bool = False) -> tuple[Json, list[Json]]:
+def _validate_component_chain(directory: Path, *, require_complete: bool, require_retained: bool,
+                              scan: _ChainScan, _game: bool = False,
+                              _verify_checkpoint_hashes: bool | None = None) -> tuple[Json, list[Json]]:
     state = scan.object(directory / 'run.json')
     if _game:
         scan.configure_packed(state)
@@ -780,7 +783,7 @@ def _validate_component_chain(directory: Path, *, require_complete: bool, requir
             if receipt['deletion_intent'] is not None or receipt['deletion_receipt'] is not None:
                 raise ContractError('retained artifact has deletion evidence')
             artifact = _inspect_pair(path, actions=actions, game=_game, expected_inference_digest=record['inference_sha256'],
-                scan=scan)
+                scan=scan, verify_hashes=_verify_checkpoint_hashes)
             _retained_declaration(artifact, state, model)
             if _game and 'run_variant' in state:
                 from gf_training.card_instance_formal import verify_actual_optimizer_metadata
@@ -801,7 +804,8 @@ def _validate_component_chain(directory: Path, *, require_complete: bool, requir
         if number:
             update_path = directory / 'updates' / f'{number:06}.json'
             update = scan.object(update_path, record['update_sha256'])
-            amount = _update(directory, update, state, records[-1], scan, model, artifact.inference, _game=_game)
+            amount = _update(directory, update, state, records[-1], scan, model, artifact.inference,
+                _game=_game, verify_hashes=_verify_checkpoint_hashes)
             accepted += amount
             expected_steps = steps + 4 * math.ceil(amount / 128)
             if record['accepted_decisions'] != accepted or record['optimizer_steps'] != expected_steps or update['metrics'].get('optimizer_steps') != expected_steps:
@@ -977,7 +981,7 @@ def commit_component_generation(directory: Path, state: Json, *, generation: int
         _filemap(artifact_files, {'inference.json', 'resume.json'})
         path = checkpoint_path(directory, generation)
         artifact = _inspect_pair(path, actions=actions, game=_game, expected_inference_digest=checksum(artifact_files.get('inference.json')),
-            scan=scan)
+            scan=scan, verify_hashes=False)
         _retained_declaration(artifact, state, model)
         if _game and 'run_variant' in state:
             from gf_training.card_instance_formal import verify_actual_optimizer_metadata
@@ -996,7 +1000,8 @@ def commit_component_generation(directory: Path, state: Json, *, generation: int
             stable_fields = (RUN_REQUIRED | (GAME_EXTRA if _game else set()) | ({'storage_binding'} if state['schema_version'] == 4 else set()) | (FORMAL_RUN_FIELDS if 'run_variant' in state else set())) - {'accepted_decisions', 'optimizer_steps', 'collection_seconds', 'update_seconds', 'last_unix', 'invocations', 'completed_updates'}
             if any(canonical(durable.get(key)) != canonical(state[key]) for key in stable_fields):
                 raise ContractError('component commit differs from durable frozen parent')
-            amount = _update(directory, update, state, previous, scan, model, artifact.inference, _game=_game)
+            amount = _update(directory, update, state, previous, scan, model, artifact.inference,
+                _game=_game, verify_hashes=False)
             if state['accepted_decisions'] != previous['accepted_decisions'] + amount or state['optimizer_steps'] != previous['optimizer_steps'] + 4 * math.ceil(amount / 128):
                 raise ContractError('component commit counters mismatch')
             registry = scan.object(directory / 'artifact-registry.json')
@@ -1033,7 +1038,8 @@ def retain_component_generations(directory: Path, generation: int, *, max_owned_
         return
     scan = _ChainScan(directory=directory, max_owned_bytes=max_owned_bytes, deadline=deadline)
     with scan:
-        state, records = _validate_component_chain(directory, require_complete=False, require_retained=False, scan=scan, _game=_game)
+        state, records = _validate_component_chain(directory, require_complete=False, require_retained=False,
+            scan=scan, _game=_game, _verify_checkpoint_hashes=False)
         if state['updates'] != generation:
             raise ContractError('retention requires the current committed generation')
         registry = scan.object(directory / 'artifact-registry.json')
@@ -1045,7 +1051,8 @@ def retain_component_generations(directory: Path, generation: int, *, max_owned_
             raise ContractError('retention requires full original artifacts')
         path = checkpoint_path(directory, predecessor)
         actions = action_config_v3(state['effective_config']['actions']) if _game else action_config_v2(state['effective_config']['actions'])
-        _inspect_pair(path, expected_inference_digest=record['inference_sha256'], actions=actions, game=_game, scan=scan)
+        _inspect_pair(path, expected_inference_digest=record['inference_sha256'], actions=actions,
+            game=_game, scan=scan, verify_hashes=False)
         targets = {name: sha for name, sha in record['artifact_files'].items() if name != 'inference.json'}
         scan.finalize()
         _prune_staged(directory, path, registry, receipt, targets, record['inference_sha256'], scan)
@@ -1098,7 +1105,19 @@ def _retire_staged_file(parent: Path, parent_fd: int, original_parent: tuple[int
     _directory_entry(parent_fd, staging, stage_fd)
     held = None
     try:
-        with scan.file(path / name, expected) as (original, before):
+        original_path = path / name
+        if original_path in scan.payloads:
+            from gf_models.pt import open_pt
+            identity, payload = scan.payloads[original_path]
+            if payload['sha256'] != expected:
+                raise ContractError('pruning PT differs from its generation receipt')
+            acquisition = open_pt(original_path, payload)
+        else:
+            identity = None
+            acquisition = scan.file(original_path, expected)
+        with acquisition as (original, before):
+            if identity is not None and _stat_identity(before) != identity:
+                raise ContractError('pruning PT differs from the retained original')
             held = os.dup(original.fileno())
         try:
             os.stat(name, dir_fd=stage_fd, follow_symlinks=False)
@@ -1125,7 +1144,9 @@ def _retire_staged_file(parent: Path, parent_fd: int, original_parent: tuple[int
         phase_info['phase'] = 'unlink_private'
         _directory_entry(parent_fd, staging, stage_fd)
         os.unlink(name, dir_fd=stage_fd)  # never unlink an untrusted public artifact basename.
-        scan.files.pop(path / name)
+        scan.files.pop(original_path, None)
+        scan.payloads.pop(original_path, None)
+        scan.payload_hashes.discard(original_path)
     finally:
         if held is not None:
             os.close(held)
@@ -1228,7 +1249,8 @@ def _prune_staged(directory: Path, path: Path, registry: Json, receipt: Json, ta
 def owned_component_binding(directory: Path, generation: int, *, max_owned_bytes: int, deadline: float) -> tuple[str, RuntimePolicyBinding]:
     directory = _owned(directory)
     scan = _ChainScan(directory=directory, max_owned_bytes=max_owned_bytes, deadline=deadline)
-    state, records = _validate_component_chain(directory, require_complete=False, require_retained=False, scan=scan)
+    state, records = _validate_component_chain(directory, require_complete=False, require_retained=False,
+        scan=scan, _verify_checkpoint_hashes=False)
     integer(generation, 0, len(records) - 1)
     actions, model = _state(state)
     assert type(model) is ModelConfigV2
@@ -1237,7 +1259,8 @@ def owned_component_binding(directory: Path, generation: int, *, max_owned_bytes
     if registry['generations'][str(generation)]['status'] != 'retained':
         raise ContractError('owned component binding cannot load a pruned generation')
     inspect_retained_artifact(checkpoint_path(directory, generation), expected_inference_digest=record['inference_sha256'],
-        action_contract=actions.action_contract, purpose='component', synthetic_capacity=False, scan=scan)
+        action_contract=actions.action_contract, purpose='component', synthetic_capacity=False,
+        scan=scan, _verify_hashes=False)
     execution = state['execution']['inference']
     binding = InferenceBindingV2(**execution['binding'])
     label = policy_label(model, binding, record['inference_sha256'], cuda_visible_devices=execution['cuda_visible_devices'])
@@ -1253,12 +1276,12 @@ GAME_CLASSIFICATION = CLASSIFICATION | GAME_EXTRA
 
 
 def _inspect_pair(directory: Path, *, expected_inference_digest: str, actions: Any,
-                  game: bool, scan: SealedScan) -> Any:
+                  game: bool, scan: SealedScan, verify_hashes: bool | None = None) -> Any:
     if game:
         return inspect_retained_game_artifact_v3(directory, expected_inference_digest=expected_inference_digest,
-            actions=actions, rules=card_instance_rules(), scan=scan)
+            actions=actions, rules=card_instance_rules(), scan=scan, _verify_hashes=verify_hashes)
     return inspect_retained_artifact(directory, expected_inference_digest=expected_inference_digest,
-        action_contract=actions.action_contract, purpose='component', synthetic_capacity=False, scan=scan)
+        action_contract=actions.action_contract, purpose='component', synthetic_capacity=False, scan=scan, _verify_hashes=verify_hashes)
 
 
 def _inspect_pruned(directory: Path, *, actions: Any, game: bool, **options: Any) -> Any:

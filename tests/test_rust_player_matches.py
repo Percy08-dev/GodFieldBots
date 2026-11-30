@@ -160,8 +160,10 @@ def pump_fixture(tmp_path, monkeypatch, *, failure=None, concurrency=2, http_dia
             pass
         def _begin_rollout_read(self):
             return self._rollout
-        def bind_contexts(self, actual):
+        def bind_contexts(self, actual, *, shared=False):
             self.contexts.append(actual); events.append(('bind', actual[0].episode_id))
+            if shared:
+                assert all(context.runtime_evidence is actual[0].runtime_evidence for context in actual)
             assert any(row['runtime_evidence'] is actual[0].runtime_evidence for row in pump.server_history)
             if failure == 'bind': raise OSError('original bind failure')
         def accept(self, bundle):
@@ -199,7 +201,9 @@ def test_shared_testserver_owns_whole_plan_and_stops_after_native_drain(tmp_path
     plan = json.loads(servers[0].plan)
     assert plan['max_active_games'] == 2
     assert [s['slot_id'] for s in plan['slots']] == list(runtime.start_batches[0])
-    assert len(writer.contexts) == 3 and len({s['seed'] for s in plan['slots']}) == 3
+    assert len(writer.contexts) == 1
+    assert [context.episode_id for context in writer.contexts[0]] == list(runtime.start_batches[0])
+    assert len({s['seed'] for s in plan['slots']}) == 3
     for slot, spec in zip(plan['slots'], runtime.started, strict=True):
         native_server = spec['server']
         assert native_server['shared']['slot_id'] == slot['slot_id']
@@ -213,6 +217,19 @@ def test_shared_testserver_owns_whole_plan_and_stops_after_native_drain(tmp_path
     assert len({id(group['runtime_evidence']) for group in execution.completed_groups.values()}) == 1
     assert [s['slot_id'] for group in execution.completed_groups.values()
             for s in group['shared_slots']] == list(runtime.start_batches[0])
+
+
+def test_shared_registration_failure_starts_no_native_games(tmp_path, monkeypatch):
+    _, runtime, writer, _, _, events, execute = pump_fixture(
+        tmp_path, monkeypatch, failure='bind', shared_capacity=2)
+
+    with pytest.raises(OSError, match='original bind failure'):
+        asyncio.run(execute())
+
+    assert len(writer.contexts) == 1
+    assert len(writer.contexts[0]) == 6
+    assert ('attest-shared', 0) in events
+    assert runtime.started == []
 
 
 @pytest.mark.parametrize("actor_owned", [False, True], ids=["mailbox", "actor-owned"])

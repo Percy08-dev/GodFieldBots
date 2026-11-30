@@ -17,7 +17,14 @@ from gf_training.native_learning import (
     fixed_targets,
     owned_array_bytes,
 )
-from gf_training.ppo import RolloutDecision, gae, normalize_advantages, write_rollout
+from gf_training.ppo import (
+    EpisodeRollout,
+    RolloutDecision,
+    gae,
+    normalize_advantages,
+    read_rollout,
+    write_rollout,
+)
 
 CONFIG = EncoderConfig(history='public_aggregate', max_elements=2, hash_buckets=2)
 
@@ -221,7 +228,9 @@ def test_native_raw_exports_released_and_owned_capacity_not_views(episodes):
     assert owned_array_bytes(tuple(chunk.advantage for chunk in result.chunks) + (normalized,)) == normalized.nbytes
 
 
-def test_consumer_bounds_cover_owned_arrays_and_existing_shard_order(episodes, tmp_path, monkeypatch):
+def test_consumer_bounds_cover_owned_arrays_and_existing_chunk_order(episodes, tmp_path, monkeypatch):
+    pytest.importorskip('torch')
+    from gf_models.arrays import sha256
     learner = PPOLearning(CONFIG)
     batch = make_batch(episodes)
     bound = learner.consumer_bytes(decisions=3, candidates=6, episodes=3)
@@ -231,12 +240,18 @@ def test_consumer_bounds_cover_owned_arrays_and_existing_shard_order(episodes, t
     assert learner.retained_python_bytes() < bound
     assert learner.finalize_bytes() >= 48 * 3
     result = learner.finalize(global_ready=True)
-    expected = legacy_decisions(episodes)
-    # Force multiple shards while retaining the established item-byte rule.
+    expected = EpisodeRollout(legacy_decisions(episodes), (0, 2, 2, 3))
+    # Force multiple logical chunks under the established item-byte rule.
     monkeypatch.setattr('gf_training.ppo.MAX_ARRAY_BYTES', max(item.actor.nbytes + item.state.nbytes + 64 for item in expected))
     reference = write_rollout(tmp_path / 'reference', expected)
     actual = write_rollout(tmp_path / 'native', result)
     assert actual == reference
-    assert len(actual['shards']) == 3
+    assert actual['chunks'] == 3
+    restored = read_rollout(tmp_path / 'native', sha256(tmp_path / 'native/rollout.json'))
+    assert restored.episode_offsets == expected.episode_offsets
+    scalar_fields = ('old_logprob', 'old_value', 'advantage', 'target')
+    persisted_reference = [replace(row, **{field: float(np.float32(getattr(row, field))) for field in scalar_fields})
+        for row in expected]
+    assert_rollouts_equal(restored, persisted_reference)
     with pytest.raises(ContractError):
         learner.consumer_bytes(decisions=True, candidates=1, episodes=1)

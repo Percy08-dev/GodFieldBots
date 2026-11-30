@@ -27,6 +27,7 @@ from gf_common.structured_tokens import (
     validate_candidate_tokens,
     validate_frame_tokens,
 )
+from gf_models.pt import payload_files
 from gf_models.structured_config import InferenceBindingV2, model_config_v3
 from gf_models.structured_sealed import SealedScan, _inference_metadata, _SealedContextV3, basename
 from gf_models.structured_tree_config import (
@@ -55,8 +56,8 @@ def _recorded_component_inference(directory: Path, expected: str, frozen: Json,
                                              'component', False, scan, context)
     if canonical(asdict(model)) != canonical(frozen['neural_model']):
         raise ContractError('fixture policy differs from homogeneous declared MLP')
-    scan.bundle(directory, inference['weights'])
-    return {'inference.json': expected, **inference['weights']['files']}
+    scan.pt(directory, 'weights', inference['weights'])
+    return {'inference.json': expected, **payload_files(inference['weights'], 'weights')}
 
 
 def _ancestors(directory: Path) -> dict[Path, tuple[int, int]]:

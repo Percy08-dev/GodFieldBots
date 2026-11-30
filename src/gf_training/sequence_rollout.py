@@ -1,7 +1,6 @@
 """Version-two token banks and bounded candidate shards, without window copies."""
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -9,11 +8,13 @@ from typing import Any
 import numpy as np
 
 from gf_common.domain import ContractError, Json, closed, integer
-from gf_models.arrays import MAX_ARRAY_BYTES, load_arrays, save_arrays, sha256
+from gf_models.arrays import MAX_ARRAY_BYTES
 from gf_models.config import SequenceModelConfig
 from gf_models.encoder import feature_names, signature
 from gf_models.features import critic_indices
+from gf_models.pt import pack_rollout, pt_descriptor, read_pt, save_pt, unpack_rollout
 from gf_models.sequence import MAX_HISTORY, SEQUENCE_RECIPE
+from gf_models.sharded_arrays import read_json
 from gf_training.journal import atomic_json
 from gf_training.native_learning import BulkRollout
 from gf_training.q_data import check_deadline
@@ -67,8 +68,8 @@ def _semantics(model: SequenceModelConfig) -> Json:
 
 def write_rollout(directory: Path, rollout: BulkRollout, model: SequenceModelConfig, *, deadline: float = float('inf')) -> Json:
     directory.mkdir(parents=True, exist_ok=False)
-    banks: list[Json] = []
-    shards: list[Json] = []
+    grouped: dict[str, Any] = {}
+    banks = shards = 0
     count = 0
     for chunk in rollout.chunks:
         for episode in range(len(chunk.episode_offsets) - 1):
@@ -76,10 +77,9 @@ def write_rollout(directory: Path, rollout: BulkRollout, model: SequenceModelCon
             start, stop = map(int, chunk.episode_offsets[episode:episode + 2])
             length = stop - start
             integer(length, 0, MAX_HISTORY)
-            bank_index = len(banks)
-            name = f'bank-{bank_index:06}.npz'
-            metadata = save_arrays(directory / name, {'tokens': np.ascontiguousarray(chunk.state[start:stop], dtype=np.float32)})
-            banks.append({'file': name, 'metadata': metadata, 'length': length})
+            bank_index = banks
+            grouped[f'bank.{bank_index}'] = np.ascontiguousarray(chunk.state[start:stop], dtype=np.float32)
+            banks += 1
             first = start
             while first < stop:
                 last = first
@@ -100,15 +100,14 @@ def write_rollout(directory: Path, rollout: BulkRollout, model: SequenceModelCon
                           'selected': chunk.selected[first:last].astype(np.int64),
                           **{key: getattr(chunk, key)[first:last].astype(np.float32)
                              for key in ('old_logprob', 'old_value', 'advantage', 'target')}}
-                name = f'shard-{len(shards):06}.npz'
-                check_deadline(deadline)
-                shards.append({'file': name, 'metadata': save_arrays(directory / name, arrays),
-                               'bank_sha256': metadata['sha256']})
+                grouped.update({f'chunk.{shards}.{name}': value for name, value in arrays.items()})
+                shards += 1
                 count += last - first
                 first = last
     if not count:
         raise ContractError('sequence rollout requires accepted decisions')
-    manifest = {**_semantics(model), 'decision_count': count, 'banks': banks, 'shards': shards}
+    manifest = {**_semantics(model), 'decision_count': count, 'banks': banks, 'chunks': shards,
+        'data': save_pt(directory, 'rollout', pack_rollout(grouped))}
     check_deadline(deadline)
     atomic_json(directory / 'rollout.json', manifest)
     check_deadline(deadline)
@@ -116,37 +115,31 @@ def write_rollout(directory: Path, rollout: BulkRollout, model: SequenceModelCon
 
 
 def read_rollout(directory: Path, expected_hash: str, model: SequenceModelConfig) -> SequenceRollout:
-    if sha256(directory / 'rollout.json') != expected_hash:
-        raise ContractError('sequence rollout digest mismatch')
-    manifest = json.loads((directory / 'rollout.json').read_text())
-    closed(manifest, set(_semantics(model)) | {'decision_count', 'banks', 'shards'})
+    manifest = read_json(directory / 'rollout.json', expected_digest=expected_hash)
+    info = pt_descriptor(manifest.get('data'), 'rollout')
+    closed(manifest, set(_semantics(model)) | {'decision_count', 'banks', 'chunks', 'data'})
     if any(manifest[key] != value for key, value in _semantics(model).items()):
         raise ContractError('sequence rollout recipe/signature mismatch')
     integer(manifest['decision_count'], 1)
     banks = []
-    for index, bank in enumerate(manifest['banks']):
-        closed(bank, {'file', 'metadata', 'length'})
-        if bank['file'] != f'bank-{index:06}.npz':
-            raise ContractError('unsafe or reordered sequence bank path')
-        integer(bank['length'], 0, MAX_HISTORY)
-        arrays = load_arrays(directory / bank['file'], bank['metadata'])
-        if set(arrays) != {'tokens'}:
-            raise ContractError('sequence bank keys mismatch')
-        tokens = arrays['tokens']
-        if tokens.dtype != np.float32 or tokens.shape != (bank['length'], manifest['state_width']):
+    raw = unpack_rollout(read_pt(directory, 'rollout', info))
+    bank_count = integer(manifest['banks'], 1, len(raw))
+    chunk_count = integer(manifest['chunks'], 1, len(raw))
+    keys = SequenceShard.__dataclass_fields__
+    if set(raw) != ({f'bank.{index}' for index in range(bank_count)}
+            | {f'chunk.{index}.{key}' for index in range(chunk_count) for key in keys}):
+        raise ContractError('sequence bank and chunk keys differ')
+    for index in range(bank_count):
+        tokens = raw[f'bank.{index}']
+        if tokens.dtype != np.float32 or tokens.ndim != 2 or tokens.shape[1] != manifest['state_width'] or len(tokens) > MAX_HISTORY:
             raise ContractError('sequence bank dimensions mismatch')
         tokens.flags.writeable = False
         banks.append(tokens)
     shards = []
     seen = np.zeros(len(banks), dtype=np.int64)
     previous_bank = 0
-    for index, shard in enumerate(manifest['shards']):
-        closed(shard, {'file', 'metadata', 'bank_sha256'})
-        if shard['file'] != f'shard-{index:06}.npz':
-            raise ContractError('unsafe or reordered sequence shard path')
-        arrays = load_arrays(directory / shard['file'], shard['metadata'])
-        if set(arrays) != set(SequenceShard.__dataclass_fields__):
-            raise ContractError('sequence shard keys mismatch')
+    for index in range(chunk_count):
+        arrays = {key: raw[f'chunk.{index}.{key}'] for key in keys}
         n = len(arrays['selected'])
         for key in ('bank', 'position', 'selected'):
             if arrays[key].dtype != np.int64 or arrays[key].shape != (n,):
@@ -164,8 +157,7 @@ def read_rollout(directory: Path, expected_hash: str, model: SequenceModelConfig
         bank = int(arrays['bank'][0])
         if not previous_bank <= bank < len(banks) or np.any(arrays['bank'] != bank):
             raise ContractError('sequence bank order/reference mismatch')
-        if (shard['bank_sha256'] != manifest['banks'][bank]['metadata']['sha256']
-                or not np.array_equal(arrays['position'], np.arange(seen[bank], seen[bank] + n))
+        if (not np.array_equal(arrays['position'], np.arange(seen[bank], seen[bank] + n))
                 or seen[bank] + n > len(banks[bank])):
             raise ContractError('sequence endpoint ordering/bank hash mismatch')
         seen[bank] += n

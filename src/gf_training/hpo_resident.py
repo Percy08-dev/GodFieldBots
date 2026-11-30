@@ -227,7 +227,8 @@ class EvaluationPoolScope:
                         raise ContractError('evaluation final source generation differs')
                     saved_snapshot_ids[str(directory)]=checksum(record['snapshot_identity'])
                 else:
-                    _, _records = validate_hpo_chain(Path(directory),max_owned_bytes=max_owned_bytes,deadline=deadline,scan=scan)
+                    _, _records = validate_hpo_chain(Path(directory),max_owned_bytes=max_owned_bytes,deadline=deadline,
+                        scan=scan, _verify_checkpoint_hashes=False)
                 acquired = scan.object(Path(directory)/REFERENCE_DIRECTORY/job.ticket/'acquire.receipt.json',receipt.receipt_sha256)
                 registry_value = scan.object(Path(directory)/'artifact-registry.json')
                 if (canonical(acquired.get('binding')) != canonical(expected)

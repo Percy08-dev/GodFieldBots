@@ -44,6 +44,7 @@ struct Evidence {
     path: PathBuf,
     identity: Identity,
     digest: String,
+    content_verified: bool,
     _lease: Lease,
 }
 struct Inventory {
@@ -314,13 +315,14 @@ impl Sources {
         }
         Ok(())
     }
-    fn remember(&mut self, path: &Path, identity: Identity, digest: String) -> Result<()> {
-        if let Some(old) = self.files.iter().find(|item| item.path == path) {
+    fn remember(&mut self, path: &Path, identity: Identity, digest: String, content_verified: bool) -> Result<()> {
+        if let Some(old) = self.files.iter_mut().find(|item| item.path == path) {
             if old.identity != identity || old.digest != digest {
                 return Err(Error::contract(
                     "structured control input changed; no fresh baseline",
                 ));
             }
+            old.content_verified |= content_verified;
             return Ok(());
         }
         let lease = self.budget.reserve(1024 + path.as_os_str().len() * 4)?;
@@ -328,6 +330,7 @@ impl Sources {
             path: path.into(),
             identity,
             digest,
+            content_verified,
             _lease: lease,
         })
     }
@@ -365,7 +368,7 @@ impl Sources {
         }
         self.current(path, &file, &identity)?;
         let digest = format!("{:x}", hasher.finalize());
-        self.remember(path, identity, digest.clone())?;
+        self.remember(path, identity, digest.clone(), true)?;
         Ok(digest)
     }
     pub fn bytes(&mut self, path: &Path, max_bytes: usize) -> Result<BudgetVec<u8>> {
@@ -411,7 +414,7 @@ impl Sources {
         if bytes.len() != length {
             return Err(Error::contract("structured raw input size changed"));
         }
-        self.remember(path, identity, format!("{:x}", hasher.finalize()))?;
+        self.remember(path, identity, format!("{:x}", hasher.finalize()), true)?;
         Ok(bytes)
     }
     pub fn json(&mut self, path: &Path) -> Result<Document> {
@@ -459,7 +462,7 @@ impl Sources {
         } else {
             json::parse_admitted(&bytes, &admission, &self.control)?
         };
-        self.remember(path, identity, format!("{:x}", hasher.finalize()))?;
+        self.remember(path, identity, format!("{:x}", hasher.finalize()), true)?;
         Ok(document)
     }
     pub(crate) fn parse_json(&self, bytes: &[u8]) -> Result<Document> {
@@ -485,11 +488,40 @@ impl Sources {
             self.control.check()?;
             super::structured_controls::basename(name)?;
             super::structured_controls::checksum(expected)?;
-            if retained && self.hash(&path.join(name))? != expected.string()? {
-                return Err(Error::contract("structured artifact file hash mismatch"));
+            if retained {
+                let file = path.join(name);
+                if matches!(name.as_str(), "weights.pt" | "resume.pt" | "rollout.pt") {
+                    self.remember_pt(&file, expected.string()?, None)?;
+                } else if self.hash(&file)? != expected.string()? {
+                    return Err(Error::contract("structured artifact file hash mismatch"));
+                }
             }
         }
         Ok(())
+    }
+    fn remember_pt(&mut self, path: &Path, expected: &str, size: Option<u64>) -> Result<()> {
+        // The numerical owner verifies the selected hash policy when acquiring PT.
+        if let Some(file) = self.logical_file(path)? {
+            if expected != file.require("sha256")?.string()?
+                || size.is_some_and(|n| file.require("bytes").and_then(|v| v.integer(0, u64::MAX as i128)).ok() != Some(n as i128))
+            {
+                return Err(Error::contract("logical neural payload binding differs"));
+            }
+            return self.remember_logical(path);
+        }
+        let (file, identity) = self.open(path)?;
+        if size.is_some_and(|n| n != identity.2) {
+            return Err(Error::contract("neural PT file size mismatch"));
+        }
+        self.current(path, &file, &identity)?;
+        self.remember(path, identity, expected.into(), false)
+    }
+    pub(crate) fn pt_payload(&mut self, directory: &Path, payload: &Value, prefix: &str) -> Result<usize> {
+        let tensor_bytes = crate::structured_controls::pt_metadata(payload, prefix)?;
+        let path = directory.join(payload.require("file")?.string()?);
+        let size = payload.require("size")?.integer(1, u64::MAX as i128)? as u64;
+        self.remember_pt(&path, payload.require("sha256")?.string()?, Some(size))?;
+        Ok(tensor_bytes)
     }
     fn names(
         &self,
@@ -719,6 +751,10 @@ impl Sources {
             let (mut file, identity) = self.open(&item.path)?;
             if identity != item.identity {
                 return Err(Error::contract("structured original input changed"));
+            }
+            if !item.content_verified {
+                self.current(&item.path, &file, &identity)?;
+                continue;
             }
             let _scratch = self.budget.reserve(32768)?;
             let mut block = [0u8; 32768];
@@ -1101,7 +1137,7 @@ impl Sources {
         }
         self.files
             .iter()
-            .find(|entry| entry.path == path)
+            .find(|entry| entry.path == path && entry.content_verified)
             .map(|entry| entry.digest.as_str())
             .ok_or_else(|| Error::contract("original verified file identity required"))
     }
@@ -1235,7 +1271,7 @@ pub(crate) struct CohortSession {
     phase: Phase,
     numeric_permit: Option<usize>,
     numeric: Option<crate::json::Document>,
-    expected_arrays: Option<crate::json::Document>,
+    expected_tensor_bytes: Option<usize>,
     recorded_episodes: Option<crate::json::Document>,
     numeric_guard: Option<Arc<crate::budget::NumericGuard>>,
 }
@@ -1299,7 +1335,7 @@ impl CohortSession {
             phase: Phase::Scanned,
             numeric_permit: None,
             numeric: None,
-            expected_arrays: None,
+            expected_tensor_bytes: None,
             recorded_episodes: None,
             numeric_guard: None,
         })
@@ -1331,7 +1367,7 @@ impl CohortSession {
             phase: Phase::Scanned,
             numeric_permit: None,
             numeric: None,
-            expected_arrays: None,
+            expected_tensor_bytes: None,
             recorded_episodes: None,
             numeric_guard: None,
         })
@@ -1412,7 +1448,7 @@ impl CohortSession {
             phase: Phase::Scanned,
             numeric_permit: None,
             numeric: None,
-            expected_arrays: None,
+            expected_tensor_bytes: None,
             recorded_episodes: None,
             numeric_guard: None,
         })
@@ -1832,10 +1868,18 @@ impl CohortSession {
                 "card-instance-cohort-payload"
             });
             if !recorded {
-                self.expected_arrays = Some(crate::structured_source::doc(
-                    payload.require("arrays")?,
-                    b,
-                    c,
+                self.expected_tensor_bytes = Some(payload.require("arrays")?.array()?.iter().try_fold(
+                    0usize, |total, array| {
+                        let width = match array.require("dtype")?.string()? {
+                            "float32" => 4,
+                            "int64" => 8,
+                            "uint8" => 1,
+                            _ => return Err(Error::contract("unsupported staged tensor type")),
+                        };
+                        let elements = array.require("element_count")?.integer(0, 64i128 << 20)? as usize;
+                        total.checked_add(elements * width)
+                            .ok_or_else(|| Error::resource("staged tensor byte total overflow"))
+                    },
                 )?);
             }
         }
@@ -2188,64 +2232,29 @@ impl CohortSession {
             return Err(Error::contract("numeric4 original learner label differs"));
         }
         let mut episodes = json::copy(&source.episodes.root, &c)?;
+        let mut collected_frames = 0usize;
         for ep in episodes
             .as_array_mut()
             .ok_or_else(|| Error::contract("original staged episode metadata missing"))?
         {
-            ep["has_targets"] = Value::Bool(!ep.require("frames")?.array()?.is_empty());
+            let count = ep.require("frames")?.array()?.len();
+            collected_frames = collected_frames.checked_add(count)
+                .ok_or_else(|| Error::resource("PPO collected frame count overflow"))?;
+            ep["has_targets"] = Value::Bool(count != 0);
         }
         if v.require("episodes")? != &episodes {
             return Err(Error::contract(
                 "numeric4 original episode/frame/selection/closure metadata differs",
             ));
         }
-        let arrays = crate::structured_controls::bundle_metadata(v.require("data")?)?;
-        let mut expected_arrays = std::collections::BTreeMap::new();
-        for a in self
-            .expected_arrays
-            .as_ref()
-            .ok_or(Error::Closed)?
-            .root
-            .array()?
-        {
-            expected_arrays.insert(
-                a.require("key")?.string()?.to_owned(),
-                json::object([
-                    ("dtype", json::copy(a.require("dtype")?, &c)?),
-                    ("shape", json::copy(a.require("shape")?, &c)?),
-                ]),
-            );
+        let targets_bytes = collected_frames.checked_mul(8)
+            .ok_or_else(|| Error::resource("PPO targets byte total overflow"))?;
+        let expected_bytes = self.expected_tensor_bytes.ok_or(Error::Closed)?
+            .checked_add(targets_bytes).ok_or_else(|| Error::resource("PPO tensor byte total overflow"))?;
+        if owner.pt_payload(&expected, v.require("data")?, "rollout")? != expected_bytes {
+            return Err(Error::contract("PPO operand storage differs from original staging"));
         }
-        for (index, ep) in episodes.array()?.iter().enumerate() {
-            let count = ep.require("frames")?.array()?.len();
-            if count > 0 {
-                for field in ["advantage", "target"] {
-                    expected_arrays.insert(
-                        format!("e.{index}.{field}"),
-                        json::object([
-                            ("dtype", json::text("float32")),
-                            ("shape", json::array([json::integer(count as i128)])),
-                        ]),
-                    );
-                }
-            }
-        }
-        if arrays.len() != expected_arrays.len() {
-            return Err(Error::contract("numeric4 exact original array set differs"));
-        }
-        for (key, expected_array) in expected_arrays {
-            let actual = arrays
-                .get(&key)
-                .ok_or_else(|| Error::contract("numeric4 original array absent"))?;
-            for field in ["dtype", "shape"] {
-                if actual.require(field)? != expected_array.require(field)? {
-                    return Err(Error::contract(
-                        "numeric4 original array dtype/shape differs",
-                    ));
-                }
-            }
-        }
-        let mut files = v.require("data")?.require("files")?.object()?.clone();
+        let mut files = crate::structured_controls::payload_files(v.require("data")?, "rollout")?;
         files.insert(
             "rollout.json".into(),
             json::copy(request.root.require("manifest_sha256")?, &c)?,
@@ -2255,16 +2264,6 @@ impl CohortSession {
         }
         owner.file_map(&expected, request.root.require("files")?, true)?;
         owner.inventory(&expected, files.keys().cloned().collect(), false)?;
-        for shard in v.require("data")?.require("shards")?.array()? {
-            let name = shard.require("file")?.string()?.replace(".npz", ".json");
-            let side = owner.checked_json(
-                &expected.join(&name),
-                v.require("data")?.require("files")?.require(&name)?,
-            )?;
-            if &side.root != shard.require("metadata")? {
-                return Err(Error::contract("numeric4 shard sidecar differs"));
-            }
-        }
         self.numeric = Some(request);
         self.inputs.recheck()?;
         self.phase = Phase::NumericBound;
@@ -3311,7 +3310,7 @@ mod card_instance_lifecycle_primitives {
             phase: Phase::Authorized,
             numeric_permit: None,
             numeric: None,
-            expected_arrays: None,
+            expected_tensor_bytes: None,
             recorded_episodes: None,
             numeric_guard: None,
         };
@@ -3341,27 +3340,22 @@ mod card_instance_lifecycle_primitives {
         mutation: usize,
     ) -> BudgetVec<u8> {
         let exported = json::parse(payload.metadata(), b, c).unwrap();
-        let io = json::parse(
-            include_bytes!("../tests/fixtures/card_instance_unadmitted_numeric_bundle.json"),
-            b,
-            c,
-        )
-        .unwrap();
         let target = root.join("numeric/batch-000000");
         fs::create_dir(&target).unwrap();
-        for (name, hex) in io.root["files_hex"].object().unwrap() {
-            let hex = hex.string().unwrap();
-            let data = (0..hex.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-                .collect::<Vec<_>>();
-            fs::write(target.join(name), data).unwrap();
-        }
+        let tensor_bytes = exported.root["arrays"].array().unwrap().iter().map(|array| {
+            let width = match array["dtype"].string().unwrap() {
+                "uint8" => 1,
+                "int64" => 8,
+                "float32" => 4,
+                _ => panic!("unexpected staged dtype"),
+            };
+            array["element_count"].integer(0, i32::MAX as i128).unwrap() as usize * width
+        }).sum::<usize>() + exported.root["metadata"]["episodes"][0]["frames"].array().unwrap().len() * 8;
         let mut manifest = exported.root["metadata"].clone();
         manifest["schema_version"] = json::integer(4);
         manifest["kind"] = json::text("structured-rollout");
         manifest["episodes"][0]["has_targets"] = Value::Bool(true);
-        manifest["data"] = io.root["bundle"].clone();
+        manifest["data"] = materialize_pt_metadata(&target, "rollout", tensor_bytes);
         if mutation == 1 {
             manifest["policy_version"] = json::text("foreign");
         }
@@ -3377,7 +3371,7 @@ mod card_instance_lifecycle_primitives {
         fs::write(target.join("rollout.json"), &data).unwrap();
         use sha2::Digest;
         let hash = format!("{:x}", sha2::Sha256::digest(&data));
-        let mut files = io.root["bundle"]["files"].clone();
+        let mut files = Value::Object(crate::structured_controls::payload_files(&manifest["data"], "rollout").unwrap());
         files["rollout.json"] = json::text(&hash);
         if mutation == 4 {
             fs::write(target.join("foreign"), b"preserved").unwrap();
@@ -3645,26 +3639,20 @@ mod card_instance_lifecycle_primitives {
         fs::write(path, &raw).unwrap();
         format!("{:x}", sha2::Sha256::digest(&raw))
     }
-    fn materialize_metadata_bundle(path: &Path, bundle: &mut Value, b: &Arc<Budget>, c: &Control) {
+    fn materialize_pt_metadata(path: &Path, prefix: &str, tensor_bytes: usize) -> Value {
         use sha2::Digest;
-        // Metadata/file-ownership primitive, deliberately not NPZ/learner state.
-        // There is no Run3/C5/J6/issuer here and a sealed NumPy reader would reject it.
-        for index in 0..bundle["shards"].array().unwrap().len() {
-            let name = bundle["shards"][index]["file"].string().unwrap().to_owned();
-            let raw = b"unadmitted ownership bytes, not tensors";
-            let sha = format!("{:x}", sha2::Sha256::digest(raw));
-            fs::write(path.join(&name), raw).unwrap();
-            bundle["files"][&name] = json::text(&sha);
-            bundle["shards"][index]["metadata"]["sha256"] = json::text(&sha);
-            let side = name.replace(".npz", ".json");
-            let hash = write_json_fixture(
-                &path.join(&side),
-                &bundle["shards"][index]["metadata"],
-                b,
-                c,
-            );
-            bundle["files"][&side] = json::text(&hash);
-        }
+        // This Rust fixture exercises file identity and metadata without acquiring tensors.
+        let name = format!("{prefix}.pt");
+        let raw = vec![0; tensor_bytes + 1024];
+        let sha = format!("{:x}", sha2::Sha256::digest(&raw));
+        fs::write(path.join(&name), &raw).unwrap();
+        json::object([
+            ("format", json::text("torch-weights-only-v1")),
+            ("file", json::text(&name)),
+            ("size", json::integer(raw.len() as i128)),
+            ("tensor_bytes", json::integer(tensor_bytes as i128)),
+            ("sha256", json::text(&sha)),
+        ])
     }
     fn late_metadata_pair(
         root: &Path,
@@ -3701,7 +3689,8 @@ mod card_instance_lifecycle_primitives {
         let path = root.join("artifacts/000001");
         fs::create_dir(&path).unwrap();
         let mut inference = example["manifest"].clone();
-        materialize_metadata_bundle(&path, &mut inference["weights"], b, c);
+        let tensor_bytes = inference["weights"]["tensor_bytes"].integer(0, i32::MAX as i128).unwrap() as usize;
+        inference["weights"] = materialize_pt_metadata(&path, "weights", tensor_bytes);
         let inference_hash = write_json_fixture(&path.join("inference.json"), &inference, b, c);
         let mut resume = session.core().unwrap().controls.declarations[0]
             .as_ref()
@@ -3727,25 +3716,8 @@ mod card_instance_lifecycle_primitives {
         resume["resume_identity"] = json::text(&"0".repeat(64));
         resume["optimizer_steps"] = json::integer(4);
         resume["optimizer_recipe"]=json::parse(br#"{"name":"Adam","lr":0.0003,"betas":[0.9,0.999],"eps":1e-8,"weight_decay":0,"amsgrad":false,"maximize":false,"foreach":null,"capturable":false,"differentiable":false,"fused":null,"decoupled_weight_decay":false}"#,b,c).unwrap().root.clone();
-        resume["parameter_states"] = Value::Object(
-            example["shapes"]
-                .object()
-                .unwrap()
-                .keys()
-                .map(|k| (k.clone(), json::object([("present", Value::Bool(false))])))
-                .collect(),
-        );
         resume["cuda_rng_count"] = json::integer(0);
-        resume["shuffle_rng"] = json::parse(
-            br#"{"bit_generator":"PCG64","state":{"state":1,"inc":1},"has_uint32":0,"uinteger":0}"#,
-            b,
-            c,
-        )
-        .unwrap()
-        .root
-        .clone();
-        resume["state"]=json::parse(br#"{"schema_version":1,"prefix":"resume","shards":[{"file":"resume-000000.npz","metadata":{"sha256":"0000000000000000000000000000000000000000000000000000000000000000","arrays":{"rng.torch_cpu":{"dtype":"uint8","shape":[1],"bytes":1}}}}],"files":{"resume-000000.npz":"0000000000000000000000000000000000000000000000000000000000000000","resume-000000.json":"0000000000000000000000000000000000000000000000000000000000000000"},"tensor_count":1,"decoded_bytes":1}"#,b,c).unwrap().root.clone();
-        materialize_metadata_bundle(&path, &mut resume["state"], b, c);
+        resume["state"] = materialize_pt_metadata(&path, "resume", 1);
         write_json_fixture(&path.join("resume.json"), &resume, b, c);
     }
     #[test]

@@ -11,7 +11,7 @@ import pytest
 from gf_common.action_contract import engineering_contract
 from gf_common.domain import ContractError
 from gf_models.arrays import atomic_json, sha256
-from gf_models.sharded_arrays import validate_bundle_metadata
+from gf_models.pt import pt_descriptor, read_pt
 from gf_models.structured_sealed import (
     SealedScan,
     inspect_pruned_inference,
@@ -34,7 +34,7 @@ def test_real_c1_sharded_artifact_inspection_without_active_runtime_comparison(t
     result, scan = inspect(tmp_path / 'artifact')
     assert result.files == identity['files'] and result.retained
     assert result.resume['optimizer_steps'] == 0
-    assert all(state == {'present': False} for state in result.resume['parameter_states'].values())
+    assert read_pt(tmp_path/'artifact', 'resume', result.resume['state'])['optimizer']['state'] == {}
     assert scan.peak <= scan.limit
 
 
@@ -60,7 +60,7 @@ def test_cumulative_joint_budget_rejects_before_archive_allocation(tmp_path, mon
     learner.save(tmp_path / 'artifact')
     def forbidden(*args, **kwargs):
         pytest.fail('unadmitted archive allocation')
-    monkeypatch.setattr(module.zipfile, 'ZipFile', forbidden)
+    monkeypatch.setattr(module, 'read_pt_stream', forbidden)
     with pytest.raises(ContractError, match='reservation'):
         inspect(tmp_path / 'artifact', limit=65536)
 
@@ -101,8 +101,7 @@ def test_pure_bundle_metadata_validation_performs_no_file_reads(tmp_path, monkey
     learner.save(tmp_path / 'artifact')
     value = json.loads((tmp_path / 'artifact/inference.json').read_text())['weights']
     monkeypatch.setattr(Path, 'open', lambda *args, **kwargs: pytest.fail('pure metadata validator read a file'))
-    descriptors = validate_bundle_metadata(value)
-    assert descriptors and sum(item['bytes'] for item in descriptors.values()) == value['decoded_bytes']
+    assert pt_descriptor(value, 'weights') is value and value['tensor_bytes'] > 0
 
 
 def test_sealed_partial_adam_presence_and_recorded_step_ownership(tmp_path, make_input):
@@ -111,9 +110,10 @@ def test_sealed_partial_adam_presence_and_recorded_step_ownership(tmp_path, make
     learner.update(rollout_for(make_input, learner, count=1, empty=True, events=False))
     learner.save(tmp_path / 'partial')
     result, _ = inspect(tmp_path / 'partial', limit=512 * 1024**2)
-    presence = result.resume['parameter_states']
-    assert any(state['present'] for state in presence.values()) and any(not state['present'] for state in presence.values())
-    assert all(not state['present'] for key, state in presence.items() if key.startswith('event_encoder'))
+    payload = read_pt(tmp_path/'partial', 'resume', result.resume['state'])
+    present = {payload['parameter_names'][index] for index in payload['optimizer']['state']}
+    assert 0 < len(present) < len(payload['parameter_names'])
+    assert all(not name.startswith('event_encoder') for name in present)
 
 
 def test_scanner_joint_retained_metadata_budget_is_not_per_document(tmp_path):
@@ -133,7 +133,7 @@ def test_sealed_rejects_foreign_inventory_and_rehashed_paired_corruption(tmp_pat
     if mutation == 'extra':
         (tmp_path / 'artifact/foreign.json').write_text('{}')
     elif mutation == 'symlink':
-        path = next((tmp_path / 'artifact').glob('weights-*.npz'))
+        path = next((tmp_path / 'artifact').glob('weights.pt'))
         outside = tmp_path / 'outside'
         outside.write_bytes(path.read_bytes())
         path.unlink()
@@ -331,7 +331,7 @@ def test_consistently_rehashed_update_scalar_or_map_corruption_rejects(tmp_path,
         accepted = update['source_proof']['accepted_decisions']
         update['accepted_decisions'] = accepted
     elif mutation == 'numeric_files':
-        del update['numeric_files'][next(name for name in update['numeric_files'] if name.endswith('.npz'))]
+        del update['numeric_files'][next(name for name in update['numeric_files'] if name.endswith('.pt'))]
     else:
         update['source_proof']['qualified'] = True
     _reseal_update(directory, update, accepted=accepted)

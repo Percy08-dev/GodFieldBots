@@ -16,6 +16,7 @@ import numpy as np
 from gf_common.action_contract import parse_action_contract
 from gf_common.domain import ContractError, Json, RuntimePolicyBinding, canonical, closed, digest
 from gf_common.schedule import serialize_schedule
+from gf_models.pt import payload_files
 from gf_models.structured_binding import recorded_policy_label
 from gf_models.structured_config import InferenceBindingV2, recorded_model_config_v2
 from gf_models.structured_sealed import (
@@ -529,7 +530,7 @@ class NativeStructuredSource:
         del result
         self.recheck()
         self._correspondence_done = True
-        return count, proof, {'rollout.json': numeric_hash, **manifest['data']['files']}
+        return count, proof, {'rollout.json': numeric_hash, **payload_files(manifest['data'], 'rollout')}
 
 def _payload_views(payload: Any, *, game: bool = False, recorded: bool = False,
                    packed: bool = False, hpo: bool = False, max_workers: int = 4) -> tuple[Json, dict[str, Any]]:

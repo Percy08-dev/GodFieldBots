@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,17 +13,26 @@ import pytest
 from gf_common.domain import ContractError
 from gf_common.group_pack import canonical_json
 from gf_training.group_pack_resources import StorageBudget, StorageSettings
+from gf_training.group_pack_source import OriginalFile
 from gf_training.rust_ppo_pack import verify_numeric_files, verify_saved_pack
 
 
 def seal(directory, content):
     database = directory / 'collection.sqlite3'
-    with sqlite3.connect(database) as connection:
+    seal_id = str(uuid4())
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute('CREATE TABLE metadata (key TEXT PRIMARY KEY, value BLOB)')
+        connection.executemany('INSERT INTO metadata VALUES (?,?)', [
+            ('format', canonical_json('sqlite-group-pack-v1')),
+            ('run_id', canonical_json('run')),
+            ('seal', canonical_json({'schema_version': 1, 'run_id': 'run', 'seal_id': seal_id,
+                                     'logical_sha256': 'b' * 64})),
+        ])
         connection.execute('CREATE TABLE evidence (value TEXT)')
         connection.execute('INSERT INTO evidence VALUES (?)', (content,))
     manifest = 'a' * 64
     physical = {'database_sha256': hashlib.sha256(database.read_bytes()).hexdigest(),
-        'database_bytes': database.stat().st_size, 'seal_id': str(uuid4())}
+        'database_bytes': database.stat().st_size, 'seal_id': seal_id}
     descriptor = {'format': 'sqlite-group-pack-v1', 'schema_version': 1, 'run_id': 'run',
         **physical, 'database': database.name, 'publication': 'pending',
         'controls': [{'name': 'manifest.json', 'bytes': 8, 'sha256': manifest}]}
@@ -32,22 +42,29 @@ def seal(directory, content):
     return path, physical | {'descriptor_sha256': hashlib.sha256(data).hexdigest(), 'logical_sha256': 'b' * 64}
 
 
-def test_sealed_verification_hashes_actual_database_without_opening_sqlite(tmp_path, monkeypatch):
+def test_sealed_custody_checks_size_and_seal_and_hashes_only_when_enabled(tmp_path, monkeypatch):
     path, evidence = seal(tmp_path, 'first collection')
     deadline = time.monotonic() + 10
     budget = StorageBudget(StorageSettings(), deadline)
 
-    def unexpected_sqlite(*args, **kwargs):
-        pytest.fail('normal Source verification opened SQLite')
+    original_hash = OriginalFile.hash
+    database_reads = []
 
-    monkeypatch.setattr(sqlite3, 'connect', unexpected_sqlite)
+    def counted_hash(owner):
+        if owner.path.name == 'collection.sqlite3':
+            database_reads.append(owner.identity.st_size)
+        return original_hash(owner)
+
+    monkeypatch.setattr(OriginalFile, 'hash', counted_hash)
     with_args = {'run_id': 'run', 'manifest_sha256': 'a' * 64, 'deadline': deadline, 'budget': budget}
     assert verify_saved_pack(path, evidence, **with_args) == evidence
+    assert not database_reads
     database = path.with_name('collection.sqlite3')
     raw = database.read_bytes()
     database.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
     with pytest.raises(ContractError, match='database checksum'):
-        verify_saved_pack(path, evidence, **with_args)
+        verify_saved_pack(path, evidence, **with_args, verify_hashes=True)
+    assert database_reads == [evidence['database_bytes']]
     assert budget.used == 0
 
 
@@ -64,19 +81,22 @@ def test_swapping_valid_sealed_collection_is_rejected(tmp_path):
             deadline=deadline, budget=budget)
 
 
-def test_normal_numeric_verification_streams_payload_and_rejects_missing_or_changed_shards(tmp_path):
-    path = tmp_path / 'rollout-00000.npz'
+def test_numeric_verification_rejects_missing_and_detects_corrupt_pt_when_requested(tmp_path, monkeypatch):
+    path = tmp_path / 'rollout.pt'
     path.write_bytes(b'original')
     deadline = time.monotonic() + 10
     budget = StorageBudget(StorageSettings(), deadline)
-    files = {path.name: hashlib.sha256(b'original').hexdigest()}
-    verify_numeric_files(tmp_path, files, deadline=deadline, budget=budget)
+    descriptor = {'format': 'torch-weights-only-v1', 'file': path.name, 'size': 8, 'tensor_bytes': 0,
+                  'sha256': hashlib.sha256(b'original').hexdigest()}
+    verify_numeric_files(tmp_path, descriptor, deadline=deadline, budget=budget)
     path.write_bytes(b'changed!')
-    with pytest.raises(ContractError, match='shard checksum'):
-        verify_numeric_files(tmp_path, files, deadline=deadline, budget=budget)
+    verify_numeric_files(tmp_path, descriptor, deadline=deadline, budget=budget)
+    monkeypatch.setenv('GFB_VERIFY_HASHES', '1')
+    with pytest.raises(ContractError, match='PT checksum'):
+        verify_numeric_files(tmp_path, descriptor, deadline=deadline, budget=budget)
     path.unlink()
-    with pytest.raises(FileNotFoundError):
-        verify_numeric_files(tmp_path, files, deadline=deadline, budget=budget)
+    with pytest.raises(ContractError, match='missing neural PT payload'):
+        verify_numeric_files(tmp_path, descriptor, deadline=deadline, budget=budget)
     assert budget.used == 0
 
 

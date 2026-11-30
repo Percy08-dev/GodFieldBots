@@ -7,6 +7,7 @@ import pytest
 
 from gf_common.domain import ContractError
 from gf_models.arrays import atomic_json, sha256
+from tests.neural_pt_support import read_rollout_arrays
 from tests.test_card_instance_learning import ACTIONS, RULES, records_for
 from tests.test_group_pack_decoded_retirement import issued  # noqa: F401 - actual packed lifecycle fixture
 from tests.test_hpo_numeric import learner_for
@@ -141,7 +142,6 @@ def test_numeric5_complete_history_roundtrip_selected_targets_and_tamper(tmp_pat
 
 @pytest.mark.parametrize('tensor', ['e.0.advantage', 'e.0.target', 'e.0.old_value', 'e.0.f.0.state_numerics'])
 def test_rehashed_numeric5_math_and_original_token_tamper_refused(tmp_path, tensor):
-    from gf_models.sharded_arrays import read_bundle
     from gf_training.hpo_collection import selection_for_counts
     from gf_training.hpo_rollout import HpoRollout, read_hpo_rollout, write_hpo_rollout
     from tests.test_structured_learning import rewritten_rollout
@@ -152,7 +152,7 @@ def test_rehashed_numeric5_math_and_original_token_tamper_refused(tmp_path, tens
         selected_locations=tuple((0, index) for index in selection['indices']))
     directory = tmp_path/'numeric'
     manifest = write_hpo_rollout(directory, rollout, selection=selection)
-    arrays = read_bundle(directory, manifest['data'])
+    arrays = read_rollout_arrays(directory, manifest['data'])
     arrays[tensor] = arrays[tensor].copy()
     arrays[tensor].flat[0] += 1
     checksum = rewritten_rollout(directory, manifest, arrays)

@@ -12,6 +12,7 @@ from gf_common.domain import digest
 from gf_common.structured import INPUT_RECIPE, ActionConfigV2
 from gf_models.arrays import atomic_json, sha256
 from gf_models.config import PPOTrainingConfig
+from gf_models.pt import payload_files
 from gf_models.structured_binding import ConfiguredNeuralModelV2, input_binding, policy_label
 from gf_models.torch_runtime import hardware
 from gf_training.lineage import checkpoint_path, run_lock
@@ -79,7 +80,7 @@ def make_chain(tmp_path, make_input, *, kind='mlp', updates=2):
                     **classification, 'games': 16, 'manifest_sha256': manifest_sha, 'source_set_sha256': '1' * 64, 'accepted_decisions': 32},
                 'metrics': metrics, 'planned_games': 16, 'actual_games': 16, 'health': {}, 'policy_bindings': {}, 'learner_seats': seats,
                 'collection_seconds': 1., 'update_seconds': 1., 'model_id': kind, 'model_version': '2', 'input_recipe': INPUT_RECIPE,
-                'numeric_files': {'rollout.json': numeric_sha, **written['data']['files']}, **classification}
+                'numeric_files': {'rollout.json': numeric_sha, **payload_files(written['data'], 'rollout')}, **classification}
             state.update(accepted_decisions=state['accepted_decisions'] + len(rollout), optimizer_steps=learner.steps,
                          collection_seconds=float(number), update_seconds=float(number))
             record = commit_component_generation(directory, state, generation=number, update=update, controls=controls(number),

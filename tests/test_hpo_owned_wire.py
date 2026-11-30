@@ -266,7 +266,6 @@ def test_wire7_owned_metrics_decoder_preserves_not_run_and_finite_guards():
 
 def test_numeric6_partial_writer_cannot_dispatch_update(tmp_path,monkeypatch):
     from gf_common.domain import ContractError
-    from gf_models import sharded_arrays
     from gf_training.hpo_collection import selection_for_counts
     from gf_training.hpo_owned_rollout import encode_owned_batch
     from tests.test_card_instance_learning import ACTIONS, RULES
@@ -276,16 +275,13 @@ def test_numeric6_partial_writer_cannot_dispatch_update(tmp_path,monkeypatch):
     numeric=encode_owned_batch(batch,owner=owner,plan=plan,snapshot_owner=snapshot,
         model=learner.model,training=learner.training,actions=ACTIONS,rules=RULES,
         selected_locations=((0,0),(0,1),(0,2)),selection=selection,budget=account)
-    real=sharded_arrays.save_arrays
-    calls=[]
-    def partial(path,arrays,**kw):
-        calls.append(path)
-        if len(calls)==2: raise OSError('partial numeric writer')
-        return real(path,arrays,**kw)
-    monkeypatch.setattr(sharded_arrays,'save_arrays',partial)
+    def partial(_payload, stream):
+        stream.write(b'partial PT stream')
+        raise OSError('partial numeric writer')
+    monkeypatch.setattr(learner.torch, 'save', partial)
     with pytest.raises(OSError,match='partial numeric'):
         numeric.persist(tmp_path/'partial',shard_bytes=16384)
-    assert calls[0].exists() and not (tmp_path/'partial'/'rollout.json').exists()
+    assert not list((tmp_path/'partial').iterdir())
     with pytest.raises(ContractError): learner.update_owned(numeric)
     assert learner.steps==0 and not learner.optimizer.state
     numeric.close()

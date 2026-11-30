@@ -54,9 +54,10 @@ def test_rehashed_metadata_rejects_before_archive_decode_network_or_raw_owner(ma
     atomic_json(path, manifest)
     def forbidden(*args, **kwargs):
         pytest.fail("incompatible metadata reached archive decoding/network/raw token ownership")
-    for module in (artifacts, rollout_module):
-        monkeypatch.setattr(module, "inspect_bundle", forbidden)
-        monkeypatch.setattr(module, "read_bundle", forbidden)
+    monkeypatch.setattr(artifacts, "inspect_pt", forbidden)
+    monkeypatch.setattr(artifacts, "read_pt", forbidden)
+    monkeypatch.setattr(artifacts, "read_weights_pt", forbidden)
+    monkeypatch.setattr(rollout_module, "read_pt", forbidden)
     monkeypatch.setattr(network, "make_network", forbidden)
     monkeypatch.setattr(rollout_module, "DecisionFrame", forbidden)
     expected = {"action_contract": engineering_contract(), "purpose": "component", "synthetic_capacity": True}
@@ -80,7 +81,7 @@ def test_rollout_requires_each_nested_classification_before_any_decode(make_inpu
     atomic_json(tmp_path / "rollout/rollout.json", manifest)
     def forbidden(*args, **kwargs):
         pytest.fail("nested missing classification reached archive ownership")
-    monkeypatch.setattr(module, "inspect_bundle", forbidden)
+    monkeypatch.setattr(module, "read_pt", forbidden)
     with pytest.raises(ContractError):
         read_rollout(tmp_path / "rollout", sha256(tmp_path / "rollout/rollout.json"), learner.model,
                      action_contract=engineering_contract(), purpose="component", synthetic_capacity=True)
@@ -271,7 +272,7 @@ def test_loaded_network_cannot_be_wrapped_or_resaved_under_opposite_classificati
     def forbidden(*args, **kwargs):
         pytest.fail("network relabel reached cache allocation or tensor copying")
     monkeypatch.setattr(network, "new_cache", forbidden)
-    monkeypatch.setattr(artifacts, "_cpu_array", forbidden)
+    monkeypatch.setattr("gf_models.adam_state.cpu_tensor", forbidden)
     with pytest.raises(ContractError, match="network input.*classification"):
         StructuredPolicy(network, learner.model, learner.binding, identity["inference_digest"],
             action_contract=learner.action_contract, purpose="component", synthetic_capacity=not saved_capacity)
@@ -297,7 +298,7 @@ def test_loaded_network_invalid_contract_or_purpose_rejects_before_cache_or_copy
     def forbidden(*args, **kwargs):
         pytest.fail("invalid network binding reached cache allocation or tensor copying")
     monkeypatch.setattr(network, "new_cache", forbidden)
-    monkeypatch.setattr(artifacts, "_cpu_array", forbidden)
+    monkeypatch.setattr("gf_models.adam_state.cpu_tensor", forbidden)
     with pytest.raises(ContractError):
         StructuredPolicy(network, learner.model, learner.binding, identity["inference_digest"],
             action_contract=contract, purpose=purpose, synthetic_capacity=True)
@@ -343,7 +344,7 @@ def test_resume_and_learner_reject_tag_relabel_before_live_state_mutation(tmp_pa
     before = {name: value.clone() for name, value in learner.network.state_dict().items()}
     def forbidden(*args, **kwargs):
         pytest.fail("network relabel reached tensor/RNG archive decoding")
-    monkeypatch.setattr(artifacts, "_cpu_array", forbidden)
+    monkeypatch.setattr("gf_models.adam_state.cpu_tensor", forbidden)
     monkeypatch.setattr(artifacts, "read_resume", forbidden)
     with pytest.raises(ContractError, match="network input.*classification"):
         artifacts.save_resume(tmp_path / "original", learner.network, learner.optimizer, learner.shuffle, learner.steps,

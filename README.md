@@ -155,6 +155,14 @@ schema 1の旧モデルや異なるSimulator版のモデルは自動移行せず
 Torchは用途別extraです。`torch`はCPU版、`torch-cuda`はCUDA 13.2版で、同時指定は拒否します。
 通常のCLIとbaselineはTorchを必要としません。GPU学習でも対戦中の推論はCPUで行います。
 
+新しいニューラル run の推論重みは `weights.pt`、再開状態は `resume.pt`、PPO 入力は
+`rollout.pt` です。旧 NPZ run の再現には、その run が記録した Git リビジョンを使います。
+学習、再開、評価、監査で読み込む PT の SHA-256 を照合するには `--verify-hashes` を
+指定します。既定では内容ハッシュの照合を省略します。SQLite と全 Pack の物理監査は
+`gf-bots verify-storage`、Journal・Replay・PPO 入力の照合は
+`tools/rust_player_verify_operation.py --full-source-audit` で実行できます。
+[保存契約](docs/adr/0094-neural-pt-persistence.md)
+
 ```console
 env -u VIRTUAL_ENV uv sync --extra native --extra torch-cuda --extra data --extra lightgbm
 env -u VIRTUAL_ENV uv run --no-sync gf-bots train --config configs/experiments/ppo.toml --mode fresh --run-dir runs/ppo/seed17 --pause-after-update 2

@@ -1,15 +1,14 @@
-"""NumPy-only sealed failure boundaries; no optional Torch fixture imports."""
+"""Sealed metadata and PT acquisition failure boundaries."""
 from __future__ import annotations
 
 from contextlib import contextmanager
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
 from gf_common.action_contract import engineering_contract
 from gf_common.domain import ContractError
-from gf_models.sharded_arrays import validate_bundle_metadata, write_bundle
+from gf_models.pt import pt_descriptor, save_pt
 from gf_models.structured_sealed import (
     SealedScan,
     inspect_pruned_inference,
@@ -69,29 +68,30 @@ def test_expected_digest_mandatory_before_any_io(tmp_path, monkeypatch, expected
                                   purpose='component', synthetic_capacity=False, scan=scan)
 
 
-def test_json_sidecar_hash_and_pruned_resume_digest_are_required(tmp_path):
-    manifest = write_bundle(tmp_path / 'bundle', 'weights', {'a': np.zeros(2, dtype=np.float32)})
-    manifest['files']['weights-000000.json'] = None
+def test_payload_digest_and_pruned_resume_digest_are_required(tmp_path):
+    manifest = {'format': 'torch-weights-only-v1', 'file': 'weights.pt',
+        'size': 1024, 'tensor_bytes': 8, 'sha256': None}
     with pytest.raises(ContractError, match='digest'):
-        validate_bundle_metadata(manifest)
+        pt_descriptor(manifest, 'weights')
     with pytest.raises(ContractError, match='SHA256'):
         inspect_pruned_inference(tmp_path, expected_inference_digest='a' * 64, expected_resume_digest=None,
             original_files={}, deletion_receipt={}, action_contract=engineering_contract(), purpose='component', synthetic_capacity=False,
             scan=SealedScan(max_owned_bytes=1000000, deadline=float('inf')))
 
 
-def test_second_tensor_read_loop_checks_deadline(tmp_path, monkeypatch):
+def test_pt_acquisition_rechecks_deadline_after_decode(tmp_path, monkeypatch):
     import gf_models.structured_sealed as module
-    manifest = write_bundle(tmp_path / 'arrays', 'weights', {'a': np.zeros(2, dtype=np.float32), 'b': np.zeros(2, dtype=np.float32)})
+    torch = pytest.importorskip('torch')
+    manifest = save_pt(tmp_path, 'weights', {'a': torch.zeros(2), 'b': torch.zeros(2)})
     now, loads = [0.], []
     monkeypatch.setattr(module.time, 'monotonic', lambda: now[0])
-    original = module.np.load
+    original = torch.load
     def slow(*args, **kwargs):
         loads.append(1)
         value = original(*args, **kwargs)
         now[0] = 20.
         return value
-    monkeypatch.setattr(module.np, 'load', slow)
+    monkeypatch.setattr(torch, 'load', slow)
     with pytest.raises(TimeoutError):
-        SealedScan(max_owned_bytes=1000000, deadline=10.).bundle(tmp_path / 'arrays', manifest)
+        SealedScan(max_owned_bytes=1000000, deadline=10.).pt(tmp_path, 'weights', manifest, decode=True)
     assert loads == [1]

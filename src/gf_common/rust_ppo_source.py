@@ -7,7 +7,7 @@ from typing import Any
 from gf_common.domain import ContractError, Json, closed
 
 TRAINING_DATA = 'rust-ppo-training-v1'
-PACK_AUDIT = 'sealed-pack-sha256-v1'
+PACK_AUDIT = 'sealed-pack-custody-v2'
 
 
 def validate_source_mode(value: Any) -> Json:

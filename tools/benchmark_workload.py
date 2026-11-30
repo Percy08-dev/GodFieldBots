@@ -216,7 +216,7 @@ def source_inventory(path: Path) -> dict[str, Any]:
                 files.add((artifacts / 'inference.json').resolve())
                 if registry[str(number)]['status'] == 'retained':
                     files.update((artifacts / item).resolve() for item in
-                                 ('weights.json', 'weights.npz', 'resume.json', 'resume.npz'))
+                                 ('weights.pt', 'resume.json', 'resume.pt'))
             if number:
                 if hpo:
                     from gf_training.hpo_update_storage import (
@@ -231,7 +231,8 @@ def source_inventory(path: Path) -> dict[str, Any]:
                     update_path = parent / 'updates' / f'{number:06}.json'
                     update = json.loads(update_path.read_text())
                 files.add(update_path.resolve())
-                files.add((parent / update['numeric'] / 'rollout.json').resolve())
+                numeric = parent / update['numeric']
+                files.update((numeric / item).resolve() for item in ('rollout.json', 'rollout.pt'))
     entries = [{'path': str(file), 'logical_bytes': file.stat().st_size} for file in sorted(files)]
     encoded = json.dumps(entries, ensure_ascii=False, separators=(',', ':')).encode()
     return {'schema_version': 1, 'scope': 'declared frozen collection and parent-chain evidence; stat once outside trials',

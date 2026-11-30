@@ -33,6 +33,8 @@ flowchart LR
 
 ## 設定・互換性・検証
 
+保存形式と旧 run の再現条件は[ニューラルモデルの保存互換性](README.md#ニューラルモデルの保存互換性)を参照してください。
+
 [既定構成](../../src/gf_models/structured_binding.py#L114) · [構造化モデルの設計と形式](../adr/0023-structured-encoders-and-diverse-search.md) · [構造化モデルの検証](../verification/structured-encoders-and-search.md)。 歴史的な 62 幅集約は記録に結び付いた互換経路で解釈する。図は既定の 376 幅集約。 [共通ネットワーク実装](../../src/gf_models/structured_network.py)。
 
 ## 代表実行の図

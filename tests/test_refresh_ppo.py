@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from gf_common.domain import ContractError, canonical, digest
+from tests.neural_pt_support import read_rollout_arrays
 from tests.test_hpo_native import candidate  # noqa: F401 - explicit private binary
 from tests.test_refresh_opponents import DESCRIPTOR
 
@@ -180,7 +181,7 @@ def compare_recorded_arrays(native, directory, config, output, *, hpo):
     """Independently decode/reconstruct recorded native inputs against saved arrays."""
     import numpy as np
 
-    from gf_models.sharded_arrays import read_bundle, read_json
+    from gf_models.sharded_arrays import read_json
     from gf_training.native_card_instance import _NativeGameInputs
     plan = {'schema_version': 5 if hpo else 3, 'mode': 'historical_parent',
         'parents': [{'directory': str(directory), 'require_complete': True}], 'collections': []}
@@ -191,8 +192,8 @@ def compare_recorded_arrays(native, directory, config, output, *, hpo):
             actual = owner.compare_recorded(index, output/str(index))
             location = directory/'numeric'/f'batch-{index:06}'
             original = read_json(location/'rollout.json')
-            left = read_bundle(location, original['data'])
-            right = read_bundle(output/str(index), actual['data'])
+            left = read_rollout_arrays(location, original['data'])
+            right = read_rollout_arrays(output/str(index), actual['data'])
             assert set(left) == set(right)
             for name in left:
                 np.testing.assert_array_equal(left[name], right[name], err_msg=name)

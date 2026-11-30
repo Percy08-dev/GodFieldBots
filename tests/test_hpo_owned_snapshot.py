@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from gf_common.domain import ContractError
+from tests.neural_pt_support import snapshot_tensors
 from tests.test_hpo_numeric import learner_for
 from tests.test_hpo_owned_numeric import budget, captured_record
 
@@ -18,7 +19,7 @@ def test_snapshot_same_actual_inference_resume_arrays_and_distinct_actor_backing
     import torch
 
     from gf_models.hpo_owned_inference import load_owned_inference
-    from gf_models.sharded_arrays import read_bundle, read_json
+    from gf_models.sharded_arrays import read_json
     from gf_training.hpo_collection import selection_for_counts
     from gf_training.hpo_config import HPOTrainingConfig
     from gf_training.hpo_owned_rollout import encode_owned_batch
@@ -42,23 +43,21 @@ def test_snapshot_same_actual_inference_resume_arrays_and_distinct_actor_backing
     snapshot = learner.snapshot_owned(budget=account)
     assert snapshot is learner.snapshot_owned(budget=account)
     assert snapshot.generation == int(updated) and snapshot.optimizer_steps == learner.steps
-    infer_inodes = {os.fstat(bank.fileno()).st_ino for bank in snapshot.inference.banks}
-    resume_inodes = {os.fstat(bank.fileno()).st_ino for bank in snapshot.resume.banks}
-    assert infer_inodes.isdisjoint(resume_inodes)
+    assert snapshot.resume['optimizer_steps'] == learner.steps
     assert all(not name.startswith(('adam.', 'rng.')) for name in snapshot.inference.names)
     learner.save(tmp_path/'legacy')
     with monkeypatch.context() as patch:
         def forbidden(*args,**kw): pytest.fail('owned snapshot called a strict reader')
-        patch.setattr('gf_models.sharded_arrays.inspect_bundle',forbidden)
-        patch.setattr('gf_models.sharded_arrays.read_bundle',forbidden)
-        patch.setattr('gf_models.sharded_arrays.load_arrays',forbidden)
+        patch.setattr('gf_models.pt.read_pt', forbidden)
+        patch.setattr('gf_models.pt.read_pt_stream', forbidden)
+        patch.setattr('gf_models.pt.sha256', forbidden)
         ack = snapshot.save(tmp_path/'owned')
     ack.require(snapshot)
     for manifest, field in [('inference.json','weights'), ('resume.json','state')]:
         actual = read_json(tmp_path/'owned'/manifest)
         expected = read_json(tmp_path/'legacy'/manifest)
-        aa = read_bundle(tmp_path/'owned', actual[field])
-        ea = read_bundle(tmp_path/'legacy', expected[field])
+        aa = snapshot_tensors(tmp_path/'owned', actual[field])
+        ea = snapshot_tensors(tmp_path/'legacy', expected[field])
         assert aa.keys() == ea.keys()
         for name in aa:
             np.testing.assert_array_equal(aa[name], ea[name])
@@ -78,12 +77,12 @@ def test_partial_snapshot_save_never_issues_ack_and_poison_learner(tmp_path, mon
     from gf_training import hpo_owned_snapshot
     learner = learner_for()
     snapshot = learner.snapshot_owned(budget=budget())
-    real = hpo_owned_snapshot._write_producer_bundle
+    real = hpo_owned_snapshot.save_pt
     def fail_resume(directory, prefix, arrays, **kw):
         if prefix == 'resume':
             raise OSError('partial save')
         return real(directory, prefix, arrays, **kw)
-    monkeypatch.setattr(hpo_owned_snapshot, '_write_producer_bundle', fail_resume)
+    monkeypatch.setattr(hpo_owned_snapshot, 'save_pt', fail_resume)
     with pytest.raises(OSError, match='partial'):
         snapshot.save(tmp_path/'partial')
     assert snapshot.save_ack is None and learner._owned_failed

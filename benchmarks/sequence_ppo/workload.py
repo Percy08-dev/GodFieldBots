@@ -32,16 +32,9 @@ def files(source: Path) -> list[Path]:
     if source.name != 'rollout.json':
         raise ValueError('source must be the immutable schema-2 rollout.json')
     manifest = json.loads(source.read_text())
-    output = [source]
-    for kind in ('bank', 'shard'):
-        for index, entry in enumerate(manifest[kind + 's']):
-            if entry['file'] != f'{kind}-{index:06}.npz':
-                raise ValueError('unsafe source member')
-            path = source.parent / entry['file']
-            output.append(path)
-            if path.with_suffix('.json').exists():
-                output.append(path.with_suffix('.json'))
-    return output
+    from gf_models.pt import inspect_pt
+    payload = inspect_pt(source.parent, "rollout", manifest["data"])
+    return [source, source.parent / payload["file"]]
 
 
 def file_hashes(paths: list[Path]) -> dict[str, str]:

@@ -8,6 +8,7 @@ import pytest
 
 from gf_common.domain import ContractError, canonical
 from gf_models.arrays import sha256
+from gf_models.pt import payload_files
 from gf_training.card_instance_source import (
     _open_batch,
     recorded_plan,
@@ -155,7 +156,7 @@ def test_live_projection_real_wire_update_and_precommit_guard(tmp_path, mutation
             with game_batch_source(plan, ledger, max_owned_bytes=1024**3, deadline=deadline) as source:
                 numeric = directory / 'numeric/batch-000000'
                 manifest = source.write_numeric(numeric)
-                files = {'rollout.json': sha256(numeric / 'rollout.json'), **manifest['data']['files']}
+                files = {'rollout.json': sha256(numeric / 'rollout.json'), **payload_files(manifest['data'], 'rollout')}
                 rollout = source.read_numeric(numeric, files['rollout.json'])
                 count = len(rollout)
                 del rollout

@@ -9,7 +9,8 @@ import pytest
 from gf_common.action_contract import engineering_contract
 from gf_common.domain import ContractError, canonical
 from gf_models.arrays import sha256
-from gf_models.sharded_arrays import read_bundle, write_owned_json
+from gf_models.pt import payload_files
+from gf_models.sharded_arrays import write_owned_json
 from gf_models.structured_sealed import SEMANTIC_KEYS
 from gf_training.structured_rollout import (
     _episode_correspondence_digest,
@@ -18,6 +19,7 @@ from gf_training.structured_rollout import (
     _source_correspondence,
     _write_prepared_payload,
 )
+from tests.neural_pt_support import read_rollout_arrays
 from tests.test_structured_ppo_source import fixture, source
 
 
@@ -38,7 +40,7 @@ def test_full_original16_role_payload_matches_public_writer_without_record_copy_
     model, declaration = values[2], values[4]
     with source(values) as original:
         manifest = original.write_numeric(tmp_path / 'reference')
-        arrays = read_bundle(tmp_path / 'reference', manifest['data'])
+        arrays = read_rollout_arrays(tmp_path / 'reference', manifest['data'])
         meta = metadata(manifest)
         owned = _owned_bytes((meta, arrays, model))
         correspondence = _source_correspondence(original.proof['source_set_sha256'], declaration,
@@ -53,7 +55,7 @@ def test_full_original16_role_payload_matches_public_writer_without_record_copy_
                 resident_bytes=owned, extra_owned_bytes=original._snapshot.resident_bytes,
                 max_owned_bytes=512 * 1024**2, check=original._snapshot.check, reserve=lambda _: None)
         assert canonical(written) == canonical(manifest)
-        for name in ('rollout.json', *manifest['data']['files']):
+        for name in ('rollout.json', *payload_files(manifest['data'], 'rollout')):
             assert (tmp_path / 'prepared' / name).read_bytes() == (tmp_path / 'reference' / name).read_bytes()
         loaded = read_recorded(tmp_path / 'prepared', model, declaration, correspondence)
         assert len(loaded) == len(loaded.episodes) == 16
@@ -67,7 +69,7 @@ def test_prepared_payload_rejects_before_publication(tmp_path, make_input, mutat
     values = fixture(tmp_path, make_input)
     with source(values) as original:
         manifest = original.write_numeric(tmp_path / 'reference')
-        arrays = read_bundle(tmp_path / 'reference', manifest['data'])
+        arrays = read_rollout_arrays(tmp_path / 'reference', manifest['data'])
         meta = copy.deepcopy(metadata(manifest))
         key = 'e.0.f.0.history'
         if mutation == 'extra_array':
@@ -155,7 +157,7 @@ def test_prepared_first_raw_blob_budget_rejects_before_any_finite_scan(tmp_path,
     values = fixture(tmp_path, make_input)
     with source(values) as original:
         manifest = original.write_numeric(tmp_path / 'reference')
-        arrays = read_bundle(tmp_path / 'reference', manifest['data'])
+        arrays = read_rollout_arrays(tmp_path / 'reference', manifest['data'])
         meta = copy.deepcopy(metadata(manifest))
         episode = meta['episodes'][0]
         episode['boundary'] = {'end': 1, 'prefix_hash': 'a' * 64}

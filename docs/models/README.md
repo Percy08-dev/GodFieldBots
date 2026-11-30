@@ -14,6 +14,13 @@
 [MLP4 の収束診断](mlp-v4-event-gru.md)では、Simulator v3 の公開防御候補とイベント契約を使用します。
 入力レシピは `participant-structured-v2` です。 [Action profile の設計](../adr/0079-simulator-v3-direct-defense.md)
 
+## ニューラルモデルの保存互換性
+
+MLP、GRU、Transformer の推論は `weights.pt` を読み込みます。学習の再開には同じ世代の
+`weights.pt` と `resume.pt` が必要です。PPO の判断データは `rollout.pt` に保存します。
+旧 NPZ run は記録された Git リビジョンと実行環境で再現してください。LightGBM の学習済みモデルは
+`model.txt` です。 [保存契約](../adr/0094-neural-pt-persistence.md)
+
 ## ページの書き方
 
 1. `model_id`、モデル版、入力レシピ、対応する構成・実行経路を記載する。文書名は `<モデル種別>-v<版>` を起点に、同じ系列を区別できる構造名を必要に応じて加える。Model2〜4 の `event-gru` は意思決定部分の方式と独立した区間イベントエンコーダーを表す。

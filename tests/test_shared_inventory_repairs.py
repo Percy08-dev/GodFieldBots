@@ -210,7 +210,7 @@ def test_preparation_and_publication_faults_keep_real_banks_and_bindings_reachab
     snapshot=_issue_actor_snapshot(origin,inference=banks,metadata={'generation':0,'snapshot_identity':'a'*64,'inference_digest':'b'*64},
         check_origin=lambda value:None,budget=budget)
     origin._actor_capability=snapshot
-    metadata={'inference_manifest':{'weights':{'files':{'weights-0.npz':'c'*64}}}}
+    metadata={'inference_manifest':{'weights':{'format':'torch-weights-only-v1','file':'weights.pt','sha256':'c'*64,'size':200,'tensor_bytes':8}}}
     artifact_registry={'service_references':{}}
     atomic_json(tmp_path/'artifact-registry.json',artifact_registry)
     registry=SimpleNamespace(snapshots={0:SimpleNamespace(actor_capability=snapshot)},registry=artifact_registry,
@@ -223,8 +223,9 @@ def test_preparation_and_publication_faults_keep_real_banks_and_bindings_reachab
     controller=module.SharedServingController(SimpleNamespace(ownership=SimpleNamespace(directory=tmp_path)),None,
         {'run_id':'run','updates':1,'generation_sha256':'e'*64},service,owned_registry=registry)
     controller._generation_digest=lambda generation:'f'*64
-    artifacts=SimpleNamespace(journal_metadata=lambda label:metadata,_scan=SimpleNamespace(finalize=lambda:None))
-    monkeypatch.setattr(module,'read_bundle',lambda *args,**kwargs:{'w':np.zeros(8,dtype=np.float32)})
+    artifacts=SimpleNamespace(journal_metadata=lambda label:metadata,
+        _scan=SimpleNamespace(finalize=lambda:None,
+            pt=lambda *args,**kwargs:{'w':SimpleNamespace(numpy=lambda:np.zeros(8,dtype=np.float32))}))
     if stage=='registry':controller._registry=fail
     elif stage=='digest':controller._generation_digest=fail
     elif stage=='row':

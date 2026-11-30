@@ -17,6 +17,8 @@ from gf_models.torch_runtime import restore_weights
 
 def _validate_owned_inference(banks: ReadonlyRamBankSet, metadata: Any, *, model: Any,
                          binding: Any, actions: Any, rules: Any) -> Any:
+    if type(banks) is not ReadonlyRamBankSet:
+        raise ContractError('actual readonly inference bank owner required')
     closed(metadata, {'protocol_version', 'command', 'generation', 'snapshot_identity',
         'inference_digest', 'inference', 'arrays'})
     if metadata['protocol_version'] != 9 or type(metadata['protocol_version']) is not int or metadata['command'] != 'SYNC_OWNED':

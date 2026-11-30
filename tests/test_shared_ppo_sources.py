@@ -97,7 +97,7 @@ def test_changed_template_fails_before_copy(tmp_path, frozen_sources, corruption
     root = parents[0].parent
     template = SharedPPOSources.admit(root)
     if corruption == 'bytes':
-        numeric = next((parents[0] / 'numeric').rglob('*.npz'))
+        numeric = next((parents[0] / 'numeric').rglob('rollout.pt'))
         numeric.write_bytes(b'corrupt')
     elif corruption == 'symlink':
         (parents[0] / 'unexpected-link').symlink_to(parents[0] / 'run.json')

@@ -18,7 +18,6 @@ from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
 from gf_common.structured_tokens import signature, tokenize_frame, validate_frame_tokens
 from gf_common.structured_wire import parse_frame
 from gf_models.arrays import sha256
-from gf_models.sharded_arrays import read_bundle
 from gf_models.structured_artifacts import semantics_v3
 from gf_training import native_backend
 from gf_training.structured_rollout import (
@@ -30,6 +29,7 @@ from gf_training.structured_rollout import (
     read_game_rollout,
 )
 from tests.model3_support import model3
+from tests.neural_pt_support import read_rollout_arrays
 from tests.test_card_instance_learning import ACTIONS, RULES, correspondence
 from tests.test_card_instance_native_fixture_tokens import CASES, construct, seal, unpack
 from tests.test_guardian_event_namespace import own_frame
@@ -85,7 +85,7 @@ def test_prepared_rollout_preserves_filtered_shapes_and_revalidates_original_row
     original = tmp_path / "original"
     manifest = _write_rollout(original, rollout, shard_bytes=65536)
     metadata = {key: value for key, value in manifest.items() if key not in ("schema_version", "kind", "data")}
-    arrays = read_bundle(original, manifest["data"])
+    arrays = read_rollout_arrays(original, manifest["data"])
     keys = [f"e.0.event-tokens.0.{field}" for field in EVENT_FIELDS]
     for key, width in zip(keys, (11, 11, 12), strict=True):
         assert arrays[key].shape == ((rows, width) if rows else (0,))

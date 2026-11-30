@@ -29,7 +29,7 @@ from gf_common.rust_player import (
 from gf_common.rust_ppo_source import source_encoder, source_mode
 from gf_common.schedule import serialize_schedule
 from gf_models.structured_config import temporal_window_size
-from gf_models.structured_runtime import WorkerCaps, own_game_worker_settings_v3
+from gf_models.structured_runtime import own_game_worker_settings_v3
 from gf_simulator_client.card_instance_runtime import CardInstanceRuntimeEvidence
 from gf_simulator_client.rust_player import RustPlayerRuntime
 from gf_training.rust_player_lineage import validate_record_shape
@@ -196,45 +196,51 @@ class RustPlayerCollector:
 
     def _contexts(self, plan: Any) -> dict[str, Json]:
         inputs = self.registry.journal_inputs(plan.bindings)
-        settings_by_label: dict[str, tuple[WorkerCaps, NumericCosts]] = {}
+        static_policies: dict[str, PolicyJournalContext] = {}
+        rules = self.registry.local.learner._context.rules
+        default_costs = asdict(NumericCosts())
         contexts = {}
         for group in plan.groups:
             for episode in group.episodes:
                 policies = []
                 for viewer, label in enumerate(episode.policies, 1):
-                    binding = plan.bindings[label]
-                    settings = settings_by_label.get(label)
-                    if settings is None:
-                        caps, costs, _, _ = own_game_worker_settings_v3(binding.model_id,
-                            self.config.actions, binding.policy_options, rules=self.registry.local.learner._context.rules)
-                        settings = settings_by_label[label] = caps, costs
-                    caps, costs = settings
-                    native: Json = {"kind": "refresh" if binding.model_id == "heuristic_refresh" else binding.model_id,
-                        "seed": episode.sampling_seeds[viewer - 1], "checkpoint": None, "epoch": 0,
-                        "limits": None, "attack_threshold": 12, "numeric_costs": asdict(costs)}
-                    journal = {"policy": label, "model_id": binding.model_id, "caps": asdict(caps),
-                        "numeric_costs": asdict(costs), "sampling_seed": episode.sampling_seeds[viewer - 1]}
-                    if binding.model_id in LEARNED_POLICY_KINDS:
-                        generation = int(Path(binding.policy_options["checkpoint"]).name)
-                        policy = self.registry.policies[generation]
-                        native.update(checkpoint=policy.files["inference.json"], epoch=generation,
-                            limits={"max_decisions": policy.model.temporal.max_decisions,
-                                "max_episode_events": policy.model.event.max_episode,
-                                "max_interval_events": policy.model.event.max_interval,
-                                "max_candidates": policy.binding.max_candidates,
-                                "max_positions": policy.model.max_positions,
-                                "aggregate_window": policy.model.event.aggregate_window})
-                        if policy.model.version == "5":
-                            native["model_version"] = "5"
-                        journal["neural"] = inputs["policies"][label]
-                    elif binding.model_id == "heuristic_refresh":
-                        native["attack_threshold"] = binding.policy_options["attack_threshold"]
-                        journal["baseline_options"] = binding.policy_options
-                    policies.append(PolicyJournalContext(native, journal))
+                    static = static_policies.get(label)
+                    if static is None:
+                        binding = plan.bindings[label]
+                        caps, costs, _, _ = own_game_worker_settings_v3(
+                            binding.model_id, self.config.actions, binding.policy_options, rules=rules)
+                        policy_costs = asdict(costs)
+                        native: Json = {
+                            "kind": "refresh" if binding.model_id == "heuristic_refresh" else binding.model_id,
+                            "checkpoint": None, "epoch": 0, "limits": None, "attack_threshold": 12,
+                            "numeric_costs": policy_costs,
+                        }
+                        journal = {"policy": label, "model_id": binding.model_id, "caps": asdict(caps),
+                                   "numeric_costs": policy_costs}
+                        if binding.model_id in LEARNED_POLICY_KINDS:
+                            generation = int(Path(binding.policy_options["checkpoint"]).name)
+                            policy = self.registry.policies[generation]
+                            native.update(checkpoint=policy.files["inference.json"], epoch=generation,
+                                limits={"max_decisions": policy.model.temporal.max_decisions,
+                                    "max_episode_events": policy.model.event.max_episode,
+                                    "max_interval_events": policy.model.event.max_interval,
+                                    "max_candidates": policy.binding.max_candidates,
+                                    "max_positions": policy.model.max_positions,
+                                    "aggregate_window": policy.model.event.aggregate_window})
+                            if policy.model.version == "5":
+                                native["model_version"] = "5"
+                            journal["neural"] = inputs["policies"][label]
+                        elif binding.model_id == "heuristic_refresh":
+                            native["attack_threshold"] = binding.policy_options["attack_threshold"]
+                            journal["baseline_options"] = binding.policy_options
+                        static = static_policies[label] = PolicyJournalContext(native, journal)
+                    seed = episode.sampling_seeds[viewer - 1]
+                    policies.append(PolicyJournalContext(
+                        static.native | {"seed": seed}, static.journal | {"sampling_seed": seed}))
                 contexts[episode.episode_id] = {"run_id": self.registry.state["run_id"],
                     "trial": plan.linkage["batch_id"], "episode_id": episode.episode_id,
-                    "actions": self.config.actions, "rules": self.registry.local.learner._context.rules,
-                    "numeric_costs": asdict(NumericCosts()), "policies": (policies[0], policies[1]),
+                    "actions": self.config.actions, "rules": rules,
+                    "numeric_costs": default_costs, "policies": (policies[0], policies[1]),
                     "deadline": plan.execution_deadline, "clock": None}
                 if self.mode is not None:
                     viewer = episode.learner_viewer

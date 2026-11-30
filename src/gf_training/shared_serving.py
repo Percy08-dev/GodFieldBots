@@ -7,10 +7,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from gf_common.checkpoint_mirror import active_checkpoint_mirror
 from gf_common.domain import ContractError, Json, digest
 from gf_common.ram_bank import ReadonlyRamBankSet
 from gf_common.shared_inference import ServingBudget
-from gf_models.sharded_arrays import read_bundle, read_json
+from gf_models.pt import payload_files, read_weights_pt
+from gf_models.sharded_arrays import read_json
 
 
 @dataclass
@@ -81,7 +83,7 @@ class SharedServingController:
                 'run_id':self.state['run_id'],'token':token,'generation':generation,'inference_sha256':checkpoint,
                 'generation_sha256':self.state['generation_sha256'] if generation==self.state['updates'] else self._generation_digest(generation),
                 'policy_sha256':digest({'model_id':binding.model_id,'policy_options':options}),
-                'weights_sha256':digest(manifest['weights']['files']),'snapshot_identity':None if snapshot is None else snapshot.identity,
+                'weights_sha256':digest(payload_files(manifest['weights'], 'weights')),'snapshot_identity':None if snapshot is None else snapshot.identity,
                 'service_id':self.service.service_id,'service_key':1,'broker_pid':self.service.registration['broker_pid'],
                 'gpu_pid':self.service.registration['gpu_pid'],'cache_identity':digest({'checkpoint':checkpoint,'service_id':self.service.service_id})}}
             pending=ServiceCacheAcquisition(self.service,row['binding'])
@@ -91,7 +93,13 @@ class SharedServingController:
                     pending.snapshot_binding=snapshot.bind(self)
                     banks=snapshot.inference
                 else:
-                    arrays=read_bundle(path,manifest['weights'],max_decoded_bytes=runtime['cache_weight_bytes'])
+                    if manifest['weights']['tensor_bytes'] > runtime['cache_weight_bytes']:
+                        raise ContractError('served checkpoint exceeds cache weight limit')
+                    if active_checkpoint_mirror() is not None:
+                        tensors = read_weights_pt(path, manifest['weights'], max_bytes=runtime['cache_weight_bytes'])
+                    else:
+                        tensors = artifacts._scan.pt(path, 'weights', manifest['weights'], decode=True)
+                    arrays = {name: tensor.numpy() for name, tensor in tensors.items()}
                     artifacts._scan.finalize()
                     pending.staging=ReadonlyRamBankSet.build(arrays,self.budget,max_bytes=runtime['cache_weight_bytes'])
                     del arrays
@@ -230,7 +238,7 @@ def validate_service_references(registry: Json,state: Json,records: list[Json],s
         for key in ('inference_sha256','generation_sha256','policy_sha256','weights_sha256','cache_identity'):
             checksum(binding[key])
         if (binding['generation_sha256']!=scan.verified_digest(scan.root/'generations'/f'{generation:06}.json')
-                or binding['weights_sha256']!=digest({name:sha for name,sha in records[generation]['artifact_files'].items() if name.startswith('weights-')})
+                or binding['weights_sha256']!=digest({name:sha for name,sha in records[generation]['artifact_files'].items() if name == 'weights.pt'})
                 or binding['snapshot_identity']!=records[generation].get('snapshot_identity')
                 or binding['cache_identity']!=digest({'checkpoint':binding['inference_sha256'],'service_id':binding['service_id']})):
             raise ContractError('shared cache pin immutable generation/weights identity differs')

@@ -1,5 +1,7 @@
 # Model5 MLP・履歴窓 W8
 
+保存形式と旧 run の再現条件は[ニューラルモデルの保存互換性](README.md#ニューラルモデルの保存互換性)を参照してください。
+
 `model_id = "mlp"`、`version = "5"`、入力 `participant-structured-v2`。
 `temporal.kind = "parallel-window-mlp"` を明示し、Native HPO6 で
 `batched-torch-parallel-window-v1` を使います。窓幅は W=1/4/8/16/32。

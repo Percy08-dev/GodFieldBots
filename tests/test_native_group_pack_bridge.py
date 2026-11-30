@@ -12,6 +12,7 @@ import pytest
 from gf_common.domain import ContractError, canonical
 from gf_common.group_pack import PackMember, canonical_json, encode_pack, unpack_raw
 from gf_training.native_group_pack import OriginalArtifactProvider
+from tests.neural_pt_support import read_rollout_arrays
 from tests.test_card_instance_tree_raw import CASE, raw_settings, write_case
 from tests.test_group_pack_game_source import owner
 from tests.test_group_pack_storage import writer
@@ -265,7 +266,6 @@ def packed_parent(candidate, tmp_path, monkeypatch, request):
 def test_packed_source_proof_correspondence_original16_and_numeric_parity(candidate, packed_parent, tmp_path):
     from gf_common.card_instance_rules import card_instance_rules
     from gf_common.domain import digest
-    from gf_models.sharded_arrays import read_bundle
     from gf_training.native_card_instance import _NativeFinalValidationInputs, _NativeGameInputs
     from gf_training.native_card_instance_final_validation import _decode_recorded_episode_packet
     from gf_training.structured_rollout import (
@@ -309,8 +309,8 @@ def test_packed_source_proof_correspondence_original16_and_numeric_parity(candid
             exported = inputs.compare_recorded(0, destination)
             expected = json.loads((directory / 'numeric' / 'batch-000000' / 'rollout.json').read_bytes())
             assert canonical(exported) == canonical(expected)
-            actual_arrays = read_bundle(destination, exported['data'])
-            expected_arrays = read_bundle(directory / 'numeric' / 'batch-000000', expected['data'])
+            actual_arrays = read_rollout_arrays(destination, exported['data'])
+            expected_arrays = read_rollout_arrays(directory / 'numeric' / 'batch-000000', expected['data'])
             assert set(actual_arrays) == set(expected_arrays)
             for key, array in actual_arrays.items():
                 assert array.dtype == expected_arrays[key].dtype

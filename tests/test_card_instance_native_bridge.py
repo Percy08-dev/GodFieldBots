@@ -13,10 +13,12 @@ import pytest
 from gf_common.card_instance import action_config_v3
 from gf_common.domain import ContractError, canonical
 from gf_common.preprocessing import PreparationConfig, preparation_config
+from gf_models.pt import payload_files
 from gf_training.native_backend import card_instance_reader_settings
 from gf_training.native_card_instance import _NativeGameInputs
 from gf_training.native_structured_session import _payload_views
 from tests.card_instance_tree_fixture_support import require_current_capture_binding
+from tests.neural_pt_support import read_rollout_arrays
 
 ROOT = Path(__file__).resolve().parents[1]
 ORIGINAL = ROOT / 'runs/card-instance-v2-91d5926/ppo-acceptance/mlp-cpu-resume-1'
@@ -133,11 +135,10 @@ def original_configuration():
 
 @pytest.mark.integration
 def test_genuine_recorded_cohorts_ffi_arrays_gae_numeric4_match_originals(candidate, tmp_path):
-    from gf_models.sharded_arrays import read_bundle
     plan, settings, actions = original_configuration()
     with _NativeGameInputs(plan, settings, actions=actions, max_owned_bytes=8 * 1024**3,
             deadline=time.monotonic() + 360, native=candidate) as provider:
-        assert provider.summary['parent']['npz_validated'] is False
+        assert provider.summary['parent']['pt_decoded'] is False
         assert provider.summary['qualified'] is False
         assert provider.summary['parent']['state']['status'] == 'complete'
         assert provider.plan['mode'] == 'historical_parent'
@@ -151,8 +152,8 @@ def test_genuine_recorded_cohorts_ffi_arrays_gae_numeric4_match_originals(candid
             original = ORIGINAL / 'numeric' / f'batch-{index:06}'
             expected = json.loads((original / 'rollout.json').read_text())
             assert canonical(manifest) == canonical(expected)
-            arrays = read_bundle(destination, manifest['data'])
-            reference = read_bundle(original, expected['data'])
+            arrays = read_rollout_arrays(destination, manifest['data'])
+            reference = read_rollout_arrays(original, expected['data'])
             assert set(arrays) == set(reference)
             for key in arrays:
                 assert arrays[key].dtype == reference[key].dtype
@@ -208,7 +209,6 @@ def test_recorded_export_view_lifetime_and_failed_ffi_accounting_are_sticky(cand
 @pytest.mark.parametrize('hand', ['direct', 'deepsets', 'attention'])
 def test_corrected_prepared_writer_keeps_all_model_hand_numeric4_bytes(tmp_path, temporal, hand):
     from gf_common.card_instance_rules import card_instance_rules
-    from gf_models.sharded_arrays import read_bundle
     from gf_training.structured_rollout import (
         _owned_bytes,
         _write_prepared_game_payload,
@@ -218,14 +218,14 @@ def test_corrected_prepared_writer_keeps_all_model_hand_numeric4_bytes(tmp_path,
     learner = learner_for(temporal, hand, 'cpu')
     rollout = rollout_for(learner)
     manifest = _write_rollout(tmp_path / 'reference', rollout)
-    arrays = read_bundle(tmp_path / 'reference', manifest['data'])
+    arrays = read_rollout_arrays(tmp_path / 'reference', manifest['data'])
     metadata = {key: value for key, value in manifest.items() if key not in ('schema_version', 'kind', 'data')}
     prepared = _write_prepared_game_payload(tmp_path / 'prepared', metadata, arrays, learner.model,
         actions=ACTIONS, rules=card_instance_rules(), resident_bytes=_owned_bytes((learner.model, metadata)),
         extra_owned_bytes=0, max_owned_bytes=learner.model.resources.max_owned_bytes,
         shard_bytes=64 * 1024**2, check=lambda: None, reserve=lambda _: None)
     assert canonical(prepared) == canonical(manifest)
-    for name in ('rollout.json', *manifest['data']['files']):
+    for name in ('rollout.json', *payload_files(manifest['data'], 'rollout')):
         assert (tmp_path / 'prepared' / name).read_bytes() == (tmp_path / 'reference' / name).read_bytes()
 
 

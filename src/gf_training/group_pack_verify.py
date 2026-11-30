@@ -7,10 +7,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+from gf_common.artifact_hash_policy import verify_hashes_enabled
 from gf_common.domain import Json, canonical, closed
 from gf_common.domain import digest as object_digest
-from gf_common.group_pack import MAX_JSON, MIB, canonical_json, digest, parse_json, safe_name
+from gf_common.group_pack import MAX_JSON, MIB, canonical_json, digest, parse_json
 from gf_common.group_pack_game import checked_storage_custody, same_storage_custody
+from gf_models.pt import payload_files, pt_descriptor
 from gf_training.group_pack_db import is_digest, validate_database
 from gf_training.group_pack_resources import ByteBudget, close_resources, remaining, retain_cleanup
 from gf_training.group_pack_source import OriginalFile, PackedOriginals, _no_symlink_path, _stat_key
@@ -43,6 +45,7 @@ class _Audit:
             'scope': 'diagnostic-storage-only', 'passed': False, 'complete': False,
             'counts': {'references': 0, 'unique_databases': 0, 'packs': 0, 'members': 0, 'controls': 0},
             'references': [], 'failures': [], 'elapsed_seconds': 0.0,
+            'pt_payloads': {'verified': 0, 'omitted': 0, 'verified_bytes': 0},
             'limits': {'memory_budget_bytes': memory, 'wall_seconds': wall},
             'cleanup_confirmed': False}
 
@@ -101,7 +104,7 @@ class _Audit:
                 raise ValueError('audit original namespace changed')
 
     def file(self, path: Path, expected: str | None = None, *, json_value: bool = True,
-             retain_value: bool = False) -> Any:
+             retain_value: bool = False, payload_size: int | None = None) -> Any:
         self.check()
         # Admit metadata BEFORE OriginalFile hashes/reads it. Identity checks on
         # its actual FD detect growth/replacement across this initial size check.
@@ -115,13 +118,22 @@ class _Audit:
             # Preown the actual object before __init__ can open/hash and fail.
             original = OriginalFile.__new__(OriginalFile)
             self.owners.append(original)
-            OriginalFile.__init__(original, path, self.deadline)
-            if original.identity.st_size != size:
+            verify = payload_size is None or verify_hashes_enabled()
+            if not verify and expected is None:
+                raise ValueError('audit PT requires expected checksum custody')
+            OriginalFile.__init__(original, path, self.deadline,
+                                 expected_sha256=expected if payload_size is not None else None)
+            if original.identity.st_size != size or payload_size is not None and size != payload_size:
                 raise ValueError('audit control changed during admission')
-            if expected is not None and original.sha256 != expected:
+            observed = original.hash() if payload_size is not None and verify else original.sha256
+            if expected is not None and observed != expected:
                 raise ValueError('audit original control checksum differs')
             value = parse_json(original.read(64*MIB), limit=64*MIB) if json_value else None
             original.recheck()
+            if payload_size is not None:
+                self.result['pt_payloads']['verified' if verify else 'omitted'] += 1
+                if verify:
+                    self.result['pt_payloads']['verified_bytes'] += size
             self._retire(original)
             retired = True
             return value
@@ -270,9 +282,12 @@ class _Audit:
             raise ValueError('audit Dataset4 parent/collection correspondence differs')
         if row['numeric'] is not None:
             numeric = row['numeric']
-            self.file(Path(numeric['directory'])/'rollout.json', numeric['sha256'])
-            for name, sha in numeric['files'].items():
-                self.file(Path(numeric['directory'])/safe_name(name), sha, json_value=False)
+            directory = Path(numeric['directory'])
+            manifest = self.file(directory/'rollout.json', numeric['sha256'])
+            data = pt_descriptor(manifest.get('data'), 'rollout')
+            if numeric['files'] != {'rollout.json': numeric['sha256'], data['file']: data['sha256']}:
+                raise ValueError('audit Dataset4 numeric PT inventory differs')
+            self.file(directory/data['file'], data['sha256'], json_value=False, payload_size=data['size'])
 
     def namespace(self, path: Path, names: set[str]) -> None:
         self.check()
@@ -297,7 +312,7 @@ class _Audit:
         from gf_training.structured_lineage import RECEIPT_FIELDS
         closed(receipt, RECEIPT_FIELDS)
         files = record['artifact_files']
-        if (type(files) is not dict or not {'inference.json', 'resume.json'}.issubset(files)
+        if (type(files) is not dict or set(files) != {'inference.json', 'resume.json', 'weights.pt', 'resume.pt'}
                 or files['inference.json'] != declared['inference_sha256']
                 or files['resume.json'] != declared['resume_sha256']
                 or canonical(receipt['original_files']) != canonical(files)
@@ -312,9 +327,14 @@ class _Audit:
             if receipt['deletion_intent'] is not None or receipt['deletion_receipt'] is not None:
                 raise ValueError('audit retained artifact has deletion evidence')
             self.namespace(directory, set(files))
-            for name, sha in files.items():
-                if name != 'inference.json':
-                    self.file(directory/name, sha, json_value=False)
+            resume = self.file(directory/'resume.json', declared['resume_sha256'])
+            if resume.get('inference_digest') != declared['inference_sha256']:
+                raise ValueError('audit resume PT is paired with a different inference')
+            for prefix, descriptor in (('weights', inference.get('weights')), ('resume', resume.get('state'))):
+                info = pt_descriptor(descriptor, prefix)
+                if files[info['file']] != info['sha256']:
+                    raise ValueError('audit PT descriptor checksum differs from generation')
+                self.file(directory/info['file'], info['sha256'], json_value=False, payload_size=info['size'])
             return
         if required or receipt['status'] != 'deleted':
             raise ValueError('audit required artifact retention or completed deletion missing')
@@ -323,14 +343,13 @@ class _Audit:
         if (canonical(intent['files']) != canonical(targets)
                 or canonical(receipt['deletion_receipt']) != canonical({'files': targets})):
             raise ValueError('audit confirmed deletion receipt differs')
-        weights = inference['weights']['files']
+        weights = payload_files(inference['weights'], 'weights')
         if (type(weights) is not dict or not weights
                 or any(name not in files or files[name] != sha for name, sha in weights.items())):
             raise ValueError('audit pruned original weights map differs')
         states = set(files)-{'inference.json', 'resume.json'}-set(weights)
-        count = len(states)//2
-        if not count or states != {f'resume-{i:06}.{suffix}' for i in range(count) for suffix in ('npz', 'json')}:
-            raise ValueError('audit pruned original resume shard map differs')
+        if states != {'resume.pt'}:
+            raise ValueError('audit pruned original resume PT map differs')
         staging = directory.parent/pruning_basename(intent['staging_basename'])
         try:
             staging.lstat()

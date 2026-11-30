@@ -16,7 +16,8 @@ from gf_common.card_instance_rules import card_instance_rules
 from gf_common.domain import digest
 from gf_common.hpo import selected_locations
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
-from gf_models.sharded_arrays import read_bundle, read_json
+from gf_models.pt import read_pt, unpack_rollout
+from gf_models.sharded_arrays import read_json
 from gf_models.structured_artifacts import load_game_inference_v4
 from gf_models.structured_config import temporal_window_size
 from gf_models.structured_learning import FRAME_FIELDS, pack_window
@@ -58,7 +59,7 @@ def saved_operands(manifest: dict[str, Any], arrays: dict[str, Any], window: int
         return selected, logprob, value, advantage, target
 
     return SimpleNamespace(endpoint=endpoint, vector=vector, count=len(locations),
-                           resident_bytes=manifest["data"]["decoded_bytes"])
+                           resident_bytes=manifest["data"]["tensor_bytes"])
 
 
 def check_frozen_rows(network: Any, rollout: Any, training: Any, torch: Any) -> dict[str, Any]:
@@ -124,8 +125,8 @@ def main() -> None:
     training = hpo_training_config(config.hpo_spec["training_recipe"])
     binding = replace(config.model.inference, device=args.device)
     started = time.perf_counter()
-    arrays = read_bundle(numeric, manifest["data"],
-                         max_decoded_bytes=config.hpo_spec["operating"]["numeric_budget_bytes"])
+    arrays = unpack_rollout(read_pt(numeric, "rollout", manifest["data"], verify_hashes=True,
+        max_bytes=config.hpo_spec["operating"]["numeric_budget_bytes"]))
     rollout = saved_operands(manifest, arrays, window)
     after_source = time.perf_counter()
     torch = torch_runtime(args.device)

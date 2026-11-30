@@ -5,6 +5,7 @@ Only current resume and required pool inference arrays are decoded here.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -17,6 +18,7 @@ from gf_common.artifacts import ArtifactPhaseAdmission, json_bound
 from gf_common.domain import ContractError, Json, canonical, clone, closed, digest, integer
 from gf_common.hpo import require_owned_record_version, selected_locations
 from gf_common.ram_bank import MAX_BANK_BYTES, ReadonlyRamBankSet
+from gf_models.pt import open_pt, payload_files, pt_descriptor
 from gf_models.structured_sealed import SealedScan, checksum
 from gf_training.hpo_update_storage import check_update_inventory, read_hpo_update
 from gf_training.lineage import checkpoint_path, generation_path, require_hpo_run_owner
@@ -62,6 +64,7 @@ class _ColdScan(SealedScan):
         # Original decoded objects/arrays are retained; identity fences catch
         # mutation without decoding or reopening every historical file again.
         self.check()
+        self.recheck_pt()
         _check_archive_presence(self)
         self.recheck_directories()
         from gf_models.structured_sealed import _identity
@@ -97,6 +100,8 @@ class _ColdScan(SealedScan):
 
     def close(self) -> None:
         self._objects.clear()
+        self.payloads.clear()
+        self.payload_hashes.clear()
         for charge in self._charges: charge.close()
         self._charges.clear()
 
@@ -234,32 +239,71 @@ class _DecodeEnvelope:
         weakref.finalize(array,_keep_decode_alive,self)
 
 
-def _decode_banks_data(directory: Path, bundle: Json, *, model: Any, maximum: int,
+def _hold_decoded_values(value: Any, owner: _DecodeEnvelope) -> None:
+    if isinstance(value, dict):
+        for child in value.values():
+            _hold_decoded_values(child, owner)
+    elif isinstance(value, (tuple, list)):
+        for child in value:
+            _hold_decoded_values(child, owner)
+    elif hasattr(value, 'nbytes'):
+        owner.hold(value)
+
+
+def _decode_checkpoint(directory: Path, prefix: str, descriptor: Json, *, model: Any,
+                       scan: Any, decodes: list[Any], inference_arrays: bool = False) -> Json:
+    """Retain actual CPU storage until its tensors and views have retired."""
+    metadata = pt_descriptor(descriptor, prefix, max_bytes=model.resources.max_owned_bytes)
+    receipt = _DecodeReceipt()
+    decodes.append(receipt)
+    metadata_bytes = metadata['size'] - metadata['tensor_bytes']
+    reservation = scan.phase.reserve(metadata['tensor_bytes'] + 8 * metadata_bytes + 65536)
+    decode = _DecodeEnvelope(reservation, receipt)
+    result = scan.pt(directory, prefix, metadata, decode=True, _admitted_decode=True)
+    if inference_arrays:
+        from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT
+        from gf_models.adam_state import weight_shapes
+        from gf_models.structured_config import parameter_shapes
+        weight_shapes(result, parameter_shapes(model, layout=CORRECTED_CARD_INSTANCE_LAYOUT))
+        result = {name: value.numpy() for name, value in result.items()}
+
+
+    _hold_decoded_values(result, decode)
+    return result
+
+
+def _decode_banks_data(directory: Path, descriptor: Json, *, model: Any, maximum: int,
                        budget: Any, scan: Any, partial_banks: list[Any],
                        decodes: list[Any]) -> ReadonlyRamBankSet:
-    """Unchanged codec/data lifetime; no actor9/import/Source authority issued."""
-    from gf_models.arrays import load_arrays
-    from gf_models.sharded_arrays import validate_bundle_metadata
-    validate_bundle_metadata(bundle,max_decoded_bytes=model.resources.max_owned_bytes)
-    envelope=35*max(((directory/row['file']).lstat().st_size for row in bundle['shards']),default=0)+3*bundle['decoded_bytes']+65536
-    receipt=_DecodeReceipt()
-    decodes.append(receipt)
-    reservation=budget.reserve(envelope)
-    decode=_DecodeEnvelope(reservation,receipt)
-    arrays: dict[str,Any]={}
-    decoded=None
-    for shard in bundle['shards']:
-        sidecar=scan.object(directory/Path(shard['file']).with_suffix('.json'),bundle['files'][Path(shard['file']).with_suffix('.json').name])
-        if sidecar!=shard['metadata']: raise ContractError('cold shard sidecar mismatch')
-        with scan.file(directory/shard['file'],bundle['files'][shard['file']]) as (source,info):
-            decoded=load_arrays(directory/shard['file'],sidecar,_check=scan.check,_on_array=decode.hold,
-                _source=source,_snapshot=tuple(getattr(info,key) for key in ('st_dev','st_ino','st_size','st_mtime_ns','st_ctime_ns')))
-            arrays.update(decoded)
-            decoded=None
-    bankset=ReadonlyRamBankSet.build(arrays,budget,max_bytes=maximum)
+    arrays = _decode_checkpoint(directory, 'weights', descriptor, model=model, scan=scan, decodes=decodes,
+        inference_arrays=True)
+    bankset = ReadonlyRamBankSet.build(arrays, budget, max_bytes=maximum)
     partial_banks.append(bankset)
-    arrays.clear()
     return bankset
+
+
+def _transfer_resume_pt(directory: Path, descriptor: Json, *, maximum: int, budget: Any,
+                        scan: Any) -> ReadonlyRamBankSet:
+    """Cold wire handoff owns a sealed copy of the original serialized PT."""
+    import numpy as np
+
+    from gf_common.artifact_hash_policy import verify_hashes_enabled
+    from gf_models.pt import file_identity
+
+    metadata = pt_descriptor(descriptor, 'resume')
+    scan.pt(directory, 'resume', metadata, verify_hashes=False)
+    path = directory / metadata['file']
+    with open_pt(path, metadata) as (source, stat), budget.reserve(metadata['size']):
+        if file_identity(stat) != scan.original_identity(path):
+            raise ContractError('cold resume PT differs from its inspected original')
+        raw = source.read(metadata['size'])
+        if len(raw) != metadata['size']:
+            raise ContractError('cold resume PT copy is incomplete')
+        if verify_hashes_enabled() and path not in scan.payload_hashes:
+            if hashlib.sha256(raw).hexdigest() != metadata['sha256']:
+                raise ContractError('cold resume PT checksum differs')
+            scan.payload_hashes.add(path)
+        return ReadonlyRamBankSet.build({'resume.pt': np.frombuffer(raw, dtype=np.uint8)}, budget, max_bytes=maximum)
 
 
 def _owned_update_metadata(update: Json, state: Json, previous: Json, current: Json) -> None:
@@ -309,7 +353,7 @@ def _owned_update_metadata(update: Json, state: Json, previous: Json, current: J
     for name,seat in seats.items():
         from gf_models.structured_sealed import basename
         basename(name); integer(seat,1,2)
-    # Same external numerical count/finite validator used at actual Wire7 ACK.
+    # Same external numerical count/finite validator used at actual Wire8 ACK.
     from types import SimpleNamespace
 
     from gf_training.hpo_owned_process import _owned_metrics
@@ -331,7 +375,7 @@ def _owned_update_metadata(update: Json, state: Json, previous: Json, current: J
     if type(files) is not dict or files.get('rollout.json')!=checksum(update['numeric_sha256']):
         raise ContractError('owned numeric file-map mismatch')
     for name,sha in files.items():
-        if name!='rollout.json' and re.fullmatch(r'rollout-[0-9]{6}\.(json|npz)',name) is None:
+        if name not in {'rollout.json', 'rollout.pt'}:
             raise ContractError('owned numeric namespace mismatch')
         checksum(sha)
 
@@ -369,7 +413,7 @@ def _owned_cache_journal(scan: Any, state: Json, records: list[Json], registry: 
         cache_owner({key:binding[key] for key in CACHE_OWNER_KEYS})
         _,policy=hpo_binding(scan.root,state,record,number)
         policy_sha=digest(asdict(policy))
-        weights=digest({key:sha for key,sha in record['artifact_files'].items() if key.startswith('weights-')})
+        weights=digest({key:sha for key,sha in record['artifact_files'].items() if key == 'weights.pt'})
         if (binding['policy_sha256']!=policy_sha or binding['weights_sha256']!=weights
                 or binding['cache_identity']!=digest({'recipe':'owned-inference-cache-v1','policy_sha256':policy_sha,
                     'inference_sha256':record['inference_sha256'],'snapshot_identity':record['snapshot_identity']})):
@@ -465,7 +509,7 @@ def _read_owned_metadata(scan: Any, *, require_complete: bool=False) -> tuple[Js
             if status=='retained': retained.add(name)
             elif status!='deleted': raise ContractError('owned uncertain retirement cannot import')
         if not protected[number]<=retained: raise ContractError('owned protected file missing')
-        inference_files={name for name in record['artifact_files'] if name=='inference.json' or name.startswith('weights-')}
+        inference_files={name for name in record['artifact_files'] if name=='inference.json' or name == 'weights.pt'}
         if ('resume.json' in retained and not set(record['artifact_files'])<=retained
                 or 'inference.json' in retained and not inference_files<=retained):
             raise ContractError('owned retained checkpoint dependency pair incomplete')
@@ -618,22 +662,24 @@ class OwnedColdImport:
                 validate_game_inference_metadata_v4(manifest,actions=actions,rules=rules)
                 full=number==self.state['updates'] and not final_only
                 resume_manifest=self.scan.object(directory/'resume.json',record['resume_sha256']) if full else None
-                inference_files={'inference.json':record['inference_sha256'],**manifest['weights']['files']}
-                original_inference={name:sha for name,sha in record['artifact_files'].items() if name=='inference.json' or name.startswith('weights-')}
+                inference_files={'inference.json':record['inference_sha256'],**payload_files(manifest['weights'], 'weights')}
+                original_inference={name:sha for name,sha in record['artifact_files'].items() if name=='inference.json' or name == 'weights.pt'}
                 if inference_files!=original_inference:
                     raise ContractError('cold inference bundle differs from committed original file map')
                 if full:
                     assert resume_manifest is not None
-                    if (resume_manifest['state'].get('prefix')!='resume'
-                            or resume_manifest.get('inference_digest')!=record['inference_sha256']
+                    if (resume_manifest.get('inference_digest')!=record['inference_sha256']
                             or resume_manifest.get('optimizer_steps')!=record['optimizer_steps']
-                            or {**inference_files,'resume.json':record['resume_sha256'],**resume_manifest['state']['files']}!=record['artifact_files']):
+                            or {**inference_files,'resume.json':record['resume_sha256'],**payload_files(resume_manifest['state'], 'resume')}!=record['artifact_files']):
                         raise ContractError('cold resume bundle differs from committed pair/file map')
                 banks: list[ReadonlyRamBankSet]=[]
-                for field,document in [('weights',manifest)]+([('state',resume_manifest)] if full else []):
-                    assert document is not None
-                    maximum=min(MAX_BANK_BYTES,self.state['effective_config']['hpo_spec']['operating']['save_budget_bytes']-sum(bankset.admitted_bytes for bankset in banks))
-                    banks.append(self._decode_bank(directory,document[field],model=model,maximum=maximum))
+                maximum = min(MAX_BANK_BYTES, self.state['effective_config']['hpo_spec']['operating']['save_budget_bytes'])
+                banks.append(self._decode_bank(directory, manifest['weights'], model=model, maximum=maximum))
+                if full:
+                    assert resume_manifest is not None
+                    banks.append(_transfer_resume_pt(directory, resume_manifest['state'],
+                        maximum=maximum - banks[0].admitted_bytes, budget=self.budget, scan=self.scan))
+                    self._partial_banks.append(banks[-1])
                 metadata={'protocol_version':9,'command':'SYNC_OWNED','generation':number,'snapshot_identity':record['snapshot_identity'],
                     'inference_digest':record['inference_sha256'],'inference':{key:value for key,value in manifest.items() if key!='weights'},
                     'arrays':[asdict(descriptor) for bank in banks[0].banks for descriptor in bank.descriptors]}
@@ -731,11 +777,9 @@ def audit_owned_artifacts(scan: Any, state: Json, records: list[Json], registry:
     for number,record in enumerate(records):
         retained={name for name,row in registry['generations'][str(number)]['files'].items() if row['status']=='retained'}
         directory=checkpoint_path(scan.root,number)
-        for name in retained:
-            with scan.file(directory/name,record['artifact_files'][name]): pass
         if 'resume.json' in retained:
             artifact=inspect_retained_game_artifact_v4(directory,expected_inference_digest=record['inference_sha256'],
-                actions=actions,rules=card_instance_rules(),training_recipe=asdict(recipe),optimizer_recipe=optimizer,scan=scan)
+                actions=actions,rules=card_instance_rules(),training_recipe=asdict(recipe),optimizer_recipe=optimizer,scan=scan,_decode=True)
             resume=artifact.resume
             if (resume is None or resume['resume_identity']!=state['resume_identity'] or resume['optimizer_steps']!=record['optimizer_steps']
                     or canonical(resume['model'])!=canonical(asdict(model)) or resume['binding']!=state['execution']['learner']['binding']):

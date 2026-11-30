@@ -1095,7 +1095,7 @@ mod tests {
             phase: Phase::Authorized,
             numeric_permit: None,
             numeric: None,
-            expected_arrays: None,
+            expected_tensor_bytes: None,
             recorded_episodes: None,
             numeric_guard: None,
         };

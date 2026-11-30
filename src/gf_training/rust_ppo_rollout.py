@@ -14,9 +14,9 @@ from gf_common.artifacts import json_bound
 from gf_common.domain import ContractError, Json, digest, integer
 from gf_common.hpo import optimizer_delta, selected_locations
 from gf_common.rust_ppo_source import source_mode
-from gf_models.arrays import MAX_ARRAY_BYTES, sha256
+from gf_models.arrays import sha256
+from gf_models.pt import pack_rollout, payload_files, rollout_pack_bytes, save_pt
 from gf_models.sharded_arrays import (
-    _write_producer_bundle,
     create_output_directory,
     write_owned_json,
 )
@@ -262,22 +262,18 @@ class _RustTrainingRollout:
         if self._state != 'SEALED':
             raise ContractError('native rollout persistence is single use')
         self._state = 'FAILED'
-        # Shared array codec admission mirrors the established HPO producer.
-        metadata_bytes = 32 * json_bound(self._metadata) + 65536
-        total = sum(array.nbytes for array in self._arrays.values())
-        max_array = max(array.nbytes for array in self._arrays.values())
-        remaining = min(self._budget.limit - self._budget.used,
-            self._numeric_limit - self.resident_bytes)
-        shard_bytes = min(MAX_ARRAY_BYTES, (remaining - metadata_bytes) // 35)
-        if shard_bytes < max(1, max_array):
-            raise ContractError('native numeric persistence cannot fit one array within its available budget')
-        with self._budget.reserve(35 * min(shard_bytes, total) + metadata_bytes):
+        # Grouped slabs and index tables coexist with the original Source.
+        scratch = rollout_pack_bytes((name, a.nbytes, a.ndim) for name, a in self._arrays.items()) + 2 * json_bound(self._metadata) + 65536
+        if self.resident_bytes + scratch > self._numeric_limit:
+            raise ContractError('native numeric PT persistence exceeds its phase budget')
+        with self._budget.reserve(scratch):
             self._check()
             create_output_directory(directory, 'rollout.json')
-            self._metadata['data'] = _write_producer_bundle(directory, 'rollout', self._arrays,
-                shard_bytes=shard_bytes, _check=self._check)
+            self.file_identities: dict[str, tuple[int, ...]] = {}
+            self._metadata['data'] = save_pt(directory, 'rollout', pack_rollout(self._arrays),
+                identities=self.file_identities)
             write_owned_json(directory / 'rollout.json', self._metadata)
-            files = {**self._metadata['data']['files'], 'rollout.json': sha256(directory / 'rollout.json')}
+            files = {**payload_files(self._metadata['data'], 'rollout'), 'rollout.json': sha256(directory / 'rollout.json')}
             self._check()
         self._arrays.clear()
         self._state = 'PERSISTED'

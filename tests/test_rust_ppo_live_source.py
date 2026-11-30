@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from gf_common.domain import ContractError
+from tests.neural_pt_support import read_rollout_arrays
 
 
 def test_trajectory_evidence_uses_learner_seat_even_when_checkpoints_match():
@@ -380,7 +381,6 @@ def test_model4_partial_budget_saved_array_first_loss():
     from gf_common.group_pack_game import storage_binding
     from gf_common.rust_ppo_source import source_mode
     from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as layout
-    from gf_models.sharded_arrays import read_bundle
     from gf_models.structured_artifacts import load_game_inference_v4
     from gf_models.structured_learning import pack_window
     from gf_training.hpo_config import hpo_training_config
@@ -424,7 +424,7 @@ def test_model4_partial_budget_saved_array_first_loss():
         storage_binding=storage, _ppo_source=mode)
     assert 0 < reference.used_decisions < reference.collected_decisions
     manifest = json.loads((numeric / 'rollout.json').read_bytes())
-    stored = read_bundle(numeric, manifest['data'])
+    stored = read_rollout_arrays(numeric, manifest['data'])
     order = np.random.Generator(np.random.PCG64(state['seed'])).permutation(len(reference)).tolist()
     logical = order[:training.minibatch_size]
     groups = plan_groups(reference, logical, model, binding, training.tbptt_length,

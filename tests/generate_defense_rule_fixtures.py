@@ -59,6 +59,7 @@ def neural(raw, actions):
     for row in raw["files"]:
         if Path(row["path"]).name == "inference.json":
             row["sha256"] = options["expected_manifest_digest"]
+            row["identity"][2] = len((canonical(manifest) + "\n").encode())
     safe, label = validate_neural_metadata(raw, actions=actions, rules=RULES)
     return raw, safe, label
 

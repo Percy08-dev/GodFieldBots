@@ -31,6 +31,7 @@ from common import (
 
 def prepare(args: Any) -> int:
     from gf_common.card_instance_rules import card_instance_rules
+    from gf_models.pt import payload_files
     from gf_models.sharded_arrays import read_json as original_json
     from gf_training.hpo_config import hpo_training_config
     from gf_training.hpo_lineage import hpo_state
@@ -76,7 +77,7 @@ def prepare(args: Any) -> int:
     target = args.output/'checkpoint'
     target.mkdir()
     files = {str(checkpoint): sha256(checkpoint)}
-    for name, expected in manifest['weights']['files'].items():
+    for name, expected in payload_files(manifest['weights'], 'weights').items():
         path = checkpoint.parent/name
         if sha256(path) != expected:
             raise ValueError('original checkpoint bundle changed')
@@ -87,7 +88,7 @@ def prepare(args: Any) -> int:
     for name in update['numeric_files']:
         path = parent/update['numeric']/name
         files[str(path)] = sha256(path)
-    for name in ['inference.json', *manifest['weights']['files']]:
+    for name in ['inference.json', *payload_files(manifest['weights'], 'weights')]:
         source = checkpoint if name == 'inference.json' else checkpoint.parent/name
         shutil.copyfile(source, target/name)
     immutable_json(args.output/'inputs.json', {'schema_version': 1, 'population': 'recorded-real-player-visible',

@@ -155,12 +155,21 @@ def submit_group(
     episodes: list[Json],
     max_pack_bytes: int,
 ) -> None:
-    identity_text(group_id)
     if type(raw_bytes) is not int or raw_bytes < 16 or raw_bytes > max_pack_bytes:
         raise ValueError("invalid uncompressed size")
     actual_size, members = inspect_pack(pack, raw_bytes)
     if actual_size != raw_bytes:
         raise ValueError("Pack size mismatch")
+    _submit_indexed_group(db, run_id, group_id, pack, raw_bytes=raw_bytes,
+                         checksum=digest(pack), members=members, record=record, episodes=episodes)
+
+
+def _submit_indexed_group(
+    db: sqlite3.Connection, run_id: str, group_id: str, pack: bytes, *,
+    raw_bytes: int, checksum: str, members: list[Json], record: Json, episodes: list[Json],
+) -> None:
+    """Commit a verified index supplied by the decoder or the Native encoder."""
+    identity_text(group_id)
     record_bytes = canonical_json(record, limit=1024 * 1024)
     rows = []
     if not isinstance(episodes, list):
@@ -185,7 +194,7 @@ def submit_group(
                 canonical_json(episode["record"], limit=1024 * 1024),
             )
         )
-    proposed = (run_id, group_id, pack, digest(pack), raw_bytes, record_bytes)
+    proposed = (run_id, group_id, pack, checksum, raw_bytes, record_bytes)
     with db:
         metadata(db, sealed=False)
         old = db.execute(

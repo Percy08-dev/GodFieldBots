@@ -16,6 +16,7 @@ from gf_common.card_instance import ActionConfigV3
 from gf_common.card_instance_rules import card_instance_rules
 from gf_common.domain import ContractError, Json, canonical, closed, digest, integer
 from gf_common.preprocessing import preparation_config
+from gf_models.pt import payload_files
 from gf_models.structured_binding import input_binding_game_v3
 from gf_models.structured_sealed import SealedScan
 from gf_training.native_structured_session import (
@@ -343,14 +344,14 @@ def _authorize_game_controls(summary: Json, native: Any, actions: ActionConfigV3
         if summary['artifact_registry_sha256'] != artifact_provider.registry_sha256:
             raise ContractError('packed native summary registry differs from SAME provider')
     parent = summary['parent']
-    closed(parent, {'schema_version', 'kind', 'validation_scope', 'npz_validated', 'journal6_validated',
+    closed(parent, {'schema_version', 'kind', 'validation_scope', 'pt_decoded', 'journal6_validated',
         'qualified', 'parent_qualification', 'directory', 'state', 'clocks', 'model', 'execution',
         'semantics', 'actions_sha256', 'identity_sha256', 'generations', 'control_fingerprint',
         'parent_index', 'run_sha256', 'run_limits', 'hardware'} | set(binding) | ({'storage_binding'} if packed else set()))
     if (parent['schema_version'] != (4 if packed else 3)
             or parent['kind'] != ('card-instance-packed-parent-controls' if packed else 'card-instance-parent-controls')
             or parent['validation_scope'] != 'metadata-maps-filehashes-only'
-            or any(parent[key] is not False for key in ('npz_validated', 'journal6_validated', 'qualified'))
+            or any(parent[key] is not False for key in ('pt_decoded', 'journal6_validated', 'qualified'))
             or parent['parent_qualification'] != 'not_performed' or parent['parent_index'] != 0
             or parent['actions_sha256'] != digest(asdict(actions))
             or any(canonical(parent[key]) != canonical(value) for key, value in binding.items())):
@@ -970,7 +971,7 @@ class _NativeGameInputs(NativeStructuredSource):
             shard_bytes=min(self.settings.chunk_target_mib * 1024**2, 64 * 1024**2),
             check=self._check, reserve=self._reserve_decode)
         digest_value = sha256(directory / 'rollout.json', self.deadline)
-        files = {'rollout.json': digest_value, **manifest['data']['files']}
+        files = {'rollout.json': digest_value, **payload_files(manifest['data'], 'rollout')}
         del labels, arrays, metadata, payload
         self._native_call(self._session.retire_payload)
         if not recorded:

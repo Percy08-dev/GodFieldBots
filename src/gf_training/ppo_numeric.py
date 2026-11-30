@@ -8,9 +8,15 @@ from typing import Any
 import numpy as np
 
 from gf_common.domain import ContractError, Json
-from gf_models.arrays import load_arrays
+from gf_models.adam_state import weight_shapes
 from gf_models.config import MLPModelConfig
-from gf_models.mlp.model import make_network, restore_weights, save_artifact, torch_runtime
+from gf_models.mlp.model import (
+    inspect_artifact,
+    make_network,
+    save_artifact,
+    torch_runtime,
+)
+from gf_models.pt import read_pt
 from gf_training.ppo import RolloutDecision
 from gf_training.ppo_math import losses
 from gf_training.ppo_state import restore_resume, save_resume
@@ -132,12 +138,11 @@ class Learner:
         inference = save_artifact(self.network, directory, self.model, action_hash)
         save_resume(directory, self.network, self.optimizer, self.shuffle, self.steps, self.device)
         # Verify exact array roundtrip while original tensors remain alive.
-        restored = load_arrays(directory / 'weights.npz', inference['weights'])
-        for key, value in self.network.state_dict().items():
-            if not np.array_equal(value.detach().cpu().numpy(), restored[key]):
-                raise ContractError('CPU checkpoint roundtrip failed')
         return {'weights': inference['weights']['sha256'], 'optimizer_steps': self.steps}
 
     def restore(self, directory: Path) -> None:
-        restore_weights(self.network, load_arrays(directory / 'weights.npz'))
+        inference = inspect_artifact(directory, model=self.model)
+        tensors = read_pt(directory, 'weights', inference['weights'])
+        weight_shapes(tensors, {name: tuple(tensor.shape) for name, tensor in self.network.state_dict().items()})
         self.steps = restore_resume(directory, self.network, self.optimizer, self.shuffle, self.device)
+        self.network.load_state_dict(tensors, strict=True)

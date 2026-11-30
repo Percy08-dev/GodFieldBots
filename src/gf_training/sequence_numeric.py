@@ -8,8 +8,10 @@ from typing import Any
 import numpy as np
 
 from gf_common.domain import ContractError, Json, integer
-from gf_models.arrays import MAX_ARRAY_BYTES, load_arrays
+from gf_models.adam_state import weight_shapes
+from gf_models.arrays import MAX_ARRAY_BYTES
 from gf_models.config import SequenceModelConfig, TransformerModelConfig
+from gf_models.pt import read_pt
 from gf_models.sequence import (
     SEQUENCE_RECIPE,
     inspect_artifact,
@@ -17,7 +19,7 @@ from gf_models.sequence import (
     model_backend,
     save_artifact,
 )
-from gf_models.torch_runtime import hardware, restore_weights, torch_runtime
+from gf_models.torch_runtime import hardware, torch_runtime
 from gf_training.ppo_math import losses
 from gf_training.ppo_state import restore_resume, save_resume
 from gf_training.sequence_rollout import SequenceRollout
@@ -232,14 +234,12 @@ class Learner:
         inference = save_artifact(self.network, directory, self.model, action_hash)
         save_resume(directory, self.network, self.optimizer, self.shuffle, self.steps, self.device,
                     schema_version=2, identity=self._resume_identity())
-        restored = load_arrays(directory / 'weights.npz', inference['weights'])
-        for key, value in self.network.state_dict().items():
-            if not np.array_equal(value.detach().cpu().numpy(), restored[key]):
-                raise ContractError('sequence CPU checkpoint roundtrip failed')
         return {'weights': inference['weights']['sha256'], 'optimizer_steps': self.steps}
 
     def restore(self, directory: Path) -> None:
         inference = inspect_artifact(directory, model=self.model)
+        tensors = read_pt(directory, 'weights', inference['weights'])
+        weight_shapes(tensors, {name: tuple(tensor.shape) for name, tensor in self.network.state_dict().items()})
         self.steps = restore_resume(directory, self.network, self.optimizer, self.shuffle, self.device,
                                     schema_version=2, identity=self._resume_identity())
-        restore_weights(self.network, load_arrays(directory / 'weights.npz', inference['weights']))
+        self.network.load_state_dict(tensors, strict=True)

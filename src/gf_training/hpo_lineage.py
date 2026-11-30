@@ -39,6 +39,7 @@ from gf_common.preprocessing import preparation_config
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
 from gf_common.validation import result as validate_result
 from gf_models.config import PPOTrainingConfig
+from gf_models.pt import payload_files
 from gf_models.sharded_arrays import json_bytes
 from gf_models.structured_artifacts import adam_recipe
 from gf_models.structured_binding import (
@@ -511,18 +512,8 @@ def _generation(record: Json, state: Json, number: int, parent: str | None,
     if (checksum(record["inference_sha256"]) != files["inference.json"]
             or checksum(record["resume_sha256"]) != files["resume.json"]):
         raise ContractError("HPO generation immutable artifact map mismatch")
-    # These are the existing bundle1 names. A receipt cannot adopt foreign files.
-    for name in files:
-        if name not in ("inference.json", "resume.json") and re.fullmatch(r"(?:weights|resume)-[0-9]{6}\.(?:json|npz)", name) is None:
-            raise ContractError("HPO artifact map contains a foreign basename")
-    for prefix in ("weights", "resume"):
-        shards = sorted(name for name in files if name.startswith(prefix + "-") and name.endswith(".npz"))
-        if not shards or shards != [f"{prefix}-{index:06}.npz" for index in range(len(shards))]:
-            raise ContractError("HPO immutable artifact shard inventory invalid")
-        if any(name.replace(".npz", ".json") not in files for name in shards):
-            raise ContractError("HPO immutable artifact sidecar missing")
-        if len([name for name in files if name.startswith(prefix + "-")]) != 2 * len(shards):
-            raise ContractError("HPO immutable artifact sidecar inventory invalid")
+    if set(files) != {'inference.json', 'resume.json', 'weights.pt', 'resume.pt'}:
+        raise ContractError('unsupported neural persistence or foreign HPO artifact file')
     return pool
 
 
@@ -561,7 +552,7 @@ def _receipt(value: Json, expected: str) -> str:
 
 
 def _registry(registry: Json, records: list[Json], state: Json, scan: _ChainScan,
-              actions: ActionConfigV3, model: ModelConfigV4) -> None:
+              actions: ActionConfigV3, model: ModelConfigV4, *, verify_checkpoint_hashes: bool | None = None) -> None:
     resident = is_resident(state)
     closed(registry, {"schema_version", "generations", "evaluation_references"} | ({"cache_references"} if resident else set()))
     integer(registry["schema_version"], 5 if resident else 4, 5 if resident else 4)
@@ -606,7 +597,7 @@ def _registry(registry: Json, records: list[Json], state: Json, scan: _ChainScan
         retained = {name for name, value in files.items() if _receipt(value, originals[name]) == "retained"}
         if any(value["status"] in ("deleting", "failed") for value in files.values()):
             raise ContractError("HPO uncertain deletion cannot form a healthy structural chain")
-        inference_files = {name for name in originals if name == "inference.json" or name.startswith("weights-")}
+        inference_files = {name for name in originals if name == "inference.json" or name == 'weights.pt'}
         resume_files = set(originals)
         if not protected[index] <= retained:
             raise ContractError("HPO protected file/dependency closure missing")
@@ -616,12 +607,9 @@ def _registry(registry: Json, records: list[Json], state: Json, scan: _ChainScan
             raise ContractError("HPO retained inference lost weights dependencies")
         directory = checkpoint_path(scan.root, index)
         scan.inventory(directory, retained)
-        for name in retained:
-            with scan.file(directory / basename(name), originals[name]):
-                pass
         if "resume.json" in retained:
             artifact = inspect_retained_game_artifact_v4(directory, expected_inference_digest=record["inference_sha256"],
-                actions=actions, rules=card_instance_rules(), training_recipe=asdict(recipe), optimizer_recipe=optimizer, scan=scan)
+                actions=actions, rules=card_instance_rules(), training_recipe=asdict(recipe), optimizer_recipe=optimizer, scan=scan, _verify_hashes=verify_checkpoint_hashes)
             _same(artifact.files, originals, "HPO saved full artifact map mismatch")
             assert artifact.resume is not None
             resume = artifact.resume
@@ -632,7 +620,7 @@ def _registry(registry: Json, records: list[Json], state: Json, scan: _ChainScan
                 raise ContractError("HPO retained optimizer/resume/RNG identity mismatch")
         elif "inference.json" in retained:
             artifact = inspect_retained_game_inference_v4(directory, expected_inference_digest=record["inference_sha256"],
-                actions=actions, rules=card_instance_rules(), scan=scan)
+                actions=actions, rules=card_instance_rules(), scan=scan, _verify_hashes=verify_checkpoint_hashes)
             _same(artifact.files, {name: originals[name] for name in inference_files}, "HPO inference file map mismatch")
         else:
             continue
@@ -664,7 +652,7 @@ def protected_hpo_files_for_operating(op: Json, records: list[Json], registry: J
             scheduled = checkpoint[key]
             inference.update(scheduled[:bisect_left(scheduled, count)])
     return {g: set(record['artifact_files']) if g in resumes else
-        {name for name in record['artifact_files'] if name == 'inference.json' or name.startswith('weights-')}
+        {name for name in record['artifact_files'] if name == 'inference.json' or name == 'weights.pt'}
         if g in inference else set() for g, record in enumerate(records)}
 
 
@@ -746,7 +734,7 @@ def checked_cache_reference_binding(value: Json, state: Json, records: list[Json
     from gf_training.hpo_source import hpo_binding
     _, binding = hpo_binding(scan.root, state, records[value['generation']], value['generation'])
     expected_policy = digest(asdict(binding))
-    weights = digest({key:sha for key,sha in records[value['generation']]['artifact_files'].items() if key.startswith('weights-')})
+    weights = digest({key:sha for key,sha in records[value['generation']]['artifact_files'].items() if key == 'weights.pt'})
     if (checksum(value['policy_sha256']) != expected_policy or checksum(value['weights_sha256']) != weights
             or checksum(value['cache_identity']) != digest({'policy_sha256':expected_policy,
                 'inference_sha256':value['inference_sha256'], 'weights_sha256':weights})):
@@ -976,7 +964,7 @@ def _policies(state: Json, records: list[Json], directory: Path, model: ModelCon
 
 
 def _update(directory: Path, state: Json, records: list[Json], current: Json, scan: _ChainScan,
-            model: ModelConfigV4, *, value: Json | None = None) -> None:
+            model: ModelConfigV4, *, value: Json | None = None, verify_hashes: bool | None = None) -> None:
     previous = records[-1]
     generation = current["generation"]
     packed = "storage_binding" in state
@@ -1055,11 +1043,9 @@ def _update(directory: Path, state: Json, records: list[Json], current: Json, sc
         owners.add(owner)
         for key in _CLASSIFICATION:
             _same(episode.get(key), state[key], "HPO numeric episode classification mismatch")
-    if type(manifest["data"]) is not dict or manifest["data"].get("prefix") != "rollout":
-        raise ContractError("HPO Numeric5 physical bundle prefix mismatch")
-    _same(files, {"rollout.json": update["numeric_sha256"], **manifest["data"]["files"]}, "HPO numeric exact file map mismatch")
+    _same(files, {"rollout.json": update["numeric_sha256"], **payload_files(manifest['data'], 'rollout')}, "HPO numeric exact file map mismatch")
     scan.inventory(numeric, set(files))
-    scan.bundle(numeric, manifest["data"])
+    scan.pt(numeric, 'rollout', manifest['data'], verify_hashes=verify_hashes)
     policies, label = _policies(state, records, directory, model)
     _same(update["policy_bindings"], policies, "HPO update frozen policy registry mismatch")
     if manifest["policy_version"] != label:
@@ -1160,7 +1146,7 @@ def _commit_hpo_generation(directory: Path,state: Json,*,generation: int,update:
         artifact=inspect_retained_game_artifact_v4(checkpoint_path(directory,generation),
             expected_inference_digest=files['inference.json'],actions=actions,rules=card_instance_rules(),
             training_recipe=asdict(recipe),optimizer_recipe=adam_recipe(recipe.adam_learning_rate,
-                recipe.adam_beta1,recipe.adam_beta2,recipe.adam_epsilon),scan=scan)
+                recipe.adam_beta1,recipe.adam_beta2,recipe.adam_epsilon),scan=scan,_verify_hashes=False)
         _same(artifact.files,files,'HPO commit actual full saved files differ')
         assert artifact.resume is not None
         if artifact.resume['resume_identity']!=state['resume_identity'] or artifact.resume['optimizer_steps']!=state['optimizer_steps']:
@@ -1184,7 +1170,7 @@ def _commit_hpo_generation(directory: Path,state: Json,*,generation: int,update:
             'update_sha256':update_sha,'parent_controls':controls}
         _generation(record,state,generation,parent,records[-1] if records else None,
             records[-1]['parent_controls']['snapshot_pool'] if records else [0])
-        if update is not None: _update(directory,state,records,record,scan,model,value=update)
+        if update is not None: _update(directory,state,records,record,scan,model,value=update,verify_hashes=False)
         scan.finalize()
         if projection is not None:
             projection._admit_hpo_saved_output(projection.source.online.process,generation,files,owner)
@@ -1208,7 +1194,7 @@ def _commit_hpo_generation(directory: Path,state: Json,*,generation: int,update:
 
 def validate_hpo_chain(directory: Path, *, require_complete: bool = False, max_owned_bytes: int,
                        deadline: float, extra_owned_bytes: int = 0,
-                       scan: _ChainScan | None = None) -> tuple[Json, list[Json]]:
+                       scan: _ChainScan | None = None, _verify_checkpoint_hashes: bool | None = None) -> tuple[Json, list[Json]]:
     """Read exact structural HPO evidence using the caller's SAME scan, if given.
 
     Does not qualify CPU observations for production, resolve packed collections,
@@ -1250,7 +1236,7 @@ def validate_hpo_chain(directory: Path, *, require_complete: bool = False, max_o
             record = scan.object(path)
             pool = _generation(record, state, number, parent, records[-1] if records else None, pool)
             if number:
-                _update(directory, state, records, record, scan, model)
+                _update(directory, state, records, record, scan, model, verify_hashes=_verify_checkpoint_hashes)
             records.append(record)
             parent = scan.verified_digest(path)
         if parent != state["generation_sha256"]:
@@ -1258,6 +1244,7 @@ def validate_hpo_chain(directory: Path, *, require_complete: bool = False, max_o
         for key in ("used_decisions", "collected_decisions", "accepted_decisions", "optimizer_steps"):
             if records[-1][key] != state[key]:
                 raise ContractError("HPO cumulative generation/run counter mismatch")
-        _registry(scan.object(directory / "artifact-registry.json"), records, state, scan, actions, model)
+        _registry(scan.object(directory / "artifact-registry.json"), records, state, scan, actions, model,
+            verify_checkpoint_hashes=_verify_checkpoint_hashes)
         scan.finalize()
         return state, records

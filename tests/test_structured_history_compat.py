@@ -10,13 +10,12 @@ from pathlib import Path
 import pytest
 
 from gf_common.action_contract import engineering_contract
-from gf_common.domain import ContractError, canonical
+from gf_common.domain import ContractError
 from gf_models.arrays import sha256
-from gf_models.structured_artifacts import inspect_inference
 from gf_models.structured_config import recorded_model_config_v2
 from gf_models.structured_sealed import SEMANTIC_KEYS, SealedScan, inspect_retained_artifact
 from gf_training.structured_lineage import validate_component_chain
-from gf_training.structured_rollout import _read_recorded_rollout, read_rollout, write_rollout
+from gf_training.structured_rollout import _read_recorded_rollout
 
 ROOT = Path(__file__).parent / 'fixtures/structured_history62_parent'
 PROOF = json.loads((ROOT.parent / 'structured_history62_files.json').read_text())
@@ -37,22 +36,16 @@ def verify_frozen_fixture(directory):
         assert sha256(path) == expected
 
 
-def test_actual_old_bytes_and_whole_retained_pruned_metadata_inspect_unchanged():
+def test_actual_old_npz_checkpoints_are_rejected_without_rewriting():
     verify_frozen_fixture(ROOT)
-    before = (ROOT / 'run.json').read_bytes()
-    state, records = validate_component_chain(ROOT, max_owned_bytes=512 * 1024**2, deadline=time.monotonic() + 60)
-    assert state['updates'] == 2 and len(records) == 3 and records[-1]['optimizer_steps'] == 8
-    assert 'aggregate_recipe' not in state['effective_config']['model']['event']
-    for number in (0, 2):
-        directory = ROOT / 'artifacts' / f'{number:06}'
-        result = inspect_retained_artifact(directory, expected_inference_digest=sha256(directory / 'inference.json'),
+    with pytest.raises(ContractError, match='unsupported neural persistence'):
+        validate_component_chain(ROOT, max_owned_bytes=512 * 1024**2, deadline=time.monotonic() + 60)
+    directory = ROOT / 'artifacts/000000'
+    with pytest.raises(ContractError, match='unsupported neural persistence'):
+        inspect_retained_artifact(directory, expected_inference_digest=sha256(directory / 'inference.json'),
             action_contract=engineering_contract(), purpose='component', synthetic_capacity=False,
             scan=SealedScan(max_owned_bytes=512 * 1024**2, deadline=time.monotonic() + 60))
-        original_model = {key: value for key, value in state['effective_config']['model'].items()
-                          if key not in ('checkpoint', 'inference', 'cuda_visible_devices')}
-        assert canonical(result.inference['model']) == canonical(original_model)
-        assert 'aggregate_recipe' not in result.inference['model']['event']
-    assert (ROOT / 'run.json').read_bytes() == before
+    verify_frozen_fixture(ROOT)
 
 
 @pytest.mark.parametrize('lock_kind', ['absent', 'empty', 'nonempty', 'dangling', 'directory'])
@@ -86,28 +79,15 @@ def test_copied_frozen_fixture_payload_is_always_required(tmp_path):
 
 
 @pytest.mark.parametrize('batch', [0, 1])
-def test_actual_old_rollout_tokens_reproduce_and_are_never_active(batch, tmp_path, monkeypatch):
+def test_actual_old_rollout_rejected_at_recorded_codec_boundary(batch):
     directory = ROOT / 'numeric' / f'batch-{batch:06}'
     manifest = json.loads((directory / 'rollout.json').read_text())
     raw_model = json.loads((ROOT / 'artifacts/000000/inference.json').read_text())['model']
     descriptor = recorded_model_config_v2(raw_model, manifest['token_signature'])
-    result = _read_recorded_rollout(directory, sha256(directory / 'rollout.json'), descriptor,
-        action_contract=engineering_contract(), declaration={key: manifest[key] for key in SEMANTIC_KEYS},
-        expected_records=None, max_owned_bytes=512 * 1024**2, extra_owned_bytes=0, check=lambda: None, reserve=lambda _: None)
-    assert len(result) == 16 and all(len(frame.history) == 62 for episode in result.episodes for frame in episode.frames)
-    with pytest.raises(ContractError):
-        read_rollout(directory, sha256(directory / 'rollout.json'), descriptor,
-            action_contract=engineering_contract(), purpose='component', synthetic_capacity=False)
-    with pytest.raises(ContractError):
-        write_rollout(tmp_path / 'forbidden', result)
-    assert not (tmp_path / 'forbidden').exists()
-    import gf_models.structured_artifacts as module
-    def forbidden(*args, **kwargs):
-        raise AssertionError('legacy tensors opened/constructed on active load')
-    monkeypatch.setattr(module, 'inspect_bundle', forbidden)
-    with pytest.raises(ContractError):
-        inspect_inference(ROOT / 'artifacts/000000', action_contract=engineering_contract(),
-                          purpose='component', synthetic_capacity=False)
+    with pytest.raises(ContractError, match='unsupported neural persistence'):
+        _read_recorded_rollout(directory, sha256(directory / 'rollout.json'), descriptor,
+            action_contract=engineering_contract(), declaration={key: manifest[key] for key in SEMANTIC_KEYS},
+            expected_records=None, max_owned_bytes=512 * 1024**2, extra_owned_bytes=0, check=lambda: None, reserve=lambda _: None)
 
 
 def test_actual_historical_inspection_has_no_torch_current_host_metadata_or_producer_equality():
@@ -125,8 +105,14 @@ structured_artifacts.runtime_metadata=forbidden
 structured_artifacts.producer_identity=forbidden
 torch_runtime.hardware=forbidden
 from gf_training.structured_lineage import validate_component_chain
-s,r=validate_component_chain(Path(sys.argv[1]),max_owned_bytes=512*1024**2,deadline=time.monotonic()+60)
-assert len(r)==3 and s['updates']==2 and 'torch' not in sys.modules
+from gf_common.domain import ContractError
+try:
+ validate_component_chain(Path(sys.argv[1]),max_owned_bytes=512*1024**2,deadline=time.monotonic()+60)
+except ContractError as error:
+ assert 'unsupported neural persistence' in str(error)
+else:
+ raise RuntimeError('old neural NPZ unexpectedly accepted')
+assert 'torch' not in sys.modules
 '''
     result = subprocess.run([sys.executable, '-c', code, str(ROOT)], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr

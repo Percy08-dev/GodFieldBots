@@ -43,7 +43,7 @@ def test_shared_parent_phase_denies_overlapping_reservations_and_rolls_back():
 def test_original_retention_protects_g0_and_resume_only_pairs(tmp_path):
     from gf_training.hpo_owned_lineage import OwnedRunRegistry
     from gf_training.lineage import run_lock
-    files={'inference.json':'i','weights-000000.npz':'w','resume.json':'r','resume-000000.npz':'a'}
+    files={'inference.json':'i','weights.pt':'w','resume.json':'r','resume.pt':'a'}
     with run_lock(tmp_path) as owner:
         registry=OwnedRunRegistry(owner,{},budget=budget(),parent_budget_bytes=1024**2)
         registry.records=[{'generation':g,'artifact_files':files,'used_decisions':g,

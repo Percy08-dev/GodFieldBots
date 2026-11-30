@@ -13,6 +13,7 @@ from gf_common.structured import DecisionFrame, EventBank, Selection, event_delt
 from gf_common.structured_tokens import tokenize_frame, tokenize_table
 from gf_models.arrays import sha256
 from gf_models.card_instance_artifacts import RetainedGameArtifacts
+from gf_models.pt import payload_files
 from gf_models.structured_runtime import own_game_worker_settings_v3
 from gf_training.card_instance_journal import CardInstanceJournal
 from gf_training.hpo_collection import hpo_collection_metadata
@@ -164,7 +165,7 @@ def original_hpo_chain(directory, *, updates=3, model_id='mlp', decision_budget=
             'policy_bindings': {key: asdict(value) for key, value in plan.bindings.items()},
             'learner_seats': plan.linkage['learner_seats'], 'collection_seconds': .1, 'update_seconds': .2,
             'model_id': state['model_id'], 'model_version': '4', 'input_recipe': state['input_recipe'],
-            'numeric_files': {'rollout.json': numeric_sha, **manifest['data']['files']},
+            'numeric_files': {'rollout.json': numeric_sha, **payload_files(manifest['data'], 'rollout')},
             'hpo_spec_sha256': state['hpo_spec_sha256'], **learner.input_binding}
         if packed:
             update['storage_binding'] = state['storage_binding']
@@ -313,5 +314,5 @@ def unadmitted_live_hpo_fixture(directory, *, model_id='mlp', decisions=True):
     atomic_json(directory/'component.json', {'origin': 'unqualified held CPU originals; cfg(test) admission only',
         'model_id':model_id, 'metrics':metrics, 'correspondence':correspondence,
         'binding':{'directory':str(parent/'numeric'/'batch-000000'),
-            'manifest_sha256':numeric_sha, 'files':{'rollout.json':numeric_sha, **manifest['data']['files']}}})
+            'manifest_sha256':numeric_sha, 'files':{'rollout.json':numeric_sha, **payload_files(manifest['data'], 'rollout')}}})
     return parent

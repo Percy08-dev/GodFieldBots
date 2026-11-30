@@ -18,6 +18,7 @@ import numpy as np
 
 from gf_cli.hpo_config import load_hpo_config
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
+from gf_models.pt import read_pt, unpack_rollout
 from gf_models.rust_player import _sample_prepared_cpu, sampling_runtime_identity
 from gf_models.rust_player_batch import (
     BatchGeometry,
@@ -26,7 +27,6 @@ from gf_models.rust_player_batch import (
     score_batch_heads,
 )
 from gf_models.rust_player_sequence import SequenceState, grouped_step
-from gf_models.sharded_arrays import read_bundle
 from gf_models.structured_config import (
     temporal_window_size,
     uses_padded_event_lengths,
@@ -41,7 +41,7 @@ def replay_rows(directory: Path, network: Any) -> tuple[str, list[list[dict[str,
     path = directory / "rollout.json"
     raw = path.read_bytes()
     manifest = json.loads(raw)
-    arrays = read_bundle(directory, manifest["data"])
+    arrays = unpack_rollout(read_pt(directory, "rollout", manifest["data"], verify_hashes=True))
     derived = {"opponent_mask", "card_category_suffix", "card_order"}
     episodes = []
     for episode in manifest["episodes"]:

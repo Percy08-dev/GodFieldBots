@@ -545,7 +545,7 @@ def inspect_training_parent(directory: Path, loaded: LoadedHPOConfig, settings: 
     if completion is not None: raise ContractError('legacy evaluation cannot adopt owned completion')
     with run_lock(directory):
         state, records = validate_hpo_parent(directory, require_complete=True,
-            max_owned_bytes=loaded.config.operating.source_budget_bytes, deadline=deadline)
+            max_owned_bytes=loaded.config.operating.source_budget_bytes, deadline=deadline, _verify_checkpoint_hashes=False)
         spec = hpo_spec(state)
         _, model, _ = hpo_state(state)
         if (state['run_id'] != run_id or state['seed'] != training_seed

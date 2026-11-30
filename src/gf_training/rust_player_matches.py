@@ -90,6 +90,8 @@ class RustMatchPump:
             raise ContractError("Shared TestServer needs an original episode plan")
         full_wave = 0 < total <= game_concurrency
         prebind_all = shared or full_wave
+        actions_spec = asdict(actions)
+        rules_specs: dict[int, Json] = {}
         native_journal = writer._rollout is not None
         if native_journal and not prebind_all:
             raise ContractError("native Journal reader requires prebound full cohort")
@@ -139,7 +141,7 @@ class RustMatchPump:
                 startup_seconds=min(server.startup_seconds, remaining(execution_deadline)),
                 shutdown_seconds=server.shutdown_seconds, cleanup_deadline=cleanup_deadline,
                 strict_cleanup_deadline=True,
-                **({} if capture is None else {"http_capture": capture}), **shared_options)
+                http_capture=capture, **shared_options)
             self.servers[index] = managed
             history: Json = {'server': managed, 'runtime_evidence': None}
             self.server_history.append(history)
@@ -184,18 +186,22 @@ class RustMatchPump:
             evidence.confirm_executed_read(managed.process, original)
             retain_receipt(receipt)
 
-        async def bind_group(index: int) -> None:
+        def group_contexts(index: int) -> tuple[EpisodeEncodingContext, ...]:
+            return tuple(EpisodeEncodingContext(**contexts[episode.episode_id],
+                runtime_evidence=receipts[index]) for episode in groups[index].episodes)
+
+        def bind_specs(index: int, real_contexts: tuple[EpisodeEncodingContext, ...]) -> None:
             group = groups[index]
             startup, receipt = startups[index], receipts[index]
             managed = self.servers[0 if shared else index]
-            real_contexts = tuple(EpisodeEncodingContext(**contexts[episode.episode_id],
-                runtime_evidence=receipt) for episode in group.episodes)
-            await asyncio.to_thread(writer.bind_contexts, real_contexts)
             bound_contexts[index] = digest([asdict(context) for context in real_contexts])
             info = startup['shared_test_server_info' if shared else 'test_server_info']
             fingerprint = seed_fingerprint(group.seed) if shared else info['seed_fingerprint']
             for episode in group.episodes:
                 value = contexts[episode.episode_id]
+                rules = value['rules']
+                if id(rules) not in rules_specs:
+                    rules_specs[id(rules)] = asdict(rules)
                 native_server = {'base_url': startup['base_url'], 'expected_fingerprint': fingerprint,
                     'expected_effective': managed.expected, 'startup_info': info,
                     'request_seconds': server.request_seconds}
@@ -203,8 +209,8 @@ class RustMatchPump:
                     native_server['shared'] = {'slot_id': episode.episode_id,
                         'token_path': str(managed.shared_token_path)}
                 current_specs[episode.episode_id] = {'episode': episode.episode_id, 'run': value['run_id'],
-                    'trial': value['trial'], 'actions': asdict(actions),
-                    'rules': asdict(value['rules']), 'numeric_costs': value['numeric_costs'],
+                    'trial': value['trial'], 'actions': actions_spec,
+                    'rules': rules_specs[id(rules)], 'numeric_costs': value['numeric_costs'],
                     'policies': [policy.native for policy in value['policies']],
                     'max_decisions': max_decisions, 'deadline': execution_deadline,
                     'cleanup_deadline': cleanup_deadline, 'runtime_evidence': receipt, 'server': native_server}
@@ -212,6 +218,11 @@ class RustMatchPump:
                     current_specs[episode.episode_id]['learner_viewer'] = value['learner_viewer']
             if not prebind_all:
                 start_games([current_specs[group.episodes[0].episode_id]])
+
+        async def bind_group(index: int) -> None:
+            actual = group_contexts(index)
+            await asyncio.to_thread(writer.bind_contexts, actual)
+            bind_specs(index, actual)
 
         async def admit_group(index: int) -> None:
             managed, history = register_group(index)
@@ -227,7 +238,11 @@ class RustMatchPump:
                 request_seconds=server.request_seconds, facts=None if pending_http is None else pending_http[0])
             for index in range(len(groups)):
                 startups[index], receipts[index], positions[index] = startups[0], receipts[0], 0
-                await bind_group(index)
+            cohort_contexts = tuple(group_contexts(index) for index in range(len(groups)))
+            await asyncio.to_thread(writer.bind_contexts,
+                tuple(context for pair in cohort_contexts for context in pair), shared=True)
+            for index, actual in enumerate(cohort_contexts):
+                bind_specs(index, actual)
         elif parallel_start:
             for offset in range(0, initial_groups, player_worker_threads):
                 cohort = range(offset, min(offset + player_worker_threads, initial_groups))
@@ -400,10 +415,10 @@ class RustMatchPump:
             for index, group in enumerate(groups):
                 slots = []
                 for episode in group.episodes:
-                    row = next(observed, None)
-                    if row is None or row.get("episode") != episode.episode_id:
+                    reported = next(observed, None)
+                    if reported is None or reported.get("episode") != episode.episode_id:
                         raise ContractError("Shared TestServer report differs from planned slot order")
-                    report = row["report"]
+                    report = reported["report"]
                     game_id = report["game"]
                     if shared_terminal_games[episode.episode_id] != game_id:
                         raise ContractError("Shared TestServer report differs from accepted terminal GameId")

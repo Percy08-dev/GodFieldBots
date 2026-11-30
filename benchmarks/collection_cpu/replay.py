@@ -41,6 +41,7 @@ def profile_endpoints(batches: list[Any]) -> list[tuple[int,int,int]]:
 
 def prepare(args: Any) -> int:
     from gf_common.card_instance_rules import card_instance_rules
+    from gf_models.pt import payload_files
     from gf_models.sharded_arrays import read_json as original_json
     from gf_training import structured_source
     from gf_training.hpo_config import hpo_training_config
@@ -131,7 +132,7 @@ def prepare(args: Any) -> int:
             path = parent/update['numeric']/name
             files[str(path)] = sha256(path)
         for name, expected_sha in records[generation]['artifact_files'].items():
-            if name == 'inference.json' or name.startswith('weights-'):
+            if name == 'inference.json' or name == 'weights.pt':
                 path = checkpoint/name
                 if sha256(path) != expected_sha:
                     raise ValueError('original inference bundle changed')
@@ -145,7 +146,7 @@ def prepare(args: Any) -> int:
         target = output/f'G{generation}'
         target.mkdir()
         checkpoint = parent/f'artifacts/{generation:06}'
-        for name in ('inference.json',*manifest['weights']['files']):
+        for name in ('inference.json',*payload_files(manifest['weights'], 'weights')):
             shutil.copyfile(checkpoint/name,target/name)
     immutable_json(output/'inputs.json',{'schema_version':1,'population':'learner-only-all32-natural-games', 'batches':batches})
     immutable_json(output/'sampling.json',{'schema_version':1,'scope':'original participant CPU sampling controls only; never tensor features','batches':sampling})

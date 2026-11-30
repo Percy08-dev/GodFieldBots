@@ -26,8 +26,8 @@ from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
 from gf_common.structured_tokens import tokenize_frame, tokenize_table
 from gf_models.arrays import MAX_ARRAY_BYTES, sha256
 from gf_models.hpo_config import validate_model_v4
+from gf_models.pt import pack_rollout, payload_files, rollout_pack_bytes, save_pt
 from gf_models.sharded_arrays import (
-    _write_producer_bundle,
     create_output_directory,
     write_owned_json,
 )
@@ -180,41 +180,31 @@ class OwnedNumericBatch:
             float(self.banks.array(f'e.{episode}.target')[position]))
 
     def _persist_within_source_quota(self, directory: Path, *, source_remaining_bytes: int) -> Json:
-        """Choose existing shard grouping before ONE actual Rust Source write."""
-        if self._state != 'SEALED':
-            raise ContractError('numeric persistence is single use')
-        # Source includes its actual live Raw/banks/metadata charges; the numeric
-        # envelope independently includes this batch's resident allocation.
-        remaining = min(source_remaining_bytes, self._numeric_limit - self.resident_bytes)
-        base = 32 * len(self._metadata_bytes) + 65536
-        if 35 * min(MAX_ARRAY_BYTES, self.banks.size) + base <= remaining:
-            return self.persist(directory)
-        shard_bytes = min(MAX_ARRAY_BYTES, (remaining - base) // 35)
-        # These descriptors were validated when the actual banks were sealed.
-        # Planning neither exports views nor copies array bytes.
-        largest = max(item.nbytes for bank in self.banks.banks for item in bank.descriptors)
-        if shard_bytes < max(1, largest):
-            self._state = 'FAILED'
-            raise ContractError('owned numeric persistence cannot fit one array within Source/numeric quotas before codec')
-        # The existing reserve is authoritative if capacity changed meanwhile.
-        return self.persist(directory, shard_bytes=shard_bytes)
+        return self.persist(directory, _source_remaining_bytes=source_remaining_bytes)
 
-    def persist(self, directory: Path, *, shard_bytes: int = MAX_ARRAY_BYTES) -> Json:
+    def persist(self, directory: Path, *, shard_bytes: int = MAX_ARRAY_BYTES,
+                _source_remaining_bytes: int | None = None) -> Json:
         if self._state != 'SEALED':
             raise ContractError('numeric persistence is single use')
         self._state = 'FAILED'
         started = time.perf_counter()
-        # Codec scratch and metadata coexist with raw capture and sealed banks.
-        scratch = 35 * min(shard_bytes, self.banks.size) + 32 * len(self._metadata_bytes) + 65536
-        if self.resident_bytes + scratch > self._numeric_limit:
-            raise ContractError('owned numeric persistence aggregate envelope exceeded before codec')
+        packed_bytes = rollout_pack_bytes((entry.name, entry.nbytes, len(entry.shape))
+            for bank in self.banks.banks for entry in bank.descriptors)
+        scratch = packed_bytes + 32 * len(self._metadata_bytes) + 65536
+        remaining = self._numeric_limit - self.resident_bytes
+        if _source_remaining_bytes is not None:
+            remaining = min(remaining, _source_remaining_bytes)
+        if scratch > remaining:
+            raise ContractError('owned numeric PT persistence exceeds Source/numeric quota')
         with self._budget.reserve(scratch):
+            arrays = {name: self.banks.array(name) for name in self.banks.names}
             create_output_directory(directory, 'rollout.json')
             metadata = self.metadata
-            arrays = {name: self.banks.array(name) for name in self.banks.names}
-            metadata['data'] = _write_producer_bundle(directory, 'rollout', arrays, shard_bytes=shard_bytes)
+            self.file_identities: dict[str, tuple[int, ...]] = {}
+            metadata['data'] = save_pt(directory, 'rollout', pack_rollout(arrays),
+                identities=self.file_identities)
             write_owned_json(directory/'rollout.json', metadata)
-            files = {**metadata['data']['files'], 'rollout.json': sha256(directory/'rollout.json')}
+            files = {**payload_files(metadata['data'], 'rollout'), 'rollout.json': sha256(directory/'rollout.json')}
         self._files = files
         self._state = 'PERSISTED'
         self.timings['numeric_write_seconds'] = time.perf_counter()-started
@@ -260,7 +250,7 @@ def encode_owned_batch(batch: OwnedHpoBatch, *, owner: object, plan: Any, snapsh
     if type(snapshot_owner) is not OwnedModelSnapshot:
         from gf_training.hpo_owned_process import RemoteModelSnapshot
         if type(snapshot_owner) is not RemoteModelSnapshot:
-            raise ContractError('actual exported or Wire7-owned model snapshot required')
+            raise ContractError('actual exported or Wire8-owned model snapshot required')
     snapshot_budget=(snapshot_owner._budget if isinstance(snapshot_owner,OwnedModelSnapshot) else snapshot_owner._process.budget)
     if budget is not snapshot_budget:
         raise ContractError('owned capture and frozen snapshot require SAME invocation Source account')

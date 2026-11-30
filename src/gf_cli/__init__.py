@@ -15,6 +15,11 @@ from typing import Any
 
 from gf_cli.config import LoadedConfig, load_config
 from gf_common.action_contract import engineering_contract, require_qualified_contract
+from gf_common.artifact_hash_policy import (
+    add_verify_hashes,
+    hash_verification,
+    hash_verification_record,
+)
 from gf_common.card_instance import (
     ActionConfigV3,
     is_corrected_contract,
@@ -602,6 +607,8 @@ def main(argv: list[str] | None = None) -> int:
     for command in ("smoke", "collect", "evaluate", "benchmark", "validate", "train", "train-formal", "validate-policy", "validate-formal-policy"):
         child = subcommands.add_parser(command)
         child.add_argument("--config", required=True, type=Path)
+        if command != "validate":
+            add_verify_hashes(child)
         if command in ("train", "train-formal"):
             child.add_argument("--mode", choices=("fresh", "resume"), default="fresh")
             child.add_argument("--run-dir", type=Path)
@@ -616,6 +623,7 @@ def main(argv: list[str] | None = None) -> int:
     targets.add_argument("--dataset", type=Path)
     audit.add_argument("--memory-budget-mib", type=float, default=2048)
     audit.add_argument("--wall-seconds", type=float, default=7200)
+    add_verify_hashes(audit)
     export = subcommands.add_parser("export")
     export.add_argument("journals", nargs="+", type=Path)
     export.add_argument("--output", required=True, type=Path)
@@ -632,6 +640,7 @@ def main(argv: list[str] | None = None) -> int:
     index.add_argument("--output", required=True, type=Path,
                        help="fresh Parquet path; output and .json sidecar must not exist")
     for dataset_parser in (build, inspect, index):
+        add_verify_hashes(dataset_parser)
         dataset_parser.add_argument("--preprocessing-config", type=Path)
         dataset_parser.add_argument("--address-space-limit-mib", type=int,
                                     help="optional process virtual-address limit, not an RSS quota")
@@ -652,7 +661,14 @@ def main(argv: list[str] | None = None) -> int:
     game_fit.add_argument("--expected-digest", required=True)
     game_fit.add_argument("--output", required=True, type=Path)
     game_fit.add_argument("--seed", required=True, type=int)
+    for command_parser in (game_build, game_inspect, game_fit):
+        add_verify_hashes(command_parser)
     args = parser.parse_args(argv)
+    with hash_verification(getattr(args, "verify_hashes", False)):
+        return _run_command(args, command_started)
+
+
+def _run_command(args: argparse.Namespace, command_started: float) -> int:
     try:
         if args.command == "verify-storage":
             from gf_training.group_pack_verify import StorageAuditError, verify_storage
@@ -662,7 +678,7 @@ def main(argv: list[str] | None = None) -> int:
             except StorageAuditError as error:
                 print(canonical(error.result))
                 return 130 if isinstance(error.error, KeyboardInterrupt) else 2
-            print(canonical(result))
+            print(canonical(result | hash_verification_record()))
             return 0
         if args.command in ("game-dataset", "fit-game-tree"):
             loaded = load_config(args.config)
@@ -786,7 +802,7 @@ def main(argv: list[str] | None = None) -> int:
                 train = train_formal_card_instance_ppo if args.command == "train-formal" else train_card_instance_ppo
                 result = asyncio.run(train(loaded, collect_game_batch, args.run_dir,
                     mode=args.mode, pause_after_update=args.pause_after_update))
-                print(canonical(result))
+                print(canonical(result | hash_verification_record()))
                 return 0
             if isinstance(loaded.config.model, ConfiguredTreeModelV2):
                 if not isinstance(loaded.config.actions,ActionConfigV2):raise ContractError('Tree2 training requires actions2')
@@ -807,16 +823,18 @@ def main(argv: list[str] | None = None) -> int:
                     return _fit_code_provenance(deadline, preprocessing_backend=loaded.config.preprocessing.backend,
                                                 preprocessing_config=loaded.config.preprocessing)
                 result = asyncio.run(train_experiments(loaded, mode=args.mode, code_provenance_provider=fit_identity))
-            print(canonical(result))
+            print(canonical(result | hash_verification_record()))
             return 0
         completed = asyncio.run(run_experiment(loaded, args.command))
         if isinstance(completed, PackedRunResult):
             print(canonical({"directory": str(completed.directory), "report": completed.report,
                 "locator": {"kind": completed.locator.kind, "path": str(completed.locator.path)},
-                "envelope_sha256": completed.envelope_sha256, "storage_metrics": completed.storage_metrics}))
+                "envelope_sha256": completed.envelope_sha256, "storage_metrics": completed.storage_metrics,
+                **hash_verification_record()}))
             return 0 if completed.report["comparison_valid"] else 1
         directory, summary = completed
-        print(canonical({"run_dir": str(directory), **{key: summary[key] for key in ("planned_games", "natural_denominator", "wins", "draws", "losses", "comparison_valid", "failures", "wall_seconds")}}))
+        print(canonical({"run_dir": str(directory), **{key: summary[key] for key in ("planned_games", "natural_denominator", "wins", "draws", "losses", "comparison_valid", "failures", "wall_seconds")},
+                         **hash_verification_record()}))
         return 0 if summary["comparison_valid"] else 1
     except (OSError, ValueError, RuntimeError, ImportError, MemoryError) as exc:
         print(json.dumps({"error": type(exc).__name__, "message": str(exc)}, ensure_ascii=False), file=sys.stderr)

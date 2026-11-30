@@ -8,11 +8,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import stat
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
-from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -43,16 +41,20 @@ from gf_common.structured_layout import (
 from gf_common.structured_tokens import CandidateTokens, FrameTokens, tokenize_frame, tokenize_table
 from gf_common.validation import result as validate_result
 from gf_models.arrays import MAX_ARRAY_BYTES, _source_guard
+from gf_models.pt import (
+    file_identity,
+    pack_rollout,
+    pt_descriptor,
+    read_pt,
+    rollout_pack_bytes,
+    save_pt,
+    unpack_rollout,
+)
 from gf_models.sharded_arrays import (
     MAX_MANIFEST_BYTES,
     create_output_directory,
-    inspect_bundle,
     json_bytes,
-    plan_bundle,
-    read_bundle,
     read_json,
-    validate_bundle_metadata,
-    write_bundle,
     write_owned_json,
 )
 from gf_models.structured_artifacts import semantics, semantics_v3
@@ -462,7 +464,8 @@ def _write_rollout(directory: Path, rollout: StructuredRollout, *, shard_bytes: 
                    extra_owned_bytes: int = 0, max_owned_bytes: int | None = None,
                    check: Callable[[], None] | None = None,
                    reserve: Callable[[int], None] = lambda _: None, _hpo: Json | None = None,
-                   _before_manifest: Callable[[], None] | None = None) -> Json:
+                   _before_manifest: Callable[[], None] | None = None,
+                   _file_identities: dict[str, tuple[int, ...]] | None = None) -> Json:
     poll = check or (lambda: None)
     context = rollout._context
     if (rollout.model.version in ('4', '5')) != (_hpo is not None):
@@ -496,7 +499,7 @@ def _write_rollout(directory: Path, rollout: StructuredRollout, *, shard_bytes: 
         policy_version=rollout.policy_version, decision_count=len(rollout), episodes=episodes,
         planned=planned, resident_bytes=rollout.resident_bytes, planning_bytes=planning_bytes,
         planned_bytes=planned_bytes, shard_bytes=shard_bytes, admit=admit, poll=poll, check=check,
-        _context=context, _hpo=_hpo, _before_manifest=_before_manifest)
+        _context=context, _hpo=_hpo, _before_manifest=_before_manifest, _file_identities=_file_identities)
 
 
 def _plan_rollout_arrays(rollout: Any, *, shard_bytes: int, admit: Callable[[int], None],
@@ -579,31 +582,28 @@ def _publish_payload(directory: Path, *, model: Any, classification: Json, decla
                      resident_bytes: int, planning_bytes: int, planned_bytes: int, shard_bytes: int,
                      admit: Callable[[int], None], poll: Callable[[], None],
                      check: Callable[[], None] | None, _context: _RolloutContext | None = None,
-                     _hpo: Json | None = None, _before_manifest: Callable[[], None] | None = None) -> Json:
+                     _hpo: Json | None = None, _before_manifest: Callable[[], None] | None = None,
+                     _file_identities: dict[str, tuple[int, ...]] | None = None) -> Json:
     """Publish one admitted raw payload; callers own validation and input leases.
 
     This private seam neither authorizes Source nor constructs/retokenizes it.
     The active public wrapper and native adapter share the exact same file codec.
     """
-    descriptors = {key: {"dtype": str(np.dtype(dtype)), "shape": [len(value)] if blob else list(_shape(value)),
-                         "bytes": len(value) if blob else _scalar_count(value) * np.dtype(dtype).itemsize}
-                   for key, (value, dtype, blob) in planned.items()}
-    bundle_plan = plan_bundle("rollout", descriptors, shard_bytes=shard_bytes)
     manifest = {"schema_version": 5 if _hpo is not None else 3 if _context is None else 4, "kind": "structured-rollout", **classification, **declaration,
                 "architecture_identity": recorded_architecture_identity(model, layout=LEGACY_LAYOUT if _context is None else _context.layout),
                 "action_config_hash": action_config_hash, "policy_version": policy_version,
-                "decision_count": decision_count, "episodes": episodes, "data": bundle_plan}
+                "decision_count": decision_count, "episodes": episodes}
     if _hpo is not None:
         manifest.update(_hpo)
     metadata_bytes = json_bytes(manifest, limit=MAX_MANIFEST_BYTES)
-    admit(resident_bytes + planning_bytes + 2 * planned_bytes + 32 * metadata_bytes + 65536)
+    admit(resident_bytes + planning_bytes + planned_bytes + 2 * metadata_bytes + 65536)
     arrays = {}
     for key, (value, dtype, blob) in planned.items():
         poll()
         arrays[key] = _blob(value) if blob else _array(value, dtype)
-    manifest["data"] = write_bundle(directory, "rollout", arrays, shard_bytes=shard_bytes, _check=check)
-    if json_bytes(manifest, limit=MAX_MANIFEST_BYTES) != metadata_bytes:
-        raise ContractError("actual complete manifest differs from admitted size plan")
+    admit(resident_bytes + planning_bytes + planned_bytes + rollout_pack_bytes((name, a.nbytes, a.ndim) for name, a in arrays.items()) + 2 * metadata_bytes + 65536)
+    manifest['data'] = save_pt(directory, 'rollout', pack_rollout(arrays), identities=_file_identities)
+    json_bytes(manifest, limit=MAX_MANIFEST_BYTES)
     poll()
     if _before_manifest is not None:
         _before_manifest()
@@ -839,21 +839,15 @@ def _write_prepared_game_payload(directory: Path, metadata: Json, arrays: dict[s
         extra_owned_bytes=extra_owned_bytes, max_owned_bytes=max_owned_bytes, shard_bytes=shard_bytes,
         check=check, reserve=reserve, _context=_RolloutContext(actions, rules))
 
-def _read_reservation(manifest: Json, descriptors: Json) -> int:
-    """Conservative verified-input reconstruction envelope, not an RSS bound.
-
-    Reuse the project's32x raw JSON +64KiB/document admission policy. Charge
-    retained decoded arrays, two shard scratch copies, Python token/ref owners
-    and fixed per-frame state before decoding or parsing any raw frame/event.
-    """
-    decoded = sum(item["bytes"] for item in descriptors.values())
-    raw = [item for name, item in descriptors.items() if name.endswith(".payload") or ".raw-events." in name]
-    raw_bytes = sum(item["bytes"] for item in raw)
-    largest_shard = max(sum(item["bytes"] for item in shard["metadata"]["arrays"].values())
-                        for shard in manifest["data"]["shards"])
+def _read_reservation(manifest: Json, arrays: dict[str, Any]) -> int:
+    """Actual tensor slabs plus raw JSON/frame reconstruction owners."""
+    decoded = manifest["data"]["tensor_bytes"]
+    raw = [array for name, array in arrays.items() if name.endswith(".payload") or ".raw-events." in name]
+    raw_bytes = sum(array.nbytes for array in raw)
     metadata_bytes = json_bytes(manifest, limit=MAX_MANIFEST_BYTES)
+    packed_metadata = manifest["data"]["size"] - decoded
     frame_count = sum(len(episode["frames"]) for episode in manifest["episodes"])
-    return (decoded + 2 * largest_shard + 32 * (raw_bytes + metadata_bytes)
+    return (decoded + 8 * packed_metadata + 32 * (raw_bytes + metadata_bytes)
             + 65536 * (len(raw) + 1) + 8 * (decoded - raw_bytes) + 65536 * frame_count)
 
 
@@ -899,45 +893,14 @@ def _read_recorded_rollout(directory: Path, expected_digest: str, model: Any, *,
         reserve(manifest_parse)
         manifest = read_json(manifest_path, expected_digest=expected_digest, max_owned_bytes=limit - extra_owned_bytes)
         guard()
-    descriptors = validate_bundle_metadata(manifest['data'], max_decoded_bytes=limit - extra_owned_bytes)
-    manifest_extra = 32 * max(0, manifest_identity[2] - json_bytes(manifest, limit=MAX_MANIFEST_BYTES))
-    base = _read_reservation(manifest, descriptors) + manifest_extra + 512 * len(manifest['data']['files'])
-    snapshots: dict[str, tuple[int, ...]] = {}
-    encoded = sidecar_encoded = 0
-    for name in manifest['data']['files']:
-        check()
-        if base + 32 * encoded + 32 * sidecar_encoded + 65536 + extra_owned_bytes > limit:
-            raise ContractError('joint recorded encoded archive reservation exceeded before open')
-        fd = os.open(directory / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, 'rb') as source:
-            info = os.fstat(source.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise ContractError('recorded bundle requires regular original file')
-            identity = tuple(getattr(info, key) for key in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns'))
-            _source_guard(directory / name, source, identity, check)()
-        snapshots[name] = identity
-        if name.endswith('.npz'):
-            encoded = max(encoded, info.st_size)
-        else:
-            sidecar_encoded = max(sidecar_encoded, info.st_size)
-    sidecar_parse = 32 * sidecar_encoded + 65536
-    reservation = base + 32 * encoded + sidecar_parse
-    if reservation + extra_owned_bytes > limit:
-        raise ContractError('joint recorded encoded archive/JSON reservation exceeded before open')
-    reserve(reservation)
     result = _read_rollout(directory, expected_digest, model, action_contract=action_contract,
         purpose='component', synthetic_capacity=False, expected_semantics=declaration,
         expected_records=expected_records, expected_correspondence=expected_correspondence, max_owned_bytes=max_owned_bytes,
         extra_owned_bytes=extra_owned_bytes, check=check, reserve=reserve,
-        original_manifest=manifest, snapshots=snapshots,
-        encoded_scratch=manifest_extra + 32 * encoded + 512 * len(snapshots) + sidecar_parse,
-        json_budget=limit - extra_owned_bytes - base - 32 * encoded, historical=True)
-    for name, identity in chain(snapshots.items(), (('rollout.json', manifest_identity),)):
-        check()
-        fd = os.open(directory / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, 'rb') as source:
-            _source_guard(directory / name, source, identity, check)()
+        original_manifest=manifest, historical=True)
     check()
+    if file_identity(manifest_path.lstat()) != manifest_identity:
+        raise ContractError('recorded rollout manifest changed during reconstruction')
     return result
 
 
@@ -948,10 +911,10 @@ def _read_rollout(directory: Path, expected_digest: str, model: Any, *,
                   max_owned_bytes: int | None = None, extra_owned_bytes: int = 0,
                   check: Callable[[], None] | None = None,
                   reserve: Callable[[int], None] = lambda _: None,
-                  original_manifest: Json | None = None, snapshots: dict[str, tuple[int, ...]] | None = None,
-                  encoded_scratch: int = 0, json_budget: int | None = None, historical: bool = False,
+                  original_manifest: Json | None = None, historical: bool = False,
                   _context: _RolloutContext | None = None, storage_binding: Json | None = None,
-                  _hpo: Json | None = None, _ppo_source: Json | None = None) -> StructuredRollout:
+                  _hpo: Json | None = None, _ppo_source: Json | None = None, _expected_files: Json | None = None,
+                  _expected_payload_identity: tuple[int, ...] | None = None) -> StructuredRollout:
     poll = check or (lambda: None)
     poll()
     limit = model.resources.max_owned_bytes if max_owned_bytes is None else min(max_owned_bytes, model.resources.max_owned_bytes)
@@ -966,6 +929,11 @@ def _read_rollout(directory: Path, expected_digest: str, model: Any, *,
     manifest = original_manifest if original_manifest is not None else read_json(directory / "rollout.json",
         expected_digest=expected_digest, max_owned_bytes=limit - extra_owned_bytes)
     poll()
+    payload = pt_descriptor(manifest.get('data'), 'rollout', max_bytes=limit - extra_owned_bytes)
+    if (_expected_files is not None
+            and (_expected_files != {'rollout.json': expected_digest, payload['file']: payload['sha256']}
+                 or {path.name for path in directory.iterdir()} != set(_expected_files))):
+        raise ContractError('rollout PT file inventory differs from committed Source')
     rust_training = _ppo_source is not None
     schema_version = 6 if _hpo is not None and _hpo.get('origin') == 'producer-owned-v1' else 5 if _hpo is not None else 3 if _context is None else 4
     if rust_training:
@@ -1015,15 +983,17 @@ def _read_rollout(directory: Path, expected_digest: str, model: Any, *,
                                 purpose=purpose, synthetic_capacity=synthetic_capacity)
         boundary_meta = closed(episode["boundary"], {"end", "prefix_hash"})
         integer(boundary_meta["end"], 0, model.event.max_episode)
-    descriptors = inspect_bundle(directory, manifest["data"], max_decoded_bytes=limit - extra_owned_bytes,
-                                 _check=check, _snapshots=snapshots, _json_budget=json_budget)
-    reservation = _read_reservation(manifest, descriptors) + encoded_scratch
-    if reservation + extra_owned_bytes > limit:
-        raise ContractError("joint rollout decode/raw-owner reservation exceeded before reconstruction")
-    reserve(reservation)
+    decoded = payload['tensor_bytes']
+    initial = decoded + 8 * (payload['size'] - decoded) + 32 * json_bytes(manifest)
+    if initial + extra_owned_bytes > limit:
+        raise ContractError('joint rollout PT decode reservation exceeded')
+    reserve(initial)
     poll()
-    arrays = read_bundle(directory, manifest["data"], max_decoded_bytes=limit - extra_owned_bytes,
-                         _check=check, _snapshots=snapshots, _json_budget=json_budget)
+    arrays = unpack_rollout(read_pt(directory, 'rollout', payload, max_bytes=limit - extra_owned_bytes, _check=check, _expected_identity=_expected_payload_identity))
+    reservation = _read_reservation(manifest, arrays)
+    if reservation + extra_owned_bytes > limit:
+        raise ContractError('joint rollout reconstruction reservation exceeded')
+    reserve(reservation)
     poll()
     used: set[str] = set()
     def get(key: str, dtype: Any) -> Any:
@@ -1133,10 +1103,10 @@ def _read_rollout(directory: Path, expected_digest: str, model: Any, *,
         locations = replay_selection(_hpo['selection'], tuple(len(record.frames) for record in records))
         rollout = HpoRollout(tuple(records), model, hpo_training_config(_hpo['training_recipe']),
             actions=_context.actions, rules=_context.rules, selected_locations=locations,
-            _reserved_bytes=manifest['data']['decoded_bytes'] + extra_owned_bytes)
+            _reserved_bytes=manifest['data']['tensor_bytes'] + extra_owned_bytes)
     else:
         rollout = StructuredRollout(tuple(records), model, manifest["action_config_hash"],
-                                    _reserved_bytes=manifest["data"]["decoded_bytes"] + extra_owned_bytes, action_contract=action_contract,
+                                    _reserved_bytes=manifest["data"]["tensor_bytes"] + extra_owned_bytes, action_contract=action_contract,
                                     purpose=purpose, synthetic_capacity=synthetic_capacity, _historical=historical, _context=_context)
     if manifest["decision_count"] != len(rollout) or manifest["policy_version"] != rollout.policy_version:
         raise ContractError("rollout endpoint/policy identity mismatch")
@@ -1206,7 +1176,8 @@ def read_game_rollout(directory: Path, expected_digest: str, model: ModelConfigV
                       rules: CardInstanceRules, declaration: Json, expected_correspondence: Json,
                       max_owned_bytes: int | None = None, extra_owned_bytes: int = 0,
                       check: Callable[[], None] | None = None, reserve: Callable[[int], None] = lambda _: None,
-                      storage_binding: Json | None = None, _ppo_source: Json | None = None) -> StructuredRollout:
+                      storage_binding: Json | None = None, _ppo_source: Json | None = None, _expected_files: Json | None = None,
+                  _expected_payload_identity: tuple[int, ...] | None = None) -> StructuredRollout:
     context = _RolloutContext(actions, rules)
     validate_config(model, layout=context.layout)
     closed(declaration, SEMANTIC_KEYS_V3)
@@ -1217,4 +1188,4 @@ def read_game_rollout(directory: Path, expected_digest: str, model: ModelConfigV
         purpose='qualified_game', synthetic_capacity=False, expected_semantics=declaration,
         expected_correspondence=expected_correspondence, max_owned_bytes=max_owned_bytes,
         extra_owned_bytes=extra_owned_bytes, check=check, reserve=reserve, _context=context,
-        storage_binding=storage_binding, _ppo_source=_ppo_source)
+        storage_binding=storage_binding, _ppo_source=_ppo_source, _expected_files=_expected_files, _expected_payload_identity=_expected_payload_identity)

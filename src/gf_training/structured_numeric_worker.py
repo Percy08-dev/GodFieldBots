@@ -21,6 +21,7 @@ from gf_common.card_instance import ActionConfigV3, action_config_v3
 from gf_common.card_instance_rules import card_instance_rules
 from gf_common.domain import ContractError, Json, canonical, closed, integer
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as GAME_LAYOUT
+from gf_models.pt import payload_files
 from gf_models.structured_binding import (
     check_input_binding,
     child_cuda_visibility,
@@ -108,20 +109,12 @@ def validate_reply(reply: Json, command: str, identity: Json) -> None:
     checksum(artifact['resume_digest'])
     integer(artifact['optimizer_steps'], 0)
     files = artifact['files']
-    if not isinstance(files, dict) or not {'inference.json', 'resume.json'} <= set(files):
-        raise ContractError('wire3 full artifact filemap required')
-    for name, value in files.items():
-        if (type(name) is not str or name not in ('inference.json', 'resume.json')
-                and re.fullmatch(r'(weights|resume)-[0-9]{6}\.(npz|json)', name) is None):
-            raise ContractError('wire3 foreign artifact file')
+    if type(files) is not dict or set(files) != {'inference.json', 'resume.json', 'weights.pt', 'resume.pt'}:
+        raise ContractError('wire full neural PT artifact filemap required')
+    for value in files.values():
         checksum(value)
     if files['inference.json'] != artifact['inference_digest'] or files['resume.json'] != artifact['resume_digest']:
         raise ContractError('wire3 artifact digest/filemap mismatch')
-    for prefix in ('weights', 'resume'):
-        npz = {name[:-4] for name in files if name.startswith(prefix + '-') and name.endswith('.npz')}
-        sidecars = {name[:-5] for name in files if name.startswith(prefix + '-') and name.endswith('.json')}
-        if not npz or npz != sidecars or npz != {f'{prefix}-{index:06}' for index in range(len(npz))}:
-            raise ContractError('wire3 incomplete artifact shards')
     hardware = closed(reply['hardware'], {'device', 'name', 'cuda_runtime', 'device_count',
                                          'cuda_driver_api_version', 'exact_driver_build'})
     device = identity['execution']['binding']['device']
@@ -276,7 +269,7 @@ def serve(initial: Json, lines: Iterable[str], *, execution_cap: int | None=None
         inference, resume = read_json(directory / 'inference.json'), read_json(directory / 'resume.json')
         from gf_models.arrays import sha256
         saved = {'inference_digest': sha256(directory / 'inference.json'), 'resume_digest': sha256(directory / 'resume.json'),
-            'files': {**inference['weights']['files'], **resume['state']['files'],
+            'files': {**payload_files(inference['weights'], 'weights'), **payload_files(resume['state'], 'resume'),
                 'inference.json': sha256(directory / 'inference.json'), 'resume.json': sha256(directory / 'resume.json')}}
         save_seconds = 0.
     else:
@@ -337,33 +330,28 @@ def serve(initial: Json, lines: Iterable[str], *, execution_cap: int | None=None
             from gf_models.structured_artifacts import semantics_v3
             declaration = (learner._context.semantics(model) if hpo else semantics_v3(model, layout=GAME_LAYOUT, action_contract=contract, rules=card_instance_rules()))
             from gf_models.arrays import sha256
-            from gf_models.sharded_arrays import validate_bundle_metadata
+            from gf_models.pt import pt_descriptor
             if hpo:
                 numeric_limit = identity['phase_limits']['numeric_budget_bytes']
                 manifest = read_json(Path(request['batch']) / 'rollout.json', expected_digest=request['batch_digest'],
                     max_owned_bytes=min(numeric_limit,12*1024**3))
-                validate_bundle_metadata(manifest['data'],max_decoded_bytes=numeric_limit)
+                pt_descriptor(manifest['data'], 'rollout', max_bytes=numeric_limit)
             else:
                 manifest = read_json(Path(request['batch']) / 'rollout.json', expected_digest=request['batch_digest'], max_owned_bytes=model.resources.max_owned_bytes)
-                validate_bundle_metadata(manifest['data'], max_decoded_bytes=model.resources.max_owned_bytes)
-            files = {'rollout.json': request['batch_digest'], **manifest['data']['files']}
+                pt_descriptor(manifest['data'], 'rollout', max_bytes=model.resources.max_owned_bytes)
+            files = {'rollout.json': request['batch_digest'], **payload_files(manifest['data'], 'rollout')}
             if digest_files(files) != projection['numeric_files_sha256']:
                 raise ContractError('wire4 numeric original file inventory mismatch')
-            for name, expected_hash in files.items():
-                if sha256(Path(request['batch']) / name) != expected_hash:
-                    raise ContractError('wire4 numeric original file hash mismatch')
+            del manifest
             if hpo:
-                # The next reader admits its own metadata and arrays. No first
-                # manifest/file-map copy may survive into that separate parse.
-                del manifest, files
                 from gf_training.hpo_rollout import read_hpo_rollout
                 rollout = read_hpo_rollout(Path(request['batch']), request['batch_digest'], model, training,
                     actions=actions, rules=card_instance_rules(), expected_selection=projection['selection'],
                     expected_correspondence=projection['source_correspondence'], storage_binding=identity.get('storage_binding'),
                     max_owned_bytes=identity['phase_limits']['numeric_budget_bytes'],
-                    numeric_budget_bytes=identity['phase_limits']['numeric_budget_bytes'])
+                    numeric_budget_bytes=identity['phase_limits']['numeric_budget_bytes'], _expected_files=files)
             else:
-                rollout = read_game_rollout(Path(request['batch']), request['batch_digest'], model, actions=actions, rules=card_instance_rules(), declaration=declaration, expected_correspondence=projection['source_correspondence'], storage_binding=identity.get('storage_binding'))
+                rollout = read_game_rollout(Path(request['batch']), request['batch_digest'], model, actions=actions, rules=card_instance_rules(), declaration=declaration, expected_correspondence=projection['source_correspondence'], storage_binding=identity.get('storage_binding'), _expected_files=files)
         else:
             rollout = read_rollout(Path(request['batch']), request['batch_digest'], model,
                 action_contract=contract, purpose='component', synthetic_capacity=False)

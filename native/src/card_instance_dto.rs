@@ -2806,7 +2806,7 @@ mod full_validation_tests {
                     manifest["action_contract"]["profile_id"] =
                         json::text("card-instance-simulator-v2-20261103")
                 }
-                _ => manifest["weights"]["decoded_bytes"] = json::integer(0),
+                _ => manifest["weights"]["tensor_bytes"] = json::integer(0),
             };
             assert!(
                 controls::inference4(&manifest, &base["actions"], &b, &c).is_err(),

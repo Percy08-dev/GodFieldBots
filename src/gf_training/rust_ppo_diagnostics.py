@@ -67,7 +67,7 @@ def audit_source_update(ownership: Any, loaded: Any, state: Json, previous: Json
         observed = None
         if mode is not None:
             fact = _audit_sealed_update(ownership, pool, loaded, state, previous, current, update, deadline,
-                expected=path, record_root=record_root, control_loans=loans)
+                expected=path, record_root=record_root, control_loans=loans, verify_numeric_hash=False if full else None)
             observed = fact['pack_verification']
         if full:
             originals = RustDiagnosticOriginals(ownership, path, proof['storage']['descriptor_sha256'],

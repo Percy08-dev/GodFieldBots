@@ -831,25 +831,7 @@ pub(crate) fn inference(
     semantic_corrected(value, &model, b, c, true)?;
     is(value, "architecture_identity", &architecture(&model, b, c)?)?;
     is(value, "action_config_hash", &digest(actions, b, c)?)?;
-    let descriptors = bundle(value.require("weights")?)?;
-    is(value.require("weights")?, "prefix", "weights")?;
-    if descriptors.len() != shapes.len() {
-        return Err(Error::contract(
-            "inference5 exact named weight inventory differs",
-        ));
-    }
-    for (name, shape) in shapes {
-        let descriptor = descriptors
-            .get(&name)
-            .ok_or_else(|| Error::contract("inference5 named weight missing"))?;
-        is(descriptor, "dtype", "float32")?;
-        eq(
-            descriptor.require("shape")?,
-            &json::array(shape.into_iter().map(json::integer)),
-            "inference5 named weight shape mismatch",
-        )?;
-    }
-    Ok(())
+    weights_bytes(value.require("weights")?, &shapes)
 }
 
 pub(crate) fn options(
@@ -1199,30 +1181,7 @@ pub(crate) fn generation(
         value.require("resume_sha256")?,
         "HPO immutable resume hash/map mismatch",
     )?;
-    let mut names =
-        std::collections::BTreeSet::from(["inference.json".to_owned(), "resume.json".to_owned()]);
-    for prefix in ["weights", "resume"] {
-        let count = files
-            .object()?
-            .keys()
-            .filter(|name| name.starts_with(&format!("{prefix}-")) && name.ends_with(".npz"))
-            .count();
-        if count == 0 || count > 65536 {
-            return Err(Error::contract(
-                "HPO physical bundle1 shard inventory invalid",
-            ));
-        }
-        for index in 0..count {
-            for ext in ["npz", "json"] {
-                names.insert(format!("{prefix}-{index:06}.{ext}"));
-            }
-        }
-    }
-    if names.len() != files.object()?.len() || names.iter().any(|name| files.get(name).is_none()) {
-        return Err(Error::contract(
-            "HPO immutable artifact map contains missing/foreign shard members",
-        ));
-    }
+    files.closed(&["inference.json", "resume.json", "weights.pt", "resume.pt"], &[])?;
     c.check()?;
     Ok(std::mem::take(&mut pool))
 }
@@ -1270,9 +1229,7 @@ fn resume_metadata(
         "producer",
         "optimizer_steps",
         "optimizer_recipe",
-        "parameter_states",
         "cuda_rng_count",
-        "shuffle_rng",
         "state",
         "action_config_hash",
         "training_recipe",
@@ -1347,77 +1304,14 @@ fn resume_metadata(
     if !rc.is_null() && !ic.is_null() {
         eq(rc, ic, "HPO paired producer revision differs")?;
     }
-    pcg(value.require("shuffle_rng")?)?;
     let cuda = if text(state, "device")? == "cpu" {
         0
     } else {
         n(state.require("hardware")?, "device_count", 1, 1024)?
     };
     n(value, "cuda_rng_count", cuda, cuda)?;
-    is(value.require("state")?, "prefix", "resume")?;
-    let descriptors = bundle(value.require("state")?)?;
-    let shapes = model4(model, b, c)?;
-    let states = value.require("parameter_states")?.object()?;
-    if states.len() != shapes.len() {
-        return Err(Error::contract("HPO Adam named ownership differs"));
-    }
-    let mut expected: BTreeMap<String, (&str, Option<Vec<i128>>)> = BTreeMap::new();
-    expected.insert("rng.torch_cpu".into(), ("uint8", None));
-    for index in 0..cuda {
-        expected.insert(format!("rng.torch_cuda.{index}"), ("uint8", None));
-    }
-    for (name, shape) in shapes {
-        let entry = states
-            .get(&name)
-            .ok_or_else(|| Error::contract("HPO Adam parameter metadata missing"))?;
-        entry.closed(&["present"], &[])?;
-        if entry.require("present")?.boolean()? {
-            expected.insert(format!("adam.{name}.step"), ("int64", Some(vec![])));
-            for part in ["exp_avg", "exp_avg_sq"] {
-                expected.insert(
-                    format!("adam.{name}.{part}"),
-                    ("float32", Some(shape.clone())),
-                );
-            }
-        }
-    }
-    if expected.len() != descriptors.len() {
-        return Err(Error::contract("HPO Adam/RNG tensor set mismatch"));
-    }
-    for (name, (dtype, shape)) in expected {
-        let actual = descriptors
-            .get(&name)
-            .ok_or_else(|| Error::contract("HPO saved Adam/RNG tensor missing"))?;
-        is(actual, "dtype", dtype)?;
-        if let Some(shape) = shape {
-            eq(
-                actual.require("shape")?,
-                &json::array(shape.into_iter().map(json::integer)),
-                "HPO saved optimizer shape differs",
-            )?;
-        } else {
-            let shape = actual.require("shape")?.array()?;
-            if shape.len() != 1 {
-                return Err(Error::contract("HPO saved RNG vector shape invalid"));
-            }
-            shape[0].integer(1, 64i128 << 20)?;
-        }
-    }
+    pt_metadata(value.require("state")?, "resume")?;
     Ok(())
-}
-
-fn bundle_files(s: &mut Sources, path: &Path, value: &Value) -> Result<()> {
-    bundle(value)?;
-    for shard in value.require("shards")?.array()? {
-        let name = text(shard, "file")?.replace(".npz", ".json");
-        let side = s.checked_json(&path.join(&name), value.require("files")?.require(&name)?)?;
-        eq(
-            &side.root,
-            shard.require("metadata")?,
-            "HPO saved shard sidecar differs from original descriptor",
-        )?;
-    }
-    s.file_map(path, value.require("files")?, true)
 }
 
 fn artifact(
@@ -1461,7 +1355,7 @@ fn artifact(
     let resume = retained.get("resume.json").is_some();
     let infer_closed = original
         .keys()
-        .filter(|name| name.as_str() == "inference.json" || name.starts_with("weights-"))
+        .filter(|name| name.as_str() == "inference.json" || name.as_str() == "weights.pt")
         .all(|name| retained.get(name).is_some());
     if (inference_required || infer) && !infer_closed || (resume_required || resume) && !full {
         return Err(Error::contract(
@@ -1492,22 +1386,13 @@ fn artifact(
         &pure,
         "HPO saved pure inference architecture differs from full run model",
     )?;
-    bundle_files(s, &path, inf.root.require("weights")?)?;
+    s.pt_payload(&path, inf.root.require("weights")?, "weights")?;
     if resume {
         let res = s.checked_json(&path.join("resume.json"), record.require("resume_sha256")?)?;
         resume_metadata(&res.root, &inf.root, state, record, model, &b, &c)?;
-        bundle_files(s, &path, res.root.require("state")?)?;
-        let mut actual = inf
-            .root
-            .require("weights")?
-            .require("files")?
-            .object()?
-            .clone();
-        for (name, sha) in res.root.require("state")?.require("files")?.object()? {
-            if actual.insert(name.clone(), sha.clone()).is_some() {
-                return Err(Error::contract("HPO artifact bundles overlap"));
-            }
-        }
+        s.pt_payload(&path, res.root.require("state")?, "resume")?;
+        let mut actual = payload_files(inf.root.require("weights")?, "weights")?;
+        actual.extend(payload_files(res.root.require("state")?, "resume")?);
         actual.insert(
             "inference.json".into(),
             record.require("inference_sha256")?.clone(),
@@ -1522,10 +1407,10 @@ fn artifact(
             "HPO saved full original artifact inventory differs",
         )?;
     } else {
-        for (name, sha) in inf.root.require("weights")?.require("files")?.object()? {
+        for (name, sha) in payload_files(inf.root.require("weights")?, "weights")? {
             eq(
-                sha,
-                &original[name],
+                &sha,
+                &original[&name],
                 "HPO retained inference weights differ from immutable map",
             )?;
         }
@@ -1956,7 +1841,7 @@ fn update_metadata(
             eq(frame.require("action_contract")?, action, "HPO numeric frame action contract mismatch")?;
         }
     }
-    let mut actual = raw.require("data")?.require("files")?.object()?.clone();
+    let mut actual = payload_files(raw.require("data")?, "rollout")?;
     actual.insert(
         "rollout.json".into(),
         value.require("numeric_sha256")?.clone(),
@@ -1976,7 +1861,7 @@ fn update_metadata(
             .collect(),
         false,
     )?;
-    bundle_files(s, &numeric_path, raw.require("data")?)?;
+    s.pt_payload(&numeric_path, raw.require("data")?, "rollout")?;
     let metrics = value.require("metrics")?;
     metrics.closed(
         &[
@@ -2328,7 +2213,7 @@ pub(crate) fn parent(s: &mut Sources, packed: bool) -> Result<Document> {
             "validation_scope",
             json::text("metadata-maps-filehashes-only"),
         ),
-        ("npz_validated", Value::Bool(false)),
+        ("pt_decoded", Value::Bool(false)),
         ("journal6_validated", Value::Bool(false)),
         ("qualified", Value::Bool(false)),
         ("parent_qualification", json::text("not_performed")),
@@ -2394,22 +2279,9 @@ pub(crate) fn verify_derived_artifact(
     let resume = s.json(&path.join("resume.json"))?;
     let inf_sha = s.verified_sha(&path.join("inference.json"))?.to_owned();
     let res_sha = s.verified_sha(&path.join("resume.json"))?.to_owned();
-    let mut files = json::object([]);
-    for bundle in [
-        inference.root.require("weights")?,
-        resume.root.require("state")?,
-    ] {
-        for (name, sha) in bundle.require("files")?.object()? {
-            if files
-                .as_object_mut()
-                .unwrap()
-                .insert(name.clone(), sha.clone())
-                .is_some()
-            {
-                return Err(Error::contract("HPO derived artifact file collision"));
-            }
-        }
-    }
+    let mut payloads = payload_files(inference.root.require("weights")?, "weights")?;
+    payloads.extend(payload_files(resume.root.require("state")?, "resume")?);
+    let mut files = Value::Object(payloads);
     files["inference.json"] = json::text(&inf_sha);
     files["resume.json"] = json::text(&res_sha);
     let links = json::object([
@@ -2880,7 +2752,7 @@ mod tests {
         let summary = parent(&mut original, false).unwrap();
         assert_eq!(summary.root["schema_version"], json::integer(5));
         assert_eq!(summary.root["qualified"], Value::Bool(false));
-        assert_eq!(summary.root["npz_validated"], Value::Bool(false));
+        assert_eq!(summary.root["pt_decoded"], Value::Bool(false));
         assert!(summary.root["generations"].array().unwrap().len() >= 2);
         let steps = summary.root["generations"][1]["optimizer_steps"]
             .integer(1, i32::MAX as i128)

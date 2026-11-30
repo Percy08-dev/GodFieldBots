@@ -10,6 +10,7 @@ from typing import Any
 
 from gf_common.domain import ContractError, Json, digest
 from gf_common.hpo_resident import CACHE_ENTRIES, CACHE_WEIGHT_BYTES
+from gf_models.pt import payload_files
 from gf_models.sharded_arrays import read_json
 from gf_simulator_client.resident_pool import ResidentParticipantPool
 from gf_training.hpo_resident import ResidentPoolCustody
@@ -143,8 +144,8 @@ class ResidentTrainingRuntime:
             manifest = (self.owned_registry.snapshots[receipt.binding['generation']].inference_manifest
                 if self.owned_registry is not None else
                 read_json(Path(options['checkpoint'])/'inference.json', expected_digest=options['expected_manifest_digest']))
-            size = manifest['weights']['decoded_bytes']
-            if digest(manifest['weights']['files']) != receipt.binding['weights_sha256']:
+            size = manifest['weights']['tensor_bytes']
+            if digest(payload_files(manifest['weights'], 'weights')) != receipt.binding['weights_sha256']:
                 raise ContractError('resident actual checkpoint differs from acquired cache reference')
         if identity in entries:
             entries.move_to_end(identity)
@@ -214,7 +215,7 @@ class ResidentTrainingRuntime:
             hpo_binding(self.directory, self.state, record, generation))
         manifest=(self.owned_registry.snapshots[generation].inference_manifest if self.owned_registry is not None else
             read_json(checkpoint_path(self.directory,generation)/'inference.json',expected_digest=record['inference_sha256']))
-        size=manifest['weights']['decoded_bytes']
+        size=manifest['weights']['tensor_bytes']
         self.transition = self.job.ledger.reserve_resident_transition(self.envelope['staging_bytes'], authority=authority,
             target_generation=generation, target_checkpoint_sha256=record['inference_sha256'],
             affected_workers=tuple(owner.lease for owner in affected))
@@ -317,14 +318,14 @@ class ResidentEvaluationRuntime:
                 cap=self.pool.owned_snapshot(options['expected_manifest_digest'])
                 metadata=self.artifacts.journal_metadata(next(label for label,value in self.plan.bindings.items() if value==binding))
                 manifest=metadata['inference_manifest']
-                size,checkpoint=manifest['weights']['decoded_bytes'],options['expected_manifest_digest']
+                size,checkpoint=manifest['weights']['tensor_bytes'],options['expected_manifest_digest']
                 identity=digest({'recipe':'owned-inference-cache-v1','policy_sha256':policy_sha,
                     'inference_sha256':checkpoint,'snapshot_identity':cap.identity})
             else:
                 manifest = read_json(Path(options['checkpoint'])/'inference.json',expected_digest=options['expected_manifest_digest'])
-                size,checkpoint = manifest['weights']['decoded_bytes'],options['expected_manifest_digest']
+                size,checkpoint = manifest['weights']['tensor_bytes'],options['expected_manifest_digest']
                 identity = digest({'policy_sha256':policy_sha,'inference_sha256':checkpoint,
-                    'weights_sha256':digest(manifest['weights']['files'])})
+                    'weights_sha256':digest(payload_files(manifest['weights'], 'weights'))})
         if identity in entries:
             entries.move_to_end(identity)
             return identity

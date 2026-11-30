@@ -9,6 +9,7 @@ import pytest
 from gf_common.domain import ContractError
 from gf_common.group_pack import StorageSettings
 from gf_training.group_pack_resources import StorageBudget
+from tests.neural_pt_support import read_rollout_arrays
 
 
 def budget():
@@ -102,8 +103,7 @@ def test_owned_capture_packs_same_arrays_and_updates_as_strict_numeric_reader(tm
     strict = HpoRollout((record,), learner.model, recipe, actions=ACTIONS, rules=RULES,
         selected_locations=locations)
     strict_manifest=write_hpo_rollout(tmp_path/'strict', strict, selection=selection)
-    from gf_models.sharded_arrays import read_bundle
-    reference_arrays=read_bundle(tmp_path/'strict',strict_manifest['data'])
+    reference_arrays=read_rollout_arrays(tmp_path/'strict',strict_manifest['data'])
     strict = read_hpo_rollout(tmp_path/'strict', sha256(tmp_path/'strict'/'rollout.json'),
         learner.model, recipe, actions=ACTIONS, rules=RULES, expected_selection=selection,
         expected_records=(record,))

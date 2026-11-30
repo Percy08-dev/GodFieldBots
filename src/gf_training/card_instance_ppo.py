@@ -15,6 +15,7 @@ from gf_common.domain import ContractError, Json, digest
 from gf_common.rust_player import require_legacy_player_entry
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
 from gf_models.config import PPOTrainingConfig, SequencePPOTrainingConfig
+from gf_models.pt import payload_files
 from gf_models.structured_binding import ConfiguredNeuralModelV3, input_binding_game_v3
 from gf_models.structured_config import InferenceBindingV2, ModelConfigV3
 from gf_models.structured_runtime import admit_planned_game_training_v3
@@ -277,12 +278,13 @@ class _GameOperations:
     def binding(self, directory: Path, generation: int, config: Any, deadline: float) -> Any:
         scan = _ChainScan(directory=directory, max_owned_bytes=structured_ppo.cap(config), deadline=deadline)
         with scan:
-            state, records = _validate_component_chain(directory, require_complete=False, require_retained=False, scan=scan, _game=True)
+            state, records = _validate_component_chain(directory, require_complete=False, require_retained=False,
+                scan=scan, _game=True, _verify_checkpoint_hashes=False)
             registry = scan.object(directory / 'artifact-registry.json')
             if registry['generations'][str(generation)]['status'] != 'retained':
                 raise ContractError('game policy cannot load a pruned generation')
             inspect_retained_game_artifact_v3(checkpoint_path(directory, generation), expected_inference_digest=records[generation]['inference_sha256'],
-                actions=config.actions, rules=card_instance_rules(), scan=scan)
+                actions=config.actions, rules=card_instance_rules(), scan=scan, _verify_hashes=False)
             result = _binding(directory, state, records[generation], generation)
             scan.finalize()
             return result
@@ -296,7 +298,7 @@ class _GameOperations:
             if source.proof['manifest_sha256'] != expected_manifest_sha256 or source.learner_label != learner_label:
                 raise ContractError('original game Source differs from frozen callback result')
             manifest = source.write_numeric(numeric)
-            files = {'rollout.json': sha256(numeric / 'rollout.json', deadline), **manifest['data']['files']}
+            files = {'rollout.json': sha256(numeric / 'rollout.json', deadline), **payload_files(manifest['data'], 'rollout')}
             rollout = source.read_numeric(numeric, files['rollout.json'])
             rollout.require_learning()
             count = len(rollout)

@@ -160,7 +160,7 @@ def require_hpo_production(state: Json) -> None:
 
 def validate_hpo_parent(directory: Path, *, require_complete: bool = True, max_owned_bytes: int,
                          deadline: float, extra_owned_bytes: int = 0,
-                         _scan: _ChainScan | None = None) -> tuple[Json, list[Json]]:
+                         _scan: _ChainScan | None = None, _verify_checkpoint_hashes: bool | None = None) -> tuple[Json, list[Json]]:
     """Full originals are replayed under the SAME structural scan; no formal authority."""
     from gf_common.preprocessing import preparation_config
     from gf_training.card_instance_source import _open_batch, recheck_game_parent_snapshot
@@ -169,7 +169,8 @@ def validate_hpo_parent(directory: Path, *, require_complete: bool = True, max_o
         scan = _scan or scope.enter_context(_ChainScan(directory=directory,
             max_owned_bytes=max_owned_bytes - extra_owned_bytes, deadline=deadline))
         state, records = validate_hpo_chain(directory, require_complete=require_complete,
-            max_owned_bytes=max_owned_bytes, deadline=deadline, extra_owned_bytes=extra_owned_bytes, scan=scan)
+            max_owned_bytes=max_owned_bytes, deadline=deadline, extra_owned_bytes=extra_owned_bytes, scan=scan,
+            _verify_checkpoint_hashes=_verify_checkpoint_hashes)
         if state['run_variant'] in ('hpo-ppo-owned-v1','hpo-ppo-owned-shared-v1'):
             from gf_training.hpo_owned_restore import audit_owned_samples
             require_hpo_production(state)

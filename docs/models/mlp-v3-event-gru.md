@@ -33,6 +33,8 @@ flowchart LR
 
 ## 設定・互換性・検証
 
+保存形式と旧 run の再現条件は[ニューラルモデルの保存互換性](README.md#ニューラルモデルの保存互換性)を参照してください。
+
 [代表設定](../../configs/models/card-instance-mlp.toml) · [CardInstance 契約と artifact](../adr/0024-card-instance-simulator-v2.md) · [移行・実行の検証](../verification/card-instance-v2-adoption.md)。 保存済み重みのレイアウトは記録済みの入力契約に従う。 [共通ネットワーク実装](../../src/gf_models/structured_network.py)。
 
 ## 代表実行の図

@@ -1040,118 +1040,50 @@ fn model_context(
     Ok(shapes)
 }
 
-fn bundle<'a>(value: &'a Value) -> Result<BTreeMap<String, &'a Value>> {
-    value.closed(
-        &[
-            "schema_version",
-            "prefix",
-            "shards",
-            "files",
-            "tensor_count",
-            "decoded_bytes",
-        ],
-        &[],
-    )?;
-    n(value, "schema_version", 1, 1)?;
-    let prefix = text(value, "prefix")?;
-    if prefix.is_empty()
-        || !prefix.as_bytes()[0].is_ascii_lowercase()
-        || !prefix
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-    {
-        return Err(Error::contract("structured shard prefix invalid"));
-    }
-    let shards = value.require("shards")?.array()?;
-    if shards.is_empty() || shards.len() > 65536 {
-        return Err(Error::contract("structured shard count bound"));
-    }
-    let files = value.require("files")?.object()?;
-    let mut names = Vec::new();
-    let mut tensors = BTreeMap::new();
-    let mut total = 0;
-    for (index, shard) in shards.iter().enumerate() {
-        shard.closed(&["file", "metadata"], &[])?;
-        let name = format!("{prefix}-{index:06}.npz");
-        if text(shard, "file")? != name {
-            return Err(Error::contract("structured shard order/path mismatch"));
-        }
-        let meta = shard.require("metadata")?;
-        meta.closed(&["sha256", "arrays"], &[])?;
-        checksum(meta.require("sha256")?)?;
-        if files.get(&name) != Some(meta.require("sha256")?) {
-            return Err(Error::contract("structured shard hash binding"));
-        }
-        names.push(name.clone());
-        names.push(name.replace(".npz", ".json"));
-        let arrays = meta.require("arrays")?.object()?;
-        if arrays.is_empty() {
-            return Err(Error::contract("empty shard"));
-        }
-        let mut bytes = 0;
-        for (key, desc) in arrays {
-            if key.is_empty()
-                || !key
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-                || tensors.contains_key(key)
-            {
-                return Err(Error::contract("invalid/duplicate named tensor"));
-            }
-            desc.closed(&["dtype", "shape", "bytes"], &[])?;
-            let unit = match text(desc, "dtype")? {
-                "float32" => 4,
-                "int64" => 8,
-                "uint8" => 1,
-                _ => return Err(Error::contract("unsupported typed dtype")),
-            };
-            let shape = desc.require("shape")?.array()?;
-            if shape.len() > 8 {
-                return Err(Error::contract("tensor dimensions bound"));
-            }
-            let dimensions = shape
-                .iter()
-                .map(|dim| dim.integer(0, 64i128 << 20))
-                .collect::<Result<Vec<_>>>()?;
-            let mut size = if dimensions.contains(&0) {
-                0i128
-            } else {
-                1i128
-            };
-            if size != 0 {
-                for dim in dimensions {
-                    size = size
-                        .checked_mul(dim)
-                        .ok_or_else(|| Error::resource("tensor product overflow"))?;
-                }
-            }
-            size = size
-                .checked_mul(unit)
-                .ok_or_else(|| Error::resource("tensor product overflow"))?;
-            if n(desc, "bytes", 0, 64i128 << 20)? != size {
-                return Err(Error::contract("typed tensor byte mismatch"));
-            }
-            bytes += size;
-            if bytes > 64i128 << 20 {
-                return Err(Error::resource("decoded shard exceeds64MiB"));
-            }
-            tensors.insert(key.clone(), desc);
-        }
-        total += bytes;
-    }
-    if total != n(value, "decoded_bytes", 0, 12i128 << 30)?
-        || tensors.len() as i128 != n(value, "tensor_count", 1, 1_000_000)?
-        || files.len() != names.len()
-        || names.iter().any(|name| !files.contains_key(name))
-    {
-        return Err(Error::contract("typed bundle totals/filemap mismatch"));
-    }
-    for (name, sha) in files {
-        basename(name)?;
-        checksum(sha)?;
-    }
-    Ok(tensors)
+#[cfg(test)]
+#[test]
+fn neural_pt_descriptor_names_are_closed() {
+    let descriptor = json::object([
+        ("format", json::text("torch-weights-only-v1")),
+        ("file", json::text("weights.pt")),
+        ("size", json::integer(2048)),
+        ("tensor_bytes", json::integer(8)),
+        ("sha256", json::text(&"a".repeat(64))),
+    ]);
+    let files = payload_files(&descriptor, "weights").unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files.contains_key("weights.pt"));
+    assert!(payload_files(&descriptor, "resume").is_err());
+    let mut wrong = descriptor;
+    wrong["size"] = json::integer(7);
+    assert!(payload_files(&wrong, "weights").is_err());
 }
+
+pub(crate) fn pt_metadata(value: &Value, prefix: &str) -> Result<usize> {
+    if value.get("format").and_then(|format| format.string().ok()) != Some("torch-weights-only-v1") {
+        return Err(Error::contract("unsupported neural persistence; use the original run revision for NPZ artifacts"));
+    }
+    value.closed(&["format", "file", "size", "tensor_bytes", "sha256"], &[])?;
+    is(value, "file", &format!("{prefix}.pt"))?;
+    checksum(value.require("sha256")?)?;
+    let tensor_bytes = n(value, "tensor_bytes", 0, 12i128 << 30)?;
+    n(value, "size", tensor_bytes + 1, tensor_bytes + (64i128 << 20))?;
+    Ok(tensor_bytes as usize)
+}
+
+pub(crate) fn payload_files(value: &Value, prefix: &str) -> Result<json::Map<String, Value>> {
+    pt_metadata(value, prefix)?;
+    Ok([(format!("{prefix}.pt"), value.require("sha256")?.clone())].into_iter().collect())
+}
+
+fn weights_bytes(value: &Value, shapes: &BTreeMap<String, Vec<i128>>) -> Result<()> {
+    let expected = shapes.values().map(|shape| shape.iter().product::<i128>() * 4).sum::<i128>();
+    if pt_metadata(value, "weights")? as i128 != expected {
+        return Err(Error::contract("neural weight storage differs from model"));
+    }
+    Ok(())
+}
+
 fn semantic(value: &Value, model: &Value, budget: &Arc<Budget>, control: &Control) -> Result<()> {
     for (key, expected) in [
         ("input_recipe", INPUT),
@@ -1402,22 +1334,7 @@ fn artifact(
     {
         return Err(Error::contract("artifact architecture/action mismatch"));
     }
-    let weights = bundle(inf.require("weights")?)?;
-    is(inf.require("weights")?, "prefix", "weights")?;
-    if weights.len() != shapes.len() {
-        return Err(Error::contract("named parameter descriptor count"));
-    }
-    for (name, dims) in shapes {
-        let desc = weights
-            .get(name)
-            .ok_or_else(|| Error::contract("named parameter missing"))?;
-        is(desc, "dtype", "float32")?;
-        eq(
-            desc.require("shape")?,
-            &Value::Array(dims.iter().map(|d| json::integer(*d)).collect()),
-            "named parameter shape mismatch",
-        )?;
-    }
+    weights_bytes(inf.require("weights")?, shapes)?;
     receipt.closed(
         &[
             "status",
@@ -1464,9 +1381,7 @@ fn artifact(
             "producer",
             "optimizer_steps",
             "optimizer_recipe",
-            "parameter_states",
             "cuda_rng_count",
-            "shuffle_rng",
             "state",
         ];
         keys.extend(format.semantics());
@@ -1581,62 +1496,10 @@ fn artifact(
         if count != expected {
             return Err(Error::contract("resume CUDA RNG count mismatch"));
         }
-        pcg(r.require("shuffle_rng")?)?;
-        is(r.require("state")?, "prefix", "resume")?;
-        let descriptors = bundle(r.require("state")?)?;
-        let states = r.require("parameter_states")?.object()?;
-        if states.len() != shapes.len() {
-            return Err(Error::contract("Adam named ownership mismatch"));
-        }
-        let mut expected: BTreeMap<String, (&str, Option<Vec<i128>>)> = BTreeMap::new();
-        expected.insert("rng.torch_cpu".into(), ("uint8", None));
-        for i in 0..count {
-            expected.insert(format!("rng.torch_cuda.{i}"), ("uint8", None));
-        }
-        for (name, shape) in shapes {
-            let entry = states
-                .get(name)
-                .ok_or_else(|| Error::contract("Adam parameter missing"))?;
-            entry.closed(&["present"], &[])?;
-            if entry.require("present")?.boolean()? {
-                expected.insert(format!("adam.{name}.step"), ("int64", Some(vec![])));
-                for part in ["exp_avg", "exp_avg_sq"] {
-                    expected.insert(
-                        format!("adam.{name}.{part}"),
-                        ("float32", Some(shape.clone())),
-                    );
-                }
-            }
-        }
-        if descriptors.len() != expected.len() {
-            return Err(Error::contract("Adam/RNG tensor set mismatch"));
-        }
-        for (name, (dtype, shape)) in expected {
-            let desc = descriptors
-                .get(&name)
-                .ok_or_else(|| Error::contract("Adam/RNG descriptor missing"))?;
-            is(desc, "dtype", dtype)?;
-            if let Some(shape) = shape {
-                eq(
-                    desc.require("shape")?,
-                    &Value::Array(shape.into_iter().map(json::integer).collect()),
-                    "Adam tensor shape mismatch",
-                )?;
-            } else {
-                let shape = desc.require("shape")?.array()?;
-                if shape.len() != 1 || shape[0].integer(1, 64i128 << 20)? == 0 {
-                    return Err(Error::contract("RNG vector shape"));
-                }
-            }
-        }
-        let mut actual = json::Map::new();
-        for bundle_key in [inf.require("weights")?, r.require("state")?] {
-            for (name, sha) in bundle_key.require("files")?.object()? {
-                if actual.insert(name.clone(), sha.clone()).is_some() {
-                    return Err(Error::contract("mixed artifact bundle ownership"));
-                }
-            }
-        }
+        let mut actual = payload_files(inf.require("weights")?, "weights")?;
+        actual.extend(payload_files(r.require("state")?, "resume")?);
+        s.pt_payload(path, inf.require("weights")?, "weights")?;
+        s.pt_payload(path, r.require("state")?, "resume")?;
         actual.insert(
             "inference.json".into(),
             record.require("inference_sha256")?.clone(),
@@ -1650,18 +1513,6 @@ fn artifact(
             files,
             "exact full artifact map mismatch",
         )?;
-        for b in [inf.require("weights")?, r.require("state")?] {
-            for shard in b.require("shards")?.array()? {
-                let name = text(shard, "file")?.replace(".npz", ".json");
-                let side =
-                    s.checked_json(&path.join(&name), b.require("files")?.require(&name)?)?;
-                eq(
-                    &side.root,
-                    shard.require("metadata")?,
-                    "inline shard sidecar mismatch",
-                )?;
-            }
-        }
         s.file_map(path, files, true)?;
         s.inventory(path, files.object()?.keys().cloned().collect(), false)?;
     } else {
@@ -1695,27 +1546,10 @@ fn artifact(
             &Value::Object(deleted),
             "prune receipt exact map",
         )?;
-        for (name, sha) in inf.require("weights")?.require("files")?.object()? {
-            eq(
-                files.require(name)?,
-                sha,
-                "pruned original weights map mismatch",
-            )?;
+        for (name, sha) in payload_files(inf.require("weights")?, "weights")? {
+            eq(files.require(&name)?, &sha, "pruned original weights map mismatch")?;
         }
-        let required = 2 + inf.require("weights")?.require("files")?.object()?.len();
-        let rest = files
-            .object()?
-            .len()
-            .checked_sub(required)
-            .ok_or_else(|| Error::contract("pruned map missing"))?;
-        if rest == 0 || rest % 2 != 0 {
-            return Err(Error::contract("pruned resume shard pairs missing"));
-        }
-        for i in 0..rest / 2 {
-            for ext in ["npz", "json"] {
-                checksum(files.require(&format!("resume-{i:06}.{ext}"))?)?;
-            }
-        }
+        files.closed(&["inference.json", "resume.json", "weights.pt", "resume.pt"], &[])?;
         s.inventory(path, vec!["inference.json".into()], false)?;
     }
     clone_fields(inf, &format.semantics(), &control)
@@ -2057,28 +1891,15 @@ fn update_metadata(
     )?;
     checksum(proof.require("source_set_sha256")?)?;
     n(proof, "accepted_decisions", count, u64::MAX as i128)?;
-    bundle(r.require("data")?)?;
-    let mut files = r.require("data")?.require("files")?.object()?.clone();
+    let mut files = payload_files(r.require("data")?, "rollout")?;
     files.insert("rollout.json".into(), u.require("numeric_sha256")?.clone());
     eq(
         u.require("numeric_files")?,
         &Value::Object(files.clone()),
         "numeric exact file map mismatch",
     )?;
-    s.file_map(&numeric, u.require("numeric_files")?, true)?;
+    s.pt_payload(&numeric, r.require("data")?, "rollout")?;
     s.inventory(&numeric, files.keys().cloned().collect(), false)?;
-    for shard in r.require("data")?.require("shards")?.array()? {
-        let name = text(shard, "file")?.replace(".npz", ".json");
-        let side = s.checked_json(
-            &numeric.join(&name),
-            r.require("data")?.require("files")?.require(&name)?,
-        )?;
-        eq(
-            &side.root,
-            shard.require("metadata")?,
-            "numeric shard sidecar mismatch",
-        )?;
-    }
     finite(u, "collection_seconds")?;
     finite(u, "update_seconds")?;
     Ok(count)
@@ -2743,7 +2564,7 @@ fn parent_context(s: &mut Sources, format: SourceFormat) -> Result<Document> {
             "validation_scope",
             json::text("metadata-maps-filehashes-only"),
         ),
-        ("npz_validated", Value::Bool(false)),
+        ("pt_decoded", Value::Bool(false)),
         (
             if format.corrected() {
                 "journal6_validated"
@@ -3348,23 +3169,7 @@ pub(crate) fn inference4(
         "action_config_hash",
         &digest(actions, budget, control)?,
     )?;
-    let descriptors = bundle(value.require("weights")?)?;
-    is(value.require("weights")?, "prefix", "weights")?;
-    if descriptors.len() != shapes.len() {
-        return Err(Error::contract("inference4 named weight count mismatch"));
-    }
-    for (name, shape) in shapes {
-        let descriptor = descriptors
-            .get(&name)
-            .ok_or_else(|| Error::contract("inference4 named weight missing"))?;
-        is(descriptor, "dtype", "float32")?;
-        eq(
-            descriptor.require("shape")?,
-            &json::array(shape.into_iter().map(json::integer)),
-            "inference4 weight shape mismatch",
-        )?;
-    }
-    Ok(())
+    weights_bytes(value.require("weights")?, &shapes)
 }
 /// Pure safe-options validation and exact label. Resources/runtime are bound in
 /// the label but no current machine, artifact path or CUDA process is queried.
@@ -3883,11 +3688,8 @@ fn neural_metadata_context(
         budget,
         control,
     )?;
-    let mut expected = manifest
-        .require("weights")?
-        .require("files")?
-        .object()?
-        .clone();
+    let weights = manifest.require("weights")?;
+    let mut expected = payload_files(weights, "weights")?;
     expected.insert(
         "inference.json".into(),
         json::copy(options.require("expected_manifest_digest")?, control)?,
@@ -3909,6 +3711,9 @@ fn neural_metadata_context(
         let identity = file.require("identity")?.array()?;
         if identity.len() != 5 {
             return Err(Error::contract("neural stat identity shape"));
+        }
+        if name == "weights.pt" && &identity[2] != weights.require("size")? {
+            return Err(Error::contract("neural weight file size differs from its original"));
         }
         for number in identity {
             number.integer(0, i128::MAX)?;
@@ -4019,9 +3824,6 @@ pub(crate) fn binding3_value(value: &Value, c: &Control) -> Result<Value> {
 pub(crate) fn semantic3_declaration(value: &Value, c: &Control) -> Result<Value> {
     clone_fields(value, &SourceFormat::Corrected.semantics(), c)
 }
-pub(crate) fn bundle_metadata(value: &Value) -> Result<BTreeMap<String, &Value>> {
-    bundle(value)
-}
 pub(crate) fn corrected_game_binding(
     profile: crate::structured_journal::card_instance::WireProfile,
     c: &Control,
@@ -4059,22 +3861,9 @@ pub(crate) fn verify_derived_artifact3(
     let resume = s.json(&path.join("resume.json"))?;
     let inf_sha = s.verified_sha(&path.join("inference.json"))?.to_owned();
     let res_sha = s.verified_sha(&path.join("resume.json"))?.to_owned();
-    let mut files = json::object([]);
-    for bundle in [
-        inference.root.require("weights")?,
-        resume.root.require("state")?,
-    ] {
-        for (name, sha) in bundle.require("files")?.object()? {
-            if files
-                .as_object_mut()
-                .unwrap()
-                .insert(name.clone(), json::copy(sha, &c)?)
-                .is_some()
-            {
-                return Err(Error::contract("derived artifact file collision"));
-            }
-        }
-    }
+    let mut payloads = payload_files(inference.root.require("weights")?, "weights")?;
+    payloads.extend(payload_files(resume.root.require("state")?, "resume")?);
+    let mut files = Value::Object(payloads);
     files["inference.json"] = json::text(&inf_sha);
     files["resume.json"] = json::text(&res_sha);
     let record = json::object([

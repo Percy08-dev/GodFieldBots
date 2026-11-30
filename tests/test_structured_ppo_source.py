@@ -30,6 +30,7 @@ from gf_training.structured_rollout import (
     read_rollout,
     write_rollout,
 )
+from tests.neural_pt_support import read_rollout_arrays, write_rollout_arrays
 from tests.structured_source_support import collection_fixture
 
 SETTINGS = PreparationConfig(reader='structured-v1', memory_budget_mib=512)
@@ -164,7 +165,7 @@ def test_historical_recorded_runtime_has_no_current_queries_and_active_remains_s
 def test_original_snapshot_is_not_rebased_after_decode_or_publication(tmp_path, make_input, monkeypatch, mutation):
     import gf_training.structured_rollout as module
     values = fixture(tmp_path, make_input)
-    original_read = module.read_bundle
+    original_read = module.read_pt
     with pytest.raises(ContractError, match='original source|inventory|size/type mismatch'), source(values) as original:
         original.write_numeric(tmp_path / 'numeric')
         if mutation == 'during_decode':
@@ -172,7 +173,7 @@ def test_original_snapshot_is_not_rebased_after_decode_or_publication(tmp_path, 
                 arrays = original_read(*args, **kwargs)
                 (values[0].output / 'report.json').write_text('changed')
                 return arrays
-            monkeypatch.setattr(module, 'read_bundle', late)
+            monkeypatch.setattr(module, 'read_pt', late)
             original.read_numeric(tmp_path / 'numeric', sha256(tmp_path / 'numeric/rollout.json'))
         elif mutation == 'after_publication':
             (values[0].output / 'report.json').write_text('changed')
@@ -203,17 +204,16 @@ def test_original_collection_must_match_bounded_frozen_plan(tmp_path, make_input
 
 def test_joint_source_decode_reservation_rejects_before_array_allocation(tmp_path, make_input, monkeypatch):
     import gf_training.structured_rollout as module
-    from gf_models.sharded_arrays import inspect_bundle
     from gf_training.structured_rollout import _read_recorded_rollout
     values = fixture(tmp_path, make_input)
     with source(values) as original:
         manifest = original.write_numeric(tmp_path / 'numeric')
-        descriptors = inspect_bundle(tmp_path / 'numeric', manifest['data'])
-        required = module._read_reservation(manifest, descriptors)
+        arrays = read_rollout_arrays(tmp_path/'numeric', manifest['data'])
+        required = module._read_reservation(manifest, arrays)
         extra = original._snapshot.resident_bytes
         def forbidden(*args, **kwargs):
-            raise AssertionError('decoded arrays allocated before joint admission')
-        monkeypatch.setattr(module, 'read_bundle', forbidden)
+            raise AssertionError('model frame allocated before joint admission')
+        monkeypatch.setattr(module, 'DecisionFrame', forbidden)
         with pytest.raises(ContractError, match='joint.*reservation'):
             _read_recorded_rollout(tmp_path / 'numeric', sha256(tmp_path / 'numeric/rollout.json'), values[2],
                 action_contract=values[1].action_contract, declaration=values[-1], expected_records=original.records,
@@ -221,13 +221,12 @@ def test_joint_source_decode_reservation_rejects_before_array_allocation(tmp_pat
 
 
 def test_raw_source_match_does_not_authorize_changed_stored_tokens(tmp_path, make_input):
-    from gf_models.sharded_arrays import read_bundle, write_bundle
     values = fixture(tmp_path, make_input)
     with source(values) as original:
         manifest = original.write_numeric(tmp_path / 'numeric')
-        arrays = {name: value.copy() for name, value in read_bundle(tmp_path / 'numeric', manifest['data']).items()}
+        arrays = {name: value.copy() for name, value in read_rollout_arrays(tmp_path / 'numeric', manifest['data']).items()}
         arrays['e.0.f.0.state_numerics'][0] += 1
-        changed = {**manifest, 'data': write_bundle(tmp_path / 'different', 'rollout', arrays)}
+        changed = {**manifest, 'data': write_rollout_arrays(tmp_path/'different', arrays)}
         atomic_json(tmp_path / 'different/rollout.json', changed)
         with pytest.raises(ContractError, match='stored tokens differ'):
             original.read_numeric(tmp_path / 'different', sha256(tmp_path / 'different/rollout.json'))
@@ -246,23 +245,21 @@ def test_shared_source_budget_deduction_requires_actual_object_identity(tmp_path
         assert copied_extra >= exact_extra + distinct_containers
 
 
-def test_historical_correspondence_in_process_without_torch_or_current_metadata(tmp_path, make_input):
+def test_recorded_correspondence_only_imports_torch_at_pt_decode(tmp_path, make_input):
     values = fixture(tmp_path, make_input)
     with source(values) as original:
         original.write_numeric(tmp_path / 'numeric')
     declaration = tmp_path / 'declaration.json'
     atomic_json(declaration, values[-1])
     code = '''
-import importlib.abc, importlib.metadata, json, sys, time
+import json, sys, time
 from pathlib import Path
-class NoTorch(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == 'torch' or fullname.startswith('torch.'):
-            raise AssertionError('Torch import forbidden')
-sys.meta_path.insert(0, NoTorch())
+from gf_models import structured_artifacts, torch_runtime
 def forbidden(*args, **kwargs):
-    raise AssertionError('current installed metadata forbidden')
-importlib.metadata.version = forbidden
+    raise AssertionError('current installed runtime metadata forbidden')
+structured_artifacts.runtime_metadata = forbidden
+structured_artifacts.producer_identity = forbidden
+torch_runtime.hardware = forbidden
 from gf_common.domain import EpisodeGroup, EpisodeSpec, RuntimePolicyBinding
 from gf_common.structured import action_config_v2
 from gf_common.preprocessing import PreparationConfig
@@ -280,44 +277,36 @@ groups = tuple(EpisodeGroup(group['seed'], tuple(EpisodeSpec(item['episode_id'],
 plan = CollectionPlan(groups, bindings, directory, manifest['ppo'], time.monotonic()+60, time.monotonic()+65)
 with component_batch_source(plan, actions=actions, model=model, learner_label=label, inference_digest='a'*64,
     declaration=json.loads(declaration_path.read_text()), settings=PreparationConfig(reader='structured-v1', memory_budget_mib=512), deadline=plan.execution_deadline) as source:
+    assert 'torch' not in sys.modules
     assert len(source.read_numeric(numeric, sha256(numeric/'rollout.json'))) == 16
-assert 'torch' not in sys.modules
+assert 'torch' in sys.modules
 '''
     result = subprocess.run([sys.executable, '-c', code, str(values[0].output), str(tmp_path / 'numeric'), str(declaration)],
         capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
 
 
-def test_encoded_npz_scratch_is_admitted_before_any_archive_open(tmp_path, make_input, monkeypatch):
+def test_encoded_pt_metadata_is_admitted_before_archive_open(tmp_path, make_input, monkeypatch):
     import zipfile
 
     import gf_training.structured_rollout as module
-    from gf_models.sharded_arrays import validate_bundle_metadata
     values = fixture(tmp_path, make_input)
     with source(values) as original:
-        manifest = original.write_numeric(tmp_path / 'numeric')
-        shard = manifest['data']['shards'][0]
-        path = tmp_path / 'numeric' / shard['file']
+        manifest = original.write_numeric(tmp_path/'numeric')
+        data = manifest['data']
+        path = tmp_path/'numeric'/data['file']
         path.write_bytes(b'padded-prefix' * 100000 + path.read_bytes())
-        shard['metadata']['sha256'] = sha256(path)
-        sidecar = path.with_suffix('.json')
-        atomic_json(sidecar, shard['metadata'])
-        manifest['data']['files'][path.name] = shard['metadata']['sha256']
-        manifest['data']['files'][sidecar.name] = sha256(sidecar)
-        atomic_json(tmp_path / 'numeric/rollout.json', manifest)
-        # This is a valid concatenated ZIP with tiny decoded tensors.
-        assert len(original.read_numeric(path.parent, sha256(path.parent / 'rollout.json'))) == 16
-        descriptors = validate_bundle_metadata(manifest['data'])
-        base = module._read_reservation(manifest, descriptors) + 512 * len(manifest['data']['files'])
-        encoded = 32 * max((path.parent / item['file']).stat().st_size for item in manifest['data']['shards'])
+        data.update(size=path.stat().st_size, sha256=sha256(path))
+        atomic_json(path.parent/'rollout.json', manifest)
+        initial = data['tensor_bytes'] + 8 * (data['size'] - data['tensor_bytes']) + 32 * module.json_bytes(manifest)
         extra = original._snapshot.resident_bytes
         def forbidden(*args, **kwargs):
-            raise AssertionError('archive opened before encoded scratch admission')
+            pytest.fail('archive opened before encoded metadata admission')
         monkeypatch.setattr(zipfile, 'ZipFile', forbidden)
-        with pytest.raises(ContractError, match='encoded archive.*reservation'):
-            module._read_recorded_rollout(path.parent, sha256(path.parent / 'rollout.json'), values[2],
+        with pytest.raises(ContractError, match='PT decode reservation'):
+            module._read_recorded_rollout(path.parent, sha256(path.parent/'rollout.json'), values[2],
                 action_contract=values[1].action_contract, declaration=values[-1], expected_records=original.records,
-                max_owned_bytes=extra + base + encoded - 1, extra_owned_bytes=extra, check=lambda: None, reserve=lambda _: None)
+                max_owned_bytes=extra + initial - 1, extra_owned_bytes=extra, check=lambda: None, reserve=lambda _: None)
 
 
 def test_archive_uses_admitted_fd_and_rejects_path_replacement_without_rebasing(tmp_path, make_input, monkeypatch):
@@ -326,7 +315,7 @@ def test_archive_uses_admitted_fd_and_rejects_path_replacement_without_rebasing(
     values = fixture(tmp_path, make_input)
     with source(values) as original:
         manifest = original.write_numeric(tmp_path / 'numeric')
-        name = manifest['data']['shards'][0]['file']
+        name = manifest['data']['file']
         path = tmp_path / 'numeric' / name
         original_archive = zipfile.ZipFile
         seen = []
@@ -340,7 +329,7 @@ def test_archive_uses_admitted_fd_and_rejects_path_replacement_without_rebasing(
                 assert path.stat().st_ino != seen[0]
             return original_archive(held, *args, **kwargs)
         monkeypatch.setattr(zipfile, 'ZipFile', archive)
-        with pytest.raises(ContractError, match='original admitted snapshot'):
+        with pytest.raises(ContractError, match='changed during acquisition'):
             original.read_numeric(path.parent, sha256(path.parent / 'rollout.json'))
         assert seen and path.read_bytes() == b'foreign replacement survives'
 
@@ -391,22 +380,15 @@ def test_writer_callback_subtracts_shared_rollout_owners_at_exact_joint_cap(tmp_
         assert called == [1]
 
 
-@pytest.mark.parametrize('file_kind', ['sidecar', 'manifest'])
-def test_actual_padded_json_bytes_pre_admitted_before_parse_and_valid_with_adequate_cap(tmp_path, make_input, monkeypatch, file_kind):
+def test_actual_padded_json_bytes_pre_admitted_before_parse_and_valid_with_adequate_cap(tmp_path, make_input, monkeypatch):
     import gf_models.sharded_arrays as shards
     import gf_training.structured_rollout as module
     values = fixture(tmp_path, make_input)
     settings = replace(SETTINGS, memory_budget_mib=1024)
     with source(values, settings=settings) as original:
-        manifest = original.write_numeric(tmp_path / 'numeric')
-        if file_kind == 'sidecar':
-            path = tmp_path / 'numeric' / manifest['data']['shards'][0]['file'].replace('.npz', '.json')
-            path.write_bytes(b' ' * 20_998_719 + path.read_bytes())
-            manifest['data']['files'][path.name] = sha256(path)
-            atomic_json(tmp_path / 'numeric/rollout.json', manifest)
-        else:
-            path = tmp_path / 'numeric/rollout.json'
-            path.write_bytes(b' ' * 20_998_719 + path.read_bytes())
+        original.write_numeric(tmp_path / 'numeric')
+        path = tmp_path/'numeric/rollout.json'
+        path.write_bytes(b' ' * 20_998_719 + path.read_bytes())
         numeric_digest = sha256(tmp_path / 'numeric/rollout.json')
         assert len(original.read_numeric(tmp_path / 'numeric', numeric_digest)) == 16
         loads, seen = shards.json.loads, []

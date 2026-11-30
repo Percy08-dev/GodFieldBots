@@ -200,9 +200,9 @@ def test_update5_rehashed_semantic_tampering_rejects(tmp_path, mutation):
         if mutation == "pool_duplicate": record["parent_controls"]["snapshot_pool"] = [0, 1, 1]
         else: record["collected_decisions"] += 1
         atomic_json(generation_path, record)
-    elif mutation == "foreign_numeric": (numeric_path.parent / "foreign.npz").write_bytes(b"foreign")
+    elif mutation == "foreign_numeric": (numeric_path.parent / "foreign.pt").write_bytes(b"foreign")
     else:
-        name = next(name for name in numeric["data"]["files"] if name.endswith(".npz"))
+        name = numeric["data"]["file"]
         (numeric_path.parent / name).write_bytes(b"corrupt")
     atomic_json(path, update)
     atomic_json(numeric_path, numeric)

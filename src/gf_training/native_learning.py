@@ -181,7 +181,7 @@ class RolloutChunk:
 
 
 class BulkRollout(Sequence['RolloutDecision']):
-    """Chunked numeric rollout compatible with the existing bounded shard writer."""
+    """Chunked numeric rollout with exact decision and episode traversal."""
     def __init__(self, chunks: tuple[RolloutChunk, ...], advantage: Array) -> None:
         self.chunks = chunks
         self.advantage = advantage
@@ -189,6 +189,11 @@ class BulkRollout(Sequence['RolloutDecision']):
         for chunk in chunks:
             offsets.append(offsets[-1] + len(chunk.selected))
         self._offsets = tuple(offsets)
+
+    @property
+    def episode_offsets(self) -> tuple[int, ...]:
+        return (0,) + tuple(start + int(local) for start, chunk in zip(self._offsets[:-1], self.chunks, strict=True)
+            for local in chunk.episode_offsets[1:])
 
     def __len__(self) -> int:
         return self._offsets[-1]

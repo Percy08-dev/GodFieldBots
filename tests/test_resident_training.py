@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from gf_common.domain import ContractError, digest
+from gf_models.pt import payload_files
 from tests.test_hpo_resident_custody import global_root as global_root  # noqa: PLC0414
 
 
@@ -139,7 +140,7 @@ def run_actual_source_case(global_root,tmp_path,monkeypatch,*,packed,failed_post
                     with game_batch_source(plan,job.ledger,max_owned_bytes=1024**3,deadline=deadline) as source:
                         numeric=root/'numeric'/plan.linkage['batch_id']
                         manifest=source.write_numeric(numeric)
-                        files={'rollout.json':sha256(numeric/'rollout.json'),**manifest['data']['files']}
+                        files={'rollout.json':sha256(numeric/'rollout.json'),**payload_files(manifest['data'], 'rollout')}
                         assert source.proof['logical_retirement']==authority.evidence
                         handle=source.issue(numeric,files)
                         assert handle.resident_authority is authority

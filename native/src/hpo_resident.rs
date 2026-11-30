@@ -248,15 +248,9 @@ fn binding(
         "generation_sha256",
         s.verified_sha(&s.root.join(format!("generations/{number:06}.json")))?,
     )?;
-    let mut weights = json::object([]);
-    for (name, sha) in record.require("artifact_files")?.object()? {
-        if name.starts_with("weights-") {
-            weights
-                .as_object_mut()
-                .unwrap()
-                .insert(name.clone(), sha.clone());
-        }
-    }
+    let weight_digest = record.require("artifact_files")?.require("weights.pt")?;
+    checksum(weight_digest)?;
+    let weights = json::object([("weights.pt", weight_digest.clone())]);
     let execution = state.require("execution")?.require("inference")?;
     let actions = state.require("effective_config")?.require("actions")?;
     let mut safe = json::object([

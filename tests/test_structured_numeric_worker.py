@@ -14,7 +14,7 @@ import pytest
 
 from gf_common.domain import ContractError, canonical
 from gf_models.arrays import sha256
-from gf_models.sharded_arrays import read_bundle, read_json
+from gf_models.sharded_arrays import read_json
 from gf_models.structured_binding import model_defaults_v2
 from gf_models.structured_config import InferenceBindingV2, resource_estimate
 from gf_models.structured_runtime import (
@@ -27,6 +27,7 @@ from gf_training.collection import training_groups, validation_groups
 from gf_training.structured_learning_process import StructuredLearningProcess
 from gf_training.structured_numeric_worker import validate_reply
 from gf_training.structured_rollout import write_rollout
+from tests.neural_pt_support import snapshot_tensors
 from tests.test_structured_learning import learner_for, rollout_for
 
 
@@ -40,13 +41,17 @@ def process_for(tmp_path, learner, ledger, *, visibility=None):
 def assert_artifacts_equal(left, right):
     for manifest_name, bundle_name in (('inference.json', 'weights'), ('resume.json', 'state')):
         a, b = read_json(left / manifest_name), read_json(right / manifest_name)
-        arrays_a, arrays_b = read_bundle(left, a[bundle_name]), read_bundle(right, b[bundle_name])
+        arrays_a, arrays_b = snapshot_tensors(left, a[bundle_name]), snapshot_tensors(right, b[bundle_name])
         assert arrays_a.keys() == arrays_b.keys()
         for name in arrays_a:
             np.testing.assert_array_equal(arrays_a[name], arrays_b[name], err_msg=name)
         if manifest_name == 'resume.json':
-            for name in ('parameter_states', 'shuffle_rng', 'optimizer_steps', 'cuda_rng_count'):
+            from gf_models.pt import read_pt
+            for name in ('optimizer_steps', 'cuda_rng_count'):
                 assert canonical(a[name]) == canonical(b[name])
+            resume_a, resume_b = read_pt(left, 'resume', a['state']), read_pt(right, 'resume', b['state'])
+            for name in ('parameter_names', 'shuffle_rng'):
+                assert canonical(resume_a[name]) == canonical(resume_b[name])
 
 
 @pytest.mark.parametrize('kind', ['mlp', 'gru', 'transformer'])
@@ -161,8 +166,8 @@ def test_acknowledgement_closed_and_strict(tmp_path, mutation):
     reply = {'protocol_version': 3, 'command': 'initialize', 'identity': child.identity,
         'artifact': {'inference_digest': 'a' * 64, 'resume_digest': 'b' * 64, 'optimizer_steps': 0,
             'files': {'inference.json': 'a' * 64, 'resume.json': 'b' * 64,
-                'weights-000000.npz': 'c' * 64, 'weights-000000.json': 'd' * 64,
-                'resume-000000.npz': 'e' * 64, 'resume-000000.json': 'f' * 64}},
+                'weights.pt': 'c' * 64,
+                'resume.pt': 'e' * 64}},
         'hardware': {'device': 'cpu', 'name': 'cpu', 'cuda_runtime': None, 'device_count': 0,
                      'cuda_driver_api_version': None, 'exact_driver_build': 'unverified'},
         'timings': {'elapsed_seconds': 0., 'initialize_seconds': 0., 'save_seconds': 0., 'peak_cpu_memory_bytes': 1}}
@@ -175,7 +180,7 @@ def test_acknowledgement_closed_and_strict(tmp_path, mutation):
     elif mutation == 'checksum':
         bad['artifact']['inference_digest'] = None
     elif mutation == 'files':
-        del bad['artifact']['files']['resume-000000.json']
+        del bad['artifact']['files']['resume.pt']
     elif mutation == 'counter':
         bad['artifact']['optimizer_steps'] = True
     elif mutation == 'hardware':

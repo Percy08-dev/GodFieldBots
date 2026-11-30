@@ -3,6 +3,7 @@ import asyncio
 
 import pytest
 
+from tests.neural_pt_support import snapshot_tensors
 from tests.test_hpo_gpu_lease import admit
 from tests.test_hpo_resident_custody import global_root as global_root  # noqa: PLC0414 - fixture export
 from tests.test_resident_episode import ACTIONS
@@ -148,7 +149,7 @@ def test_fresh_resident_all_model4_fixed_input_selection_logprob_value_A_B_A(glo
         assert all(sha256(path)==expected and path.stat().st_mode&0o222==0 for path,expected in immutable_files.items())
         import numpy as np
 
-        from gf_models.sharded_arrays import read_bundle, read_json
+        from gf_models.sharded_arrays import read_json
         from gf_training.hpo_rollout import HpoRollout
         from tests.test_structured_learning import assert_same_learners
         left,right=learner_for(kind),learner_for(kind)
@@ -159,7 +160,7 @@ def test_fresh_resident_all_model4_fixed_input_selection_logprob_value_A_B_A(glo
         destinations=(tmp_path/'fresh-updated',tmp_path/'resident-updated')
         left.save(destinations[0]);right.save(destinations[1])
         for filename,field in (('inference.json','weights'),('resume.json','state')):
-            bundles=[read_bundle(path,read_json(path/filename)[field]) for path in destinations]
+            bundles=[snapshot_tensors(path,read_json(path/filename)[field]) for path in destinations]
             assert bundles[0].keys()==bundles[1].keys()
             for key,value in bundles[0].items(): np.testing.assert_array_equal(value,bundles[1][key])
     finally:

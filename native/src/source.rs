@@ -2,6 +2,7 @@
 use crate::budget::{Budget, BudgetVec, Control, JsonAdmission, Lease};
 use crate::error::{Error, Result};
 use crate::json::{self, Document};
+use crate::json::ValueExt;
 use crate::telemetry::{Phase, Telemetry};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -38,6 +39,7 @@ pub struct Evidence {
     pub path: PathBuf,
     pub identity: Identity,
     pub digest: String,
+    content_verified: bool,
     _lease: Lease,
 }
 #[derive(Clone, Copy)]
@@ -166,10 +168,11 @@ impl Sources {
         }
         let digest = format!("{:x}", hasher.finalize());
         if let Some(index) = self.lookup.get(&path).copied() {
-            let prior = &self.entries[index];
+            let prior = &mut self.entries[index];
             if prior.identity != before || prior.digest != digest {
                 return Err(Error::contract("source changed during preparation"));
             }
+            prior.content_verified = true;
         } else {
             // Path and digest buffers are charged before creating retained copies.
             let lease = self.budget.reserve(path.as_os_str().len() + 64 + 256)?;
@@ -178,11 +181,36 @@ impl Sources {
                 path,
                 identity: before,
                 digest,
+                content_verified: true,
                 _lease: lease,
             })?;
         }
         control.check()?;
         Ok(bytes)
+    }
+    pub(crate) fn pin_pt(&mut self, directory: &Path, payload: &json::Value, prefix: &str, control: &Control) -> Result<()> {
+        control.check()?;
+        crate::structured_controls::pt_metadata(payload, prefix)?;
+        let path = directory.join(payload.require("file")?.string()?);
+        let stat = fs::symlink_metadata(&path)?;
+        let expected_size = payload.require("size")?.integer(1, u64::MAX as i128)? as u64;
+        if !stat.is_file() || stat.len() != expected_size {
+            return Err(Error::contract("neural PT file size or type differs"));
+        }
+        let path = fs::canonicalize(path)?;
+        let identity = Identity::of(&stat);
+        let digest = payload.require("sha256")?.string()?;
+        if let Some(index) = self.lookup.get(&path).copied() {
+            let prior = &self.entries[index];
+            if prior.identity != identity || prior.digest != digest {
+                return Err(Error::contract("neural PT reference changed during admission"));
+            }
+        } else {
+            let lease = self.budget.reserve(path.as_os_str().len() + 64 + 256)?;
+            self.lookup.insert(path.clone(), self.entries.len());
+            self.entries.push(Evidence { path, identity, digest: digest.into(), content_verified: false, _lease: lease })?;
+        }
+        control.check()
     }
     pub fn json(&mut self, path: &Path, replay: bool, control: &Control) -> Result<Document> {
         let bytes = self.read(path, control)?;
@@ -321,6 +349,7 @@ impl Sources {
         let path = fs::canonicalize(path)?;
         self.lookup
             .get(&path)
+            .filter(|index| self.entries[**index].content_verified)
             .map(|index| self.entries[*index].digest.as_str())
             .ok_or_else(|| Error::contract("source was not read"))
     }
@@ -334,7 +363,7 @@ impl Sources {
                     "source identity changed during preparation",
                 ));
             }
-            return Ok(Some(&entry.digest));
+            return Ok(entry.content_verified.then_some(&entry.digest));
         }
         Ok(None)
     }

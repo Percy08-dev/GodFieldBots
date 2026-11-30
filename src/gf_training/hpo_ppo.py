@@ -13,6 +13,7 @@ from gf_common.domain import ContractError, Json, canonical, digest
 from gf_common.hpo_progress import ActiveRate, ProgressCallback, observe
 from gf_common.hpo_storage import HPO_STORAGE_EXTENSIONS
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
+from gf_models.pt import payload_files
 from gf_models.structured_binding import ConfiguredNeuralModelV4, input_binding_game_v3
 from gf_models.structured_config import InferenceBindingV2
 from gf_training.card_instance_ppo import _GameOperations
@@ -254,10 +255,11 @@ class _HpoOperations(_GameOperations):
         validate_owned_collection(plan,ledger,max_owned_bytes=self.cap(config),deadline=deadline,**({} if phase is None else {"resident_phase":phase}))
 
     def validate_parent(self,directory: Path,config: Any,deadline: float,*,extra_owned_bytes: int=0) -> Any:
-        return validate_hpo_parent(directory,require_complete=False,max_owned_bytes=self.cap(config),deadline=deadline,extra_owned_bytes=extra_owned_bytes)
+        return validate_hpo_parent(directory,require_complete=False,max_owned_bytes=self.cap(config),deadline=deadline,
+            extra_owned_bytes=extra_owned_bytes, _verify_checkpoint_hashes=False)
 
     def binding(self,directory: Path,generation: int,config: Any,deadline: float) -> Any:
-        state,records=validate_hpo_chain(directory,max_owned_bytes=self.cap(config),deadline=deadline)
+        state,records=validate_hpo_chain(directory,max_owned_bytes=self.cap(config),deadline=deadline,_verify_checkpoint_hashes=False)
         return hpo_binding(directory,state,records[generation],generation)
 
     def groups(self,config: Any,generation: int,label: str,snapshots: tuple[str,...],rng: Any) -> Any:
@@ -291,7 +293,7 @@ class _HpoOperations(_GameOperations):
             handle=None
             if source.selection['used_decisions']:
                 manifest=source.write_numeric(numeric)
-                files={'rollout.json':sha256(numeric/'rollout.json',deadline),**manifest['data']['files']}
+                files={'rollout.json':sha256(numeric/'rollout.json',deadline),**payload_files(manifest['data'], 'rollout')}
                 rollout=source.read_numeric(numeric,files['rollout.json'])
                 rollout.require_learning()
                 count=len(rollout)

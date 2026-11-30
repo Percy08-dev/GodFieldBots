@@ -33,6 +33,8 @@ flowchart LR
 
 ## 設定・互換性・検証
 
+保存形式と旧 run の再現条件は[ニューラルモデルの保存互換性](README.md#ニューラルモデルの保存互換性)を参照してください。
+
 [機能確認用 HPO 設定](../../configs/hpo/owned-transformer-smoke.toml) · [Model4 の設定と互換性](../design/ppo-hpo.md) · [Rust 系列 HPO の検証](../verification/rust-player-sequence-hpo.md)。 TBPTT は学習レシピに所属し、推論グラフの文脈上限とは独立。 [共通ネットワーク実装](../../src/gf_models/structured_network.py)。
 
 ## 代表実行の図

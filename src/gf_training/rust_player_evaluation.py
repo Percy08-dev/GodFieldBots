@@ -8,6 +8,7 @@ from typing import Any
 from gf_common.artifacts import ArtifactPhaseAdmission, json_bound
 from gf_common.domain import ContractError, Json, canonical, closed, digest, integer
 from gf_common.rust_player import hex_identity, text
+from gf_models.pt import payload_files
 from gf_models.structured_sealed import SealedScan
 from gf_training.group_pack_resources import StorageBudget, close_resources
 from gf_training.group_pack_source import OriginalFile
@@ -134,7 +135,7 @@ class _RetainedInferenceFiles:
             for name, sha in expected.items():
                 basename(name)
                 hex_identity(sha)
-                if name != 'inference.json' and not name.startswith('weights-'):
+                if name not in {'inference.json', 'weights.pt'}:
                     raise ContractError('evaluation owns inference files only')
             self._metadata_charge = parent_budget.reserve(32 * json_bound(expected) + 65536)
             self._files = canonical(expected).encode()
@@ -142,13 +143,19 @@ class _RetainedInferenceFiles:
             # failed constructor tracebacks keep this charge until explicit close.
             self._hash_charge = parent_budget.reserve(128 * 1024)
             for name, sha in expected.items():
-                self._pending_original = OriginalFile(directory / name, self.deadline)
+                self._pending_original = OriginalFile(directory / name, self.deadline,
+                    **({'expected_sha256': sha} if name == 'weights.pt' else {}))
                 original = self._pending_original
                 self._held[name] = original
                 self._pending_original = None
                 if original.sha256 != sha:
                     raise ContractError('evaluation original checksum differs from declared inference')
                 original.recheck()
+            from gf_models.pt import pt_descriptor
+            manifest = json.loads(self._held['inference.json'].read(64 * 1024**2))
+            weights = pt_descriptor(manifest.get('weights'), 'weights')
+            if self._held['weights.pt'].identity.st_size != weights['size'] or expected['weights.pt'] != weights['sha256']:
+                raise ContractError('retained evaluation PT differs from original inference manifest')
             self._hash_charge.close()
             self._hash_charge = None
         except BaseException as error:
@@ -160,11 +167,8 @@ class _RetainedInferenceFiles:
         if self._closed or self._failed:
             raise ContractError('live independent readonly inference DATA required')
         try:
-            self._hash_charge = self.parent_budget.reserve(128 * 1024)
             for original in self._held.values():
                 original.recheck()
-            self._hash_charge.close()
-            self._hash_charge = None
         except BaseException as error:
             self._failed = True
             _capture_failure_graph(self, error)
@@ -351,7 +355,7 @@ class RustCompletedParentAudit:
             limit = min(self.parent_budget.limit - self.parent_budget.used, self.budget.limit - self.budget.used)
             self._scan = _FundedEvaluationScan(self.pool, self.parent_budget, max_owned_bytes=limit, deadline=self.deadline)
             self._children.append(self._scan)
-            artifact = _audit_saved_data(self.ownership.directory, self.loaded, state, current, self._scan)
+            artifact = _audit_saved_data(self.ownership.directory, self.loaded, state, current, self._scan, decode=False)
             self._artifact = artifact
             self._scan.finalize()
             self._scan.settle()
@@ -361,7 +365,7 @@ class RustCompletedParentAudit:
                     or audit['saved_pair']['optimizer_steps'] != state['optimizer_steps']
                     or artifact.files['inference.json'] != metadata['inference_sha256']):
                 raise ContractError('independent Raw/numeric/full saved content differs from closed audit')
-            expected = {'inference.json': artifact.files['inference.json'], **artifact.inference['weights']['files']}
+            expected = {'inference.json': artifact.files['inference.json'], **payload_files(artifact.inference['weights'], 'weights')}
             self.originals = _RetainedInferenceFiles(self.ownership.directory / 'artifacts' / f"{state['updates']:06}",
                 expected, budget=self.budget, parent_budget=self.parent_budget, deadline=self.deadline)
             self._children.append(self.originals)
@@ -720,7 +724,7 @@ def _reference_transition(ownership: Any, binding: Json, phase: str, *, state_sh
             if os.path.lexists(folder):
                 raise ContractError('existing/interrupted Rust reference token cannot replay or change owner')
             row = registry['generations'][str(binding['generation'])]['files']
-            expected = {'inference.json', *(name for name in generation['artifact_files'] if name.startswith('weights-'))}
+            expected = {'inference.json', *(name for name in generation['artifact_files'] if name == 'weights.pt')}
             if any(row[name]['status'] != 'retained' or row[name]['sha256'] != generation['artifact_files'][name] for name in expected):
                 raise ContractError('Rust reference requires retained inference and every weight shard')
             _mkdir(root, ownership=ownership)
@@ -1023,7 +1027,7 @@ class RustEvaluationData:
         output.state_sha256 = facts['state_sha256']
         output.checkpoint_receipt_sha256 = checkpoint_sha256
         files = {name: sha for name, sha in invocation.artifact.files.items()
-            if name == 'inference.json' or name.startswith('weights-')}
+            if name == 'inference.json' or name == 'weights.pt'}
         try:
             pool.hold_close(output)
             remaining(output.deadline)

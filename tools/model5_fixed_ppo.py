@@ -25,7 +25,8 @@ from gf_common.rust_ppo_source import source_mode
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
 from gf_models.hpo_config import validate_model_v5
 from gf_models.learner_cuda import native_hpo_update_logical_bytes
-from gf_models.sharded_arrays import read_bundle, read_json
+from gf_models.pt import payload_files, read_pt, unpack_rollout
+from gf_models.sharded_arrays import read_json
 from gf_models.structured_artifacts import load_game_inference_v4
 from gf_models.structured_config import (
     ModelConfigV4,
@@ -166,7 +167,7 @@ def read_source(run: ArchivedRun, number: int) -> tuple[Json, dict[str, Any], Js
             or proof["snapshot_identity"] != previous["snapshot_identity"]
             or proof["ppo_source"] != expected["ppo_source"]
             or not manifest["policy_version"].startswith(f"mlp-ppo-v4-{previous['inference_sha256']}-")
-            or {**manifest["data"]["files"], "rollout.json": update["numeric_sha256"]} != update["numeric_files"]):
+            or {**payload_files(manifest["data"], "rollout"), "rollout.json": update["numeric_sha256"]} != update["numeric_files"]):
         raise ContractError("archive selected endpoint, policy or tensor inventory differs")
     for episode in manifest["episodes"]:
         context.check({key: episode[key] for key in classification})
@@ -179,8 +180,8 @@ def read_source(run: ArchivedRun, number: int) -> tuple[Json, dict[str, Any], Js
                     or frame["interval_start"] != end or frame["revision"] <= revision):
                 raise ContractError("archive frame chronology or participant identity differs")
             end, revision = frame["boundary"]["end"], frame["revision"]
-    arrays = read_bundle(directory, manifest["data"],
-        max_decoded_bytes=run.config.hpo_spec["operating"]["numeric_budget_bytes"])
+    arrays = unpack_rollout(read_pt(directory, "rollout", manifest["data"], verify_hashes=True,
+        max_bytes=run.config.hpo_spec["operating"]["numeric_budget_bytes"]))
     return manifest, arrays, {
         "run": str(run.path), "config_sha256": run.state["config_sha256"], "update": number,
         "parent_generation_sha256": previous_hash, "generation_sha256": publication_hash,
@@ -270,17 +271,18 @@ def initial_weights(run: ArchivedRun) -> tuple[Any, Json]:
         model=run.model, binding=replace(run.config.model.inference, device="cpu"),
         action_config_hash=digest(asdict(run.config.actions)), action_contract=run.config.actions.action_contract,
         rules=card_instance_rules())
-    files = {**inference["weights"]["files"], **resume["state"]["files"],
+    files = {**payload_files(inference["weights"], "weights"), **payload_files(resume["state"], "resume"),
              "inference.json": generation["inference_sha256"], "resume.json": generation["resume_sha256"]}
+    initial_state = read_pt(directory, "resume", resume["state"], verify_hashes=True,
+                            max_bytes=run.model.resources.max_owned_bytes)
     initial_shuffle = np.random.Generator(np.random.PCG64(run.state["seed"])).bit_generator.state
     if (files != generation["artifact_files"] or generation["optimizer_steps"] != 0
             or resume["optimizer_steps"] != 0 or resume["inference_digest"] != generation["inference_sha256"]
             or resume["resume_identity"] != run.state["resume_identity"]
             or canonical(resume["model"]) != canonical(asdict(run.model))
-            or resume["training_recipe"] != asdict(run.training) or resume["shuffle_rng"] != initial_shuffle
-            or any(row != {"present": False} for row in resume["parameter_states"].values())):
+            or resume["training_recipe"] != asdict(run.training) or initial_state["shuffle_rng"] != initial_shuffle
+            or initial_state["optimizer"]["state"]):
         raise ContractError("expected initial checkpoint with empty Adam and seed-matched PCG64")
-    read_bundle(directory, resume["state"], max_decoded_bytes=run.model.resources.max_owned_bytes)
     return network.state_dict(), {
         "run": str(run.path), "config_sha256": run.state["config_sha256"],
         "generation_sha256": generation_hash, "inference_sha256": generation["inference_sha256"],

@@ -3,6 +3,7 @@ import copy
 import shutil
 import time
 from dataclasses import asdict, replace
+from pathlib import Path
 
 import pytest
 
@@ -66,7 +67,9 @@ def test_registry_three_generation11_and_six_actual_artifacts_share_owned_lifecy
             metadata['policy_options']['expected_manifest_digest'] = 'f' * 64
             assert owner.journal_metadata(label)['policy_options'] == registry[label].policy_options
         assert canonical({key: asdict(value) for key, value in registry.items()}) == frozen
-        assert len(owner._scan.files) >= count * 3
+        directories = {Path(model.checkpoint).absolute() for model in models}
+        assert set(owner._scan.files) == {directory / 'inference.json' for directory in directories}
+        assert set(owner._scan.payloads) == {directory / 'weights.pt' for directory in directories}
     finally:
         owner.release()
     with pytest.raises(ContractError, match='released'):
@@ -125,7 +128,7 @@ def test_registry_retains_all_original_files_until_final_recheck(tmp_path):
     owner = own(registry)
     try:
         from pathlib import Path
-        path = next(Path(models[-1].checkpoint).glob('weights-*.npz'))
+        path = next(Path(models[-1].checkpoint).glob('weights.pt'))
         path.write_bytes(path.read_bytes() + b'late mutation')
         with pytest.raises(ContractError):
             owner.finalize(deadline=time.monotonic() + 30)

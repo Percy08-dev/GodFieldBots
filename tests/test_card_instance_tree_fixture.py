@@ -189,7 +189,7 @@ def test_original_complete_inventory_and_policy_origin_refusals(originals, tmp_p
         target = tmp_path/'foreign'; item.rename(target); item.symlink_to(target)
     elif mutation == 'policy_bytes':
         policy = raw['policies'][0]
-        shard = next(file for file in policy['files'] if file.endswith('.npz'))
+        shard = next(file for file in policy['files'] if file.endswith('.pt'))
         with (Path(policy['directory'])/shard).open('ab') as output:
             output.write(b'changed')
     elif mutation == 'wrong_cohort':

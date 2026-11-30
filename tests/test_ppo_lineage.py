@@ -69,8 +69,8 @@ def test_two_update_pause_resume_and_formal_qualification(tmp_path, make_input):
     assert result['status'] == 'complete' and result['updates'] == 2
     state, records = validate_chain(path)
     assert (path / 'generations' / '000001.json').read_bytes() == first_record
-    assert checkpoint_path(path, 0).joinpath('weights.npz').exists()
-    assert not checkpoint_path(path, 1).joinpath('weights.npz').exists()
+    assert checkpoint_path(path, 0).joinpath('weights.pt').exists()
+    assert not checkpoint_path(path, 1).joinpath('weights.pt').exists()
     assert checkpoint_path(path, 1).joinpath('inference.json').exists()
     qualify_mlp(checkpoint_path(path, 2), records[-1]['inference_sha256'])
     with pytest.raises(ContractError):
@@ -106,7 +106,7 @@ def test_resume_rejects_mutated_bytes_clock_and_config_before_collection(tmp_pat
     loaded = configuration(tmp_path)
     path = tmp_path / 'paused'
     asyncio.run(train_ppo(loaded, synthetic_collector(make_input), path, pause_after_update=1))
-    checkpoint_path(path, 1).joinpath('resume.npz').write_bytes(b'corrupt')
+    checkpoint_path(path, 1).joinpath('resume.pt').write_bytes(b'corrupt')
     async def forbidden(plan):
         pytest.fail('resume must fail before collection')
     with pytest.raises(ContractError):
@@ -202,7 +202,7 @@ def test_retention_records_intent_before_deleting_nonperiodic_predecessor(tmp_pa
     for number in (0, 10, 11):
         path = checkpoint_path(tmp_path, number)
         path.mkdir(parents=True)
-        for name in ('inference.json', 'weights.npz', 'resume.npz', 'resume.json'):
+        for name in ('inference.json', 'weights.pt', 'resume.pt', 'resume.json'):
             (path / name).write_text('component fixture')
         registry[str(number)] = {'status': 'retained', 'inference_sha256': 'a' * 64}
     atomic_json(tmp_path / 'artifact-registry.json', registry)
@@ -214,10 +214,10 @@ def test_retention_records_intent_before_deleting_nonperiodic_predecessor(tmp_pa
     retain(tmp_path, 12)
     retain(tmp_path, 11)
     retain(tmp_path, 1)
-    assert not checkpoint_path(tmp_path, 11).joinpath('weights.npz').exists()
+    assert not checkpoint_path(tmp_path, 11).joinpath('weights.pt').exists()
     assert checkpoint_path(tmp_path, 11).joinpath('inference.json').exists()
-    assert checkpoint_path(tmp_path, 0).joinpath('weights.npz').exists()
-    assert checkpoint_path(tmp_path, 10).joinpath('weights.npz').exists()
+    assert checkpoint_path(tmp_path, 0).joinpath('weights.pt').exists()
+    assert checkpoint_path(tmp_path, 10).joinpath('weights.pt').exists()
 
 
 @pytest.mark.parametrize('health_key', ['cleanup_overrun', 'stdin_close_failure', 'drain_failure', 'log_limit_exceeded'])

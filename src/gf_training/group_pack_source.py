@@ -86,6 +86,7 @@ class OriginalFile(OwnedDescriptor):
     def __init__(
         self, path: Path, deadline: float, *, mutable: bool = False, create: bool = False,
         database_expected_sha256: str | None = None, _database_index_only: bool = False,
+        expected_sha256: str | None = None,
         max_bytes: int | None = None,
     ) -> None:
         super().__init__(-1)
@@ -93,13 +94,17 @@ class OriginalFile(OwnedDescriptor):
         self.mutable = mutable
         self.sha256 = ""
         self.max_bytes = max_bytes
-        if _database_index_only and (mutable or create or path.name != DATABASE or database_expected_sha256 is not None):
-            raise ValueError("unbound database is diagnostic-only")
-        self._database_expected = database_expected_sha256 is not None or _database_index_only
         if database_expected_sha256 is not None:
-            if mutable or create or not is_digest(database_expected_sha256):
-                raise ValueError("invalid expected database checksum mode")
-            self.sha256 = database_expected_sha256
+            if expected_sha256 is not None:
+                raise ValueError("multiple expected file digests")
+            expected_sha256 = database_expected_sha256
+        if _database_index_only and (mutable or create or path.name != DATABASE or expected_sha256 is not None):
+            raise ValueError("unbound database is diagnostic-only")
+        self._database_expected = expected_sha256 is not None or _database_index_only
+        if expected_sha256 is not None:
+            if mutable or create or not is_digest(expected_sha256):
+                raise ValueError("invalid expected file checksum mode")
+            self.sha256 = expected_sha256
         try:
             self.path = _no_symlink_path(path.parent) / path.name
             flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if create else os.O_RDONLY)

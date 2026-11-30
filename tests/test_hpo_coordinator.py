@@ -16,6 +16,7 @@ from gf_training.collection import FinalizedCollection
 from gf_training.hpo_gpu_lease import JobContext, admit_gpu_job
 from tests.hpo_lineage_support import hpo_state_fixture
 from tests.hpo_support import original_hpo_collection
+from tests.neural_pt_support import snapshot_tensors
 from tests.test_card_instance_learning import ACTIONS, RULES
 from tests.test_hpo_native import candidate as native_save_candidate  # noqa: F401 - scoped private-binary fixture
 
@@ -253,7 +254,7 @@ def test_actual_cpu_native_ack_transition_faults_never_publish(tmp_path,monkeypa
         elif fault=='old_file':
             with (artifacts/'000000/inference.json').open('ab') as out: out.write(b' ')
         elif fault=='saved_payload':
-            name=next(name for name in files if name.startswith('weights-') and name.endswith('.npz'))
+            name='weights.pt'
             with (artifacts/'000001'/name).open('ab') as out: out.write(b'changed')
         try:
             return original_admit(self,process,generation,files,ownership)
@@ -293,7 +294,6 @@ def test_actual_cpu_native_ack_transition_faults_never_publish(tmp_path,monkeypa
 
 
 def test_actual_pause_resume_uses_same_original_deadlines_and_arrays(tmp_path,monkeypatch):
-    from gf_models.sharded_arrays import read_bundle
     loaded,model,recipe,binding,run_id=controlled_run(tmp_path,monkeypatch,budget=9)
     collector=collector_for(loaded,model,recipe,binding)
     paused=invoke(loaded,collector,tmp_path/'parent',run_id,pause=1)
@@ -312,8 +312,8 @@ def test_actual_pause_resume_uses_same_original_deadlines_and_arrays(tmp_path,mo
     for filename,member in (('inference.json','weights'),('resume.json','state')):
         left=tmp_path/'parent'/'artifacts'/'000002'
         right=other/'parent'/'artifacts'/'000002'
-        la=read_bundle(left,read_json(left/filename)[member])
-        ra=read_bundle(right,read_json(right/filename)[member])
+        la=snapshot_tensors(left,read_json(left/filename)[member])
+        ra=snapshot_tensors(right,read_json(right/filename)[member])
         assert la.keys()==ra.keys()
         import numpy as np
         for key in la: np.testing.assert_array_equal(la[key],ra[key],err_msg=key)

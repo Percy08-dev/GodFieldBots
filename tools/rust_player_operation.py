@@ -18,6 +18,11 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from gf_common.artifact_hash_policy import (
+    add_verify_hashes,
+    hash_verification,
+    verify_hashes_enabled,
+)
 from gf_common.domain import ContractError, Json, canonical, digest, integer
 
 
@@ -72,6 +77,7 @@ def _invocation_data(loaded: Any, materialized: Any, context: Any, *, mode: str,
         'context': asdict(context), 'campaign_config_sha256': loaded.sha256,
         'config_sha256': materialized.sha256, 'config_inputs': list(loaded.inputs),
         'mode': mode, 'pause_after_update': pause_after_update,
+        'pt_hash_verification': 'enabled' if verify_hashes_enabled() else 'omitted',
         'launcher_path': str(Path(__file__).absolute()),
         'launcher_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'python_executable': str(Path(sys.executable).absolute())}
@@ -125,7 +131,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--learning-seed', type=int, required=True)
     parser.add_argument('--mode', choices=('fresh', 'resume'), required=True)
     parser.add_argument('--pause-after-update', type=int)
+    add_verify_hashes(parser)
     args = parser.parse_args(argv)
+    with hash_verification(args.verify_hashes):
+        return _run_command(args)
+
+
+def _run_command(args: argparse.Namespace) -> int:
     if args.pause_after_update is not None:
         integer(args.pause_after_update, 1)
     loaded, materialized, context, namespace = operation_inputs(args.config, run_id=args.run_id,

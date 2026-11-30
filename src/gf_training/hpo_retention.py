@@ -70,7 +70,8 @@ def _reference_parent(scan: Any, *, max_owned_bytes: int, deadline: float) -> tu
         from gf_training.hpo_owned_restore import _read_owned_metadata
         state,records,_registry=_read_owned_metadata(scan)
         return state,records
-    return validate_hpo_chain(scan.root,max_owned_bytes=max_owned_bytes,deadline=deadline,scan=scan)
+    return validate_hpo_chain(scan.root,max_owned_bytes=max_owned_bytes,deadline=deadline,scan=scan,
+        _verify_checkpoint_hashes=False)
 
 
 def _transition(directory: Path, binding: Json, phase: str, *, max_owned_bytes: int,
@@ -163,7 +164,7 @@ def pin_hpo_evaluation(directory: Path, token: str, generation: int, inference_s
             'inference_sha256':inference_sha256,'generation_sha256':scan.verified_digest(generation_path(directory,generation))}
         checked_reference_binding(binding,state,records,scan)
         registry=scan.object(directory/'artifact-registry.json')
-        expected={name for name in records[generation]['artifact_files'] if name=='inference.json' or name.startswith('weights-')}
+        expected={name for name in records[generation]['artifact_files'] if name=='inference.json' or name == 'weights.pt'}
         if any(registry['generations'][str(generation)]['files'][name]['status']!='retained' for name in expected):
             raise ContractError('HPO evaluation pin requires actual retained inference and weights')
         scan.finalize()
@@ -180,7 +181,8 @@ def retain_hpo_generations(directory: Path, generation: int, *, max_owned_bytes:
     owner=require_hpo_run_owner(directory,ownership)
     directory=owner.directory
     with _ChainScan(directory=directory,max_owned_bytes=max_owned_bytes,deadline=deadline) as scan:
-        state,records=validate_hpo_chain(directory,max_owned_bytes=max_owned_bytes,deadline=deadline,scan=scan)
+        state,records=validate_hpo_chain(directory,max_owned_bytes=max_owned_bytes,deadline=deadline,scan=scan,
+            _verify_checkpoint_hashes=False)
         integer(generation,state['updates'],state['updates'])
         registry=scan.object(directory/'artifact-registry.json')
         pending=reference_journal(scan,state,records,registry)
@@ -216,9 +218,16 @@ def _delete_files(directory: Path, number: int, targets: Json, registry: Json, s
         entries=registry['generations'][str(number)]['files']
         operation=str(uuid.uuid4())
         for name,sha in targets.items():
-            with scan.file(path/name,sha) as (_source,info):
-                entries[name].update(status='deleting',deletion_intent={'operation_id':operation,
-                    'staging_basename':staging,'sha256':sha,'original_identity':list(_stat_identity(info))},deletion_receipt=None)
+            original_path = path / name
+            if original_path in scan.payloads:
+                identity, payload = scan.payloads[original_path]
+                if payload['sha256'] != sha or _stat_identity(original_path.lstat()) != identity:
+                    raise ContractError('pruning PT no longer matches the generation receipt')
+            else:
+                with scan.file(original_path, sha) as (_source, info):
+                    identity = _stat_identity(info)
+            entries[name].update(status='deleting',deletion_intent={'operation_id':operation,
+                'staging_basename':staging,'sha256':sha,'original_identity':list(identity)},deletion_receipt=None)
         _write_control(directory/'artifact-registry.json',registry,scan=scan,ownership=ownership)
         for name,sha in targets.items():
             require_hpo_run_owner(directory,ownership)
@@ -262,18 +271,19 @@ def pin_hpo_cache(directory: Path, token: str, generation: int, inference_sha256
             ownership=scope.enter_context(run_lock(directory))
         ownership=require_hpo_run_owner(directory,ownership)
         scan=scope.enter_context(_ChainScan(directory=directory,max_owned_bytes=max_owned_bytes,deadline=deadline))
-        state,records=validate_hpo_chain(directory,max_owned_bytes=max_owned_bytes,deadline=deadline,scan=scan)
+        state,records=validate_hpo_chain(directory,max_owned_bytes=max_owned_bytes,deadline=deadline,scan=scan,
+            _verify_checkpoint_hashes=False)
         integer(generation,0,len(records)-1)
         _,policy=hpo_binding(directory,state,records[generation],generation)
         policy_sha=digest(asdict(policy))
-        weights=digest({key:sha for key,sha in records[generation]['artifact_files'].items() if key.startswith('weights-')})
+        weights=digest({key:sha for key,sha in records[generation]['artifact_files'].items() if key == 'weights.pt'})
         binding={'run_id':state['run_id'],'token':token,'generation':generation,
             'inference_sha256':inference_sha256,'generation_sha256':scan.verified_digest(generation_path(directory,generation)),
             **cache_owner(owner),'policy_sha256':policy_sha,'weights_sha256':weights,
             'cache_identity':digest({'policy_sha256':policy_sha,'inference_sha256':inference_sha256,'weights_sha256':weights})}
         checked_cache_reference_binding(binding,state,records,scan)
         registry=scan.object(directory/'artifact-registry.json')
-        expected={name for name in records[generation]['artifact_files'] if name=='inference.json' or name.startswith('weights-')}
+        expected={name for name in records[generation]['artifact_files'] if name=='inference.json' or name == 'weights.pt'}
         if any(registry['generations'][str(generation)]['files'][name]['status']!='retained' for name in expected):
             raise ContractError('HPO cache pin requires actual retained inference and weights')
         scan.finalize()

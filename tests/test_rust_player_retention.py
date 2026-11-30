@@ -8,7 +8,7 @@ from gf_common.domain import ContractError
 
 def records(count):
     return {g: {'generation': g, 'used_decisions': g * 100,
-        'artifact_files': {n: 'a' * 64 for n in ('inference.json', 'weights-000.npz', 'weights-001.npz', 'resume.json', 'state-000.npz')},
+        'artifact_files': {n: 'a' * 64 for n in ('inference.json', 'weights.pt', 'resume.json', 'resume.pt')},
         'parent_controls': {'snapshot_pool': [0, count - 1]}} for g in range(count)}
 
 
@@ -42,7 +42,7 @@ def test_hpo_policy_is_exact_existing_pure_recipe_with_truthful_references():
 def intent():
     return {'schema_version': 1, 'kind': 'rust-player-artifact-retirement-intent-v1',
         'run_id': 'run', 'operation_id': '1' * 32, 'invocation_id': '2' * 32, 'retirement_id': '3' * 32,
-        'generation': 4, 'file': 'weights-001.npz', 'sha256': 'a' * 64,
+        'generation': 4, 'file': 'weights.pt', 'sha256': 'a' * 64,
         'original_identity': [1, 2, 3, 4, 5], 'staging_basename': '.prune-' + '3' * 32,
         'parent_identity': [1, 6], 'source_directory_identity': [1, 7], 'stage_directory_identity': [1, 8],
         'runtime_binding_sha256': 'b' * 64}
@@ -63,7 +63,7 @@ def test_strict_retirement_intent_rejects_untrusted_fields(field, value):
 def test_json_or_equal_field_owner_cannot_authorize_retirement(tmp_path):
     from gf_training.rust_player_retention import RustArtifactRetirement
     with pytest.raises(ContractError, match='actual'):
-        RustArtifactRetirement(intent(), 4, 'weights-001.npz', {}, 1.)
+        RustArtifactRetirement(intent(), 4, 'weights.pt', {}, 1.)
 
 
 @pytest.mark.parametrize('changed', ['sha256', 'operation_id', 'invocation_id', 'file', 'original_identity', 'intent_sha256'])
@@ -129,7 +129,7 @@ def run_retention_control(control, ownership):
         'identity': {'player_runtime': bound}, 'runtime_binding_sha256': digest(bound)}
     registry = RustRunRegistry(ownership, state, config=loaded.config, admission=admission,
         pool=pool, writer=writer, local=local, service=service)
-    files = ('inference.json', 'weights-000.npz', 'weights-001.npz', 'resume.json', 'state-000.npz')
+    files = ('inference.json', 'weights.pt', 'resume.json', 'resume.pt')
     for generation in range(13):
         directory = ownership.directory / 'artifacts' / f'{generation:06}'
         directory.mkdir(parents=True)
@@ -154,7 +154,7 @@ def run_retention_control(control, ownership):
         str(ownership.directory / '.lock')], check=False, capture_output=True, timeout=5)
     assert result.returncode == 3, result.stderr
     assert local.learner.steps == 0
-    target_name = 'weights-001.npz'
+    target_name = 'weights.pt'
     row = registry.registry['generations']['11']['files'][target_name]
     owner = RustArtifactRetirement(registry, 11, target_name, row, deadline)
     target = ownership.directory / 'artifacts' / '000011' / target_name
@@ -331,7 +331,7 @@ def test_cold_absence_checks_exact_held_directories_and_both_pathnames(tmp_path,
         _audit_deleted_absence(root, 4, row['file'], row)
 
 
-def _artifact_inventory_data(tmp_path, *, hpo=False, deleted_name='weights-000.npz', deleted_generation=1, count=3):
+def _artifact_inventory_data(tmp_path, *, hpo=False, deleted_name='weights.pt', deleted_generation=1, count=3):
     """Synthetic immutable data inventory, never a live registry/retirement cap."""
     import hashlib
     import json
@@ -348,7 +348,7 @@ def _artifact_inventory_data(tmp_path, *, hpo=False, deleted_name='weights-000.n
         directory = root / 'artifacts' / f'{generation:06}'
         directory.mkdir(parents=True)
         files = {}
-        for name in ('inference.json', 'weights-000.npz', 'resume.json'):
+        for name in ('inference.json', 'weights.pt', 'resume.json'):
             path = directory / name
             path.write_bytes(f'fixture-{generation}-{name}'.encode())
             files[name] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -399,7 +399,7 @@ def test_cold_inventory_audits_retained_and_exact_retired_files_without_mutating
     # is separately exercised below; this DATA stub grants no live capability.
     histories = []
     monkeypatch.setattr(retention, '_retirement_history_data', lambda s, p, i, *a, **k: histories.append(i['invocation_id']))
-    row = registry['generations']['1']['files']['weights-000.npz']
+    row = registry['generations']['1']['files']['weights.pt']
     root = Path(control.operation['parent_directory'])
     if mutation == 'deleting': row['status'] = 'deleting'
     elif mutation == 'missing-receipt': row['deletion_receipt'] = None
@@ -577,18 +577,18 @@ def test_deleted_history_binds_retirement_invocation_not_current_reader(tmp_path
 
 
 @pytest.mark.parametrize('case,hpo,target,generation,count,protected', [
-    ('ordinary-unprotected', False, 'weights-000.npz', 1, 3, False),
+    ('ordinary-unprotected', False, 'weights.pt', 1, 3, False),
     ('ordinary-unprotected-resume', False, 'resume.json', 1, 3, False),
     ('ordinary-inference-manifest', False, 'inference.json', 1, 3, True),
-    ('ordinary-evaluation', False, 'weights-000.npz', 1, 3, True),
-    ('ordinary-g0', False, 'weights-000.npz', 0, 3, True),
+    ('ordinary-evaluation', False, 'weights.pt', 1, 3, True),
+    ('ordinary-g0', False, 'weights.pt', 0, 3, True),
     ('ordinary-tenth', False, 'resume.json', 10, 12, True),
     ('ordinary-current', False, 'resume.json', 2, 3, True),
-    ('hpo-unprotected', True, 'weights-000.npz', 1, 3, False),
+    ('hpo-unprotected', True, 'weights.pt', 1, 3, False),
     ('hpo-resume', True, 'resume.json', 1, 3, True),
-    ('hpo-periodic', True, 'weights-000.npz', 1, 3, True),
-    ('hpo-inference-latest', True, 'weights-000.npz', 1, 3, True),
-    ('hpo-evaluation', True, 'weights-000.npz', 1, 3, True)])
+    ('hpo-periodic', True, 'weights.pt', 1, 3, True),
+    ('hpo-inference-latest', True, 'weights.pt', 1, 3, True),
+    ('hpo-evaluation', True, 'weights.pt', 1, 3, True)])
 def test_cold_requires_applicable_pure_protection_outside_latest_pool(tmp_path, monkeypatch, case, hpo, target, generation, count, protected):
     """Synthetic record/filesystem DATA; no retirement or Source capability."""
     import traceback

@@ -5,8 +5,8 @@ import numpy as np
 import pytest
 
 from gf_common.domain import ContractError
-from gf_models.arrays import MAX_ARRAY_BYTES
-from gf_models.sharded_arrays import read_bundle
+from gf_models.pt import rollout_pack_bytes
+from tests.neural_pt_support import read_rollout_arrays
 
 
 @contextmanager
@@ -31,138 +31,78 @@ def numeric_data():
         snapshot.close()
 
 
-def geometry(numeric):
-    largest = max(d.nbytes for bank in numeric.banks.banks for d in bank.descriptors)
-    base = 32 * len(numeric._metadata_bytes) + 65536
-    assert 0 < largest < numeric.banks.size < MAX_ARRAY_BYTES
-    return largest, base
-
-
-def test_source_quota_keeps_existing_default_when_it_fits(tmp_path, monkeypatch):
-    from gf_training.hpo_owned_rollout import OwnedNumericBatch
-    original = OwnedNumericBatch.persist
-    calls = []
-    def persist(self, directory, **kwargs):
-        calls.append(kwargs.get('shard_bytes', MAX_ARRAY_BYTES))
-        return original(self, directory, **kwargs)
-    monkeypatch.setattr(OwnedNumericBatch, 'persist', persist)
-    with numeric_data() as (numeric, account):
-        _, base = geometry(numeric)
-        needed = base + 35 * numeric.banks.size
-        occupancy = account.reserve(account.limit - account.used - needed)
-        try:
-            output = numeric._persist_within_source_quota(tmp_path / 'numeric',
-                source_remaining_bytes=account.limit-account.used)
-        finally:
-            occupancy.close()
-        assert calls == [MAX_ARRAY_BYTES]
-        assert len(output['manifest']['data']['shards']) == 1
-        assert numeric._state == 'PERSISTED'
+def packing_reservation(numeric):
+    layout = [(entry.name, entry.nbytes, len(entry.shape))
+        for bank in numeric.banks.banks for entry in bank.descriptors]
+    return rollout_pack_bytes(layout) + 32 * len(numeric._metadata_bytes) + 65536
 
 
 @pytest.mark.parametrize('binding', ['source', 'numeric'])
-def test_narrowed_cap_fits_both_actual_envelopes_and_decodes_identical_arrays(tmp_path, monkeypatch, binding):
-    from gf_training.hpo_owned_rollout import OwnedNumericBatch
-    original = OwnedNumericBatch.persist
-    calls = []
-    def persist(self, directory, **kwargs):
-        calls.append(kwargs['shard_bytes'])
-        return original(self, directory, **kwargs)
-    monkeypatch.setattr(OwnedNumericBatch, 'persist', persist)
+def test_full_slab_fits_exact_quota_and_keeps_values(tmp_path, binding):
     with numeric_data() as (numeric, account):
-        largest, base = geometry(numeric)
-        remaining = base + 35 * largest + 34  # Fractional final byte cannot fund a larger cap.
-        occupancy = account.reserve(account.limit - account.used - remaining) if binding == 'source' else None
+        needed = packing_reservation(numeric)
+        occupancy = (account.reserve(account.limit - account.used - needed)
+            if binding == 'source' else None)
         if binding == 'numeric':
-            numeric._numeric_limit = numeric.resident_bytes + remaining
+            numeric._numeric_limit = numeric.resident_bytes + needed
         before = account.used
-        original_array = numeric.banks.array
-        array_states = []
-        def view(name):
-            array_states.append(numeric._state)
-            return original_array(name)
-        monkeypatch.setattr(numeric.banks, 'array', view)
         try:
-            output = numeric._persist_within_source_quota(tmp_path / 'numeric',
+            output = numeric._persist_within_source_quota(tmp_path/'numeric',
                 source_remaining_bytes=account.limit-account.used)
-            assert calls == [largest]
-            assert array_states and set(array_states) == {'FAILED'}  # No planning-time array access/copy.
-            assert account.used == before  # Only the ordinary scratch interval was reserved/refunded.
-            assert len(output['manifest']['data']['shards']) > 1
-            monkeypatch.setattr(numeric.banks, 'array', original_array)
-            decoded = read_bundle(tmp_path / 'numeric', output['manifest']['data'])
+            assert account.used == before
+            assert {path.name for path in (tmp_path/'numeric').iterdir()} == {'rollout.pt', 'rollout.json'}
+            decoded = read_rollout_arrays(tmp_path/'numeric', output['manifest']['data'])
             assert set(decoded) == set(numeric.banks.names)
             for name, actual in decoded.items():
                 np.testing.assert_array_equal(actual, numeric.banks.array(name))
-            assert output['manifest']['schema_version'] == 6
             with pytest.raises(ContractError, match='single use'):
-                numeric._persist_within_source_quota(tmp_path / 'again', source_remaining_bytes=remaining)
+                numeric._persist_within_source_quota(tmp_path/'again', source_remaining_bytes=needed)
         finally:
             if occupancy is not None:
                 occupancy.close()
 
 
 @pytest.mark.parametrize('binding', ['source', 'numeric'])
-def test_impossible_single_array_refuses_before_any_output_or_persist_attempt(tmp_path, monkeypatch, binding):
-    from gf_training.hpo_owned_rollout import OwnedNumericBatch
+def test_one_byte_short_refuses_before_array_views_and_persistence(tmp_path, monkeypatch, binding):
     def forbidden(*args, **kwargs):
-        raise AssertionError('impossible plan attempted persistence')
-    monkeypatch.setattr(OwnedNumericBatch, 'persist', forbidden)
+        pytest.fail('insufficient PT slab admission reached array views')
+
     with numeric_data() as (numeric, account):
-        largest, base = geometry(numeric)
-        remaining = base + 35 * largest - 1
-        occupancy = account.reserve(account.limit-account.used-remaining) if binding == 'source' else None
+        remaining = packing_reservation(numeric) - 1
+        occupancy = (account.reserve(account.limit - account.used - remaining)
+            if binding == 'source' else None)
         if binding == 'numeric':
             numeric._numeric_limit = numeric.resident_bytes + remaining
         before = account.used
+        monkeypatch.setattr(numeric.banks, 'array', forbidden)
         try:
             with pytest.raises(ContractError, match='persistence'):
-                numeric._persist_within_source_quota(tmp_path / 'impossible',
+                numeric._persist_within_source_quota(tmp_path/'impossible',
                     source_remaining_bytes=account.limit-account.used)
             assert numeric._state == 'FAILED'
-            assert not (tmp_path / 'impossible').exists()
             assert account.used == before
-            with pytest.raises(ContractError, match='single use'):
-                numeric._persist_within_source_quota(tmp_path / 'retry', source_remaining_bytes=account.limit)
+            assert not (tmp_path/'impossible').exists()
         finally:
             if occupancy is not None:
                 occupancy.close()
 
 
-def test_existing_legacy_persist_still_refuses_shared_source_pressure(tmp_path):
+def test_competing_source_charge_during_planning_fails_actual_reserve(tmp_path, monkeypatch):
     with numeric_data() as (numeric, account):
-        largest, base = geometry(numeric)
-        remaining = base + 35 * largest
-        occupancy = account.reserve(account.limit-account.used-remaining)
+        needed = packing_reservation(numeric)
+        occupancy = account.reserve(account.limit - account.used - needed)
+        competing = []
+        original = account.reserve
+        def reserve(size):
+            competing.append(original(1))
+            return original(size)
+        monkeypatch.setattr(account, 'reserve', reserve)
         try:
             with pytest.raises(ValueError, match='storage budget exhausted'):
-                numeric.persist(tmp_path / 'legacy')
+                numeric._persist_within_source_quota(tmp_path/'lost', source_remaining_bytes=needed)
+            assert len(competing) == 1
             assert numeric._state == 'FAILED'
-            assert not (tmp_path / 'legacy').exists()
-        finally:
-            occupancy.close()
-
-
-def test_capacity_loss_after_planning_fails_actual_reserve_without_retry(tmp_path, monkeypatch):
-    from gf_training.hpo_owned_rollout import OwnedNumericBatch
-    original = OwnedNumericBatch.persist
-    attempts = []
-    competing = []
-    def persist(self, directory, **kwargs):
-        attempts.append(kwargs['shard_bytes'])
-        competing.append(self._budget.reserve(1))
-        return original(self, directory, **kwargs)
-    monkeypatch.setattr(OwnedNumericBatch, 'persist', persist)
-    with numeric_data() as (numeric, account):
-        largest, base = geometry(numeric)
-        remaining = base + 35 * largest
-        occupancy = account.reserve(account.limit-account.used-remaining)
-        try:
-            with pytest.raises(ValueError, match='storage budget exhausted'):
-                numeric._persist_within_source_quota(tmp_path / 'lost', source_remaining_bytes=remaining)
-            assert attempts == [largest]
-            assert numeric._state == 'FAILED'
-            assert not (tmp_path / 'lost').exists()
+            assert not (tmp_path/'lost').exists()
         finally:
             for reservation in competing:
                 reservation.close()

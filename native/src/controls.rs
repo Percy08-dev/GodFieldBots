@@ -243,6 +243,7 @@ impl Parent {
                 r.require("weights_sha256")?,
                 "generation weights identity mismatch",
             )?;
+            crate::structured_controls::pt_metadata(inference.root.require("weights")?, "weights")?;
             let receipt = registry.root.require(&number.to_string())?;
             equal(
                 receipt.require("inference_sha256")?,
@@ -259,27 +260,27 @@ impl Parent {
                 hashes.closed(
                     &[
                         "inference.json",
-                        "weights.npz",
-                        "weights.json",
+                        "weights.pt",
                         "resume.json",
-                        "resume.npz",
+                        "resume.pt",
                     ],
                     &[],
                 )?;
-                for name in [
-                    "inference.json",
-                    "weights.npz",
-                    "weights.json",
-                    "resume.json",
-                    "resume.npz",
-                ] {
-                    same_hash(sources, &path.join(name), hashes.require(name)?, control)?;
-                }
+                equal(hashes.require("inference.json")?, r.require("inference_sha256")?, "inference digest differs")?;
+                equal(hashes.require("weights.pt")?, r.require("weights_sha256")?, "weight digest differs")?;
+                sources.pin_pt(&path, inference.root.require("weights")?, "weights", control)?;
+                let resume_path = path.join("resume.json");
+                let resume = sources.json(&resume_path, false, control)?;
+                same_hash(sources, &resume_path, hashes.require("resume.json")?, control)?;
+                equal(resume.root.require("inference_digest")?, r.require("inference_sha256")?, "resume inference digest differs")?;
+                let descriptor = resume.root.require("state")?;
+                equal(hashes.require("resume.pt")?, descriptor.require("sha256")?, "resume digest differs")?;
+                sources.pin_pt(&path, descriptor, "resume", control)?;
             } else if status == "deleted" {
                 if receipt.require("deletion_intent")?.boolean()? != true
                     || [
-                        "weights.npz",
-                        "resume.npz",
+                        "weights.pt",
+                        "resume.pt",
                         "resume.json",
                         "resume.json.tmp",
                     ]
@@ -313,12 +314,11 @@ impl Parent {
                     u.require("collection_manifest_sha256")?,
                     control,
                 )?;
-                same_hash(
-                    sources,
-                    &directory.join(string(u, "numeric")?).join("rollout.json"),
-                    u.require("numeric_sha256")?,
-                    control,
-                )?;
+                let numeric = directory.join(string(u, "numeric")?);
+                let manifest_path = numeric.join("rollout.json");
+                let numeric_manifest = sources.json(&manifest_path, false, control)?;
+                same_hash(sources, &manifest_path, u.require("numeric_sha256")?, control)?;
+                sources.pin_pt(&numeric, numeric_manifest.root.require("data")?, "rollout", control)?;
                 cumulative += u
                     .require("accepted_decisions")?
                     .integer(1, u64::MAX as i128)?;

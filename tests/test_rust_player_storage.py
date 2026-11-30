@@ -112,6 +112,43 @@ def test_one_native_recording_account_external_resize_and_explicit_release():
         runtime.join()
 
 
+def test_native_pack_index_is_inserted_without_decompression(tmp_path, monkeypatch):
+    from gf_simulator_client.rust_player import RustPlayerRuntime
+    from gf_training import group_pack_db, group_pack_worker
+    from tests.test_rust_player_runtime import runtime_config
+
+    def unexpected_decode(*args):
+        pytest.fail("SQLite submission must use the Native encoder's index")
+
+    monkeypatch.setattr(group_pack_db, "inspect_pack", unexpected_decode)
+    runtime = RustPlayerRuntime(runtime_config())
+    writer = runtime._native._rollout_writer(8 * MIB)
+    db = group_pack_worker.GroupPackDatabase(max_owned_bytes=64 * MIB)
+    deadline = time.monotonic() + 10
+    settings = StorageSettings(db_root=tmp_path / "catalog", ram_root=tmp_path / "ram")
+    directory = tmp_path / "collection"
+    directory.mkdir()
+    try:
+        db.execute({"version": 1, "request_id": 0, "command": "init", "directory": str(directory),
+                    "run_id": "run", "deadline": deadline,
+                    "settings": asdict(settings) | {"db_root": str(settings.db_root), "ram_root": str(settings.ram_root)}})
+        pack = writer.pack([("journal", "e1/journal", b"trial data")], MIB, deadline)
+        request = {"version": 1, "request_id": 1, "command": "submit", "group_id": "pair",
+                   "raw_bytes": pack.raw_bytes, "record": {}, "episodes": [
+                       {"episode_id": "e1", "game_id": "game", "record": {}}]}
+        db.execute_native_group(request, pack)
+        db.execute_native_group({**request, "request_id": 2}, pack)
+        assert db.db.execute("SELECT sha256, raw_bytes FROM groups").fetchone() == (pack.sha256, pack.raw_bytes)
+        assert db.db.execute("SELECT name, length FROM members").fetchall() == [("e1/journal", 10)]
+        with pytest.raises(ValueError, match="conflicting group resend"):
+            db.execute_native_group({**request, "request_id": 3, "record": {"foreign": True}}, pack)
+    finally:
+        db.close()
+        writer.finish()
+        runtime.cancel("pack test complete")
+        runtime.join()
+
+
 def test_database_transitional_readonly_survives_failed_original_close(tmp_path, monkeypatch):
     from gf_training import group_pack_worker as module
 

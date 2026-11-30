@@ -6,6 +6,7 @@ import time
 import pytest
 
 from gf_models.arrays import atomic_json, sha256
+from gf_models.pt import payload_files
 from gf_models.structured_binding import model_defaults_v2
 from tests.native_structured_support import metadata_parent
 
@@ -41,7 +42,7 @@ def test_duplicate_committed_collection_derivation_rejects_before_raw_source_sca
         # Explicit metadata-only corruption fixture: equal inference bytes are
         # possible with zero gradients. Real NPZ files remain typed/hashed; this
         # is NOT a claim that these altered records describe genuine learning.
-        for name in ('inference.json', *original_inference['weights']['files']):
+        for name in ('inference.json', *payload_files(original_inference['weights'], 'weights')):
             shutil.copyfile(zero / name, artifact / name)
         resume = json.loads((artifact / 'resume.json').read_text())
         resume['inference_digest'] = same_inference
@@ -49,7 +50,7 @@ def test_duplicate_committed_collection_derivation_rejects_before_raw_source_sca
         record_path = root / 'generations' / f'{generation:06}.json'
         record = json.loads(record_path.read_text())
         record.update(parent_sha256=previous, inference_sha256=same_inference, resume_sha256=sha256(artifact / 'resume.json'))
-        record['artifact_files'].update(original_inference['weights']['files'])
+        record['artifact_files'].update(payload_files(original_inference['weights'], 'weights'))
         record['artifact_files']['inference.json'] = same_inference
         record['artifact_files']['resume.json'] = record['resume_sha256']
         update_path = root / 'updates' / f'{generation:06}.json'

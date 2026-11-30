@@ -19,6 +19,7 @@ from gf_common.artifacts import json_bound
 from gf_common.domain import ContractError, Json, canonical, digest
 from gf_common.rust_ppo_source import source_encoder, source_mode
 from gf_models.config import ordinary_ppo_update
+from gf_models.pt import file_identity, payload_files
 from gf_training.group_pack_pool import OriginalArtifactReader, PackedArtifactPool
 from gf_training.group_pack_resources import close_resources, retain_cleanup
 from gf_training.group_pack_source import OriginalFile, PackedSource
@@ -474,17 +475,15 @@ class RustPlayerSource:
             token_charge.resize(_owned_bytes((self._rollout.model, self._rollout.episodes,
                 self._rollout.locations, self._rollout.action_config_hash, self._rollout.policy_version,
                 self._rollout.input_binding), seen))
+            identities: dict[str, tuple[int, ...]] = {}
             metadata = _write_rollout(directory, self._rollout, check=self._packing_deadline,
+                _file_identities=identities,
                 _before_manifest=self.require,
                 max_owned_bytes=local.learner.model.resources.max_owned_bytes,
                 reserve=lambda size: planning.resize(max(0, size - self._rollout.resident_bytes)))
             self.numeric_directory = directory
-            self.numeric_files = {'rollout.json': sha256(directory / 'rollout.json'), **metadata['data']['files']}
-            for name, expected in self.numeric_files.items():
-                original = OriginalFile(directory / name, self.plan.execution_deadline)
-                self._numeric_originals[name] = original
-                if original.sha256 != expected:
-                    raise ContractError('actual numeric publication differs from completed writer')
+            self.numeric_files = {'rollout.json': sha256(directory / 'rollout.json'), **payload_files(metadata['data'], 'rollout')}
+            self._hold_numeric_files(directory, metadata, identities)
             self._numeric_metadata = canonical(metadata)
             self._charges.append(budget.reserve(32 * len(self._numeric_metadata.encode()) + 65536))
             self._episode_digests = self._digests()
@@ -519,11 +518,7 @@ class RustPlayerSource:
                 self._rollout = self._numeric
             metadata, self.numeric_files = self._numeric.persist(directory)
             self.numeric_directory = directory
-            for name, expected in self.numeric_files.items():
-                original = OriginalFile(directory / name, self.plan.execution_deadline)
-                self._numeric_originals[name] = original
-                if original.sha256 != expected:
-                    raise ContractError('actual native numeric publication checksum differs')
+            self._hold_numeric_files(directory, metadata, self._numeric.file_identities)
             self._numeric_metadata = canonical(metadata)
             self._charges.append(self.registry.budget.reserve(32 * len(self._numeric_metadata.encode()) + 65536))
             self._episode_digests = self._digests()
@@ -545,11 +540,7 @@ class RustPlayerSource:
                 source_remaining_bytes=self.registry.budget.limit - self.registry.budget.used)
             metadata = written['manifest']
             self.numeric_directory, self.numeric_files = directory, written['files']
-            for name, expected in self.numeric_files.items():
-                original = OriginalFile(directory / name, self.plan.execution_deadline)
-                self._numeric_originals[name] = original
-                if original.sha256 != expected:
-                    raise ContractError('actual owned numeric6 publication checksum differs')
+            self._hold_numeric_files(directory, metadata, self._numeric.file_identities)
             self._numeric_metadata = canonical(metadata)
             self._charges.append(self.registry.budget.reserve(32 * len(self._numeric_metadata.encode()) + 65536))
             self._episode_digests = self._digests()
@@ -560,6 +551,23 @@ class RustPlayerSource:
             self.state = 'FAILED'
             vars(error)['cleanup_owner'] = self
             raise
+
+    def _hold_numeric_files(self, directory: Path, metadata: Json,
+                            identities: dict[str, tuple[int, ...]]) -> None:
+        descriptor = metadata['data']
+        for name, expected in self.numeric_files.items():
+            if name == descriptor['file']:
+                original = OriginalFile(directory / name, self.plan.execution_deadline,
+                    expected_sha256=expected, max_bytes=descriptor['size'])
+                self._numeric_originals[name] = original
+                if (original.identity.st_size != descriptor['size']
+                        or file_identity(original.identity) != identities[name] or descriptor['sha256'] != expected):
+                    raise ContractError('persisted numeric PT differs from the actual writer')
+            else:
+                original = OriginalFile(directory / name, self.plan.execution_deadline)
+                self._numeric_originals[name] = original
+                if original.sha256 != expected:
+                    raise ContractError('persisted numeric control differs from the actual writer')
 
     def _digests(self) -> tuple[str, ...]:
         from gf_training.structured_rollout import _episode_correspondence_digest
@@ -654,16 +662,11 @@ class RustPlayerSource:
                 or self._digests() != self._episode_digests
                 or output != registry.directory / 'artifacts' / f'{registry.state["updates"] + 1:06}'):
             raise ContractError('actual unchanged single-use persisted Source/local generation required')
-        # OriginalFile.hash uses two alternating 64KiB read buffers at assignment.
-        with registry.budget.reserve(128 * 1024):
-            for name, original in self._numeric_originals.items():
-                original.recheck()
-                if original.hash() != self.numeric_files[name]:
-                    raise ContractError('actual persisted numeric original hash changed')
-                original.recheck()
-            if canonical(json.loads(self._numeric_originals['rollout.json'].read(
-                    registry.config.preprocessing.max_source_file_mib * 1024**2))) != self._numeric_metadata:
-                raise ContractError('actual persisted numeric metadata changed')
+        for original in self._numeric_originals.values():
+            original.recheck()
+        if canonical(json.loads(self._numeric_originals['rollout.json'].read(
+                registry.config.preprocessing.max_source_file_mib * 1024**2))) != self._numeric_metadata:
+            raise ContractError('actual persisted numeric metadata changed')
         if self.collection.pack_verification is not None:
             self.require()  # Recheck the same held Pack after the numeric read interval.
         before = local.learner.steps

@@ -11,6 +11,7 @@ from gf_common.domain import ContractError, Json, canonical, digest, integer
 from gf_common.rust_player import LEARNED_POLICY_KINDS, deadline_seconds
 from gf_common.rust_ppo_source import source_encoder, source_mode
 from gf_models.config import PPOUpdateConfig, ordinary_ppo_update
+from gf_models.pt import payload_files
 from gf_models.structured_sealed import checksum as sealed_checksum
 from gf_models.structured_sealed import parse_sealed_object
 from gf_training.group_pack_pool import PackedArtifactPool
@@ -307,7 +308,7 @@ class ColdFinalizedRustParent:
         self._generation_sha256 = completion['generation_sha256']
         self._generations_sha256 = invocation._generation_chain_sha256
         self._files = canonical({name: checksum for name, checksum in invocation.artifact.files.items()
-            if name == 'inference.json' or name.startswith('weights-')}).encode()
+            if name == 'inference.json' or name == 'weights.pt'}).encode()
 
     def require(self) -> None:
         if self._closed or self._failed or not self._ready or self._invocation.closed:
@@ -685,7 +686,7 @@ def _audit_ordinary_update_counts(recipe: PPOUpdateConfig, previous: Json, curre
 
 def _audit_sealed_update(ownership: Any, pool: PackedArtifactPool, loaded: Any, state: Json,
                          previous: Json, current: Json, update: Json, deadline: float, *,
-                         expected: Path, record_root: Path, control_loans: list[Any]) -> Json:
+                         expected: Path, record_root: Path, control_loans: list[Any], verify_numeric_hash: bool | None = None) -> Json:
     """Normal saved audit for a writer-attested collection and a committed update."""
     from gf_common.hpo import optimizer_delta
     from gf_training.hpo_collection import selection_for_counts
@@ -764,11 +765,11 @@ def _audit_sealed_update(ownership: Any, pool: PackedArtifactPool, loaded: Any, 
     if ownership.directory / update['numeric'] != numeric.parent or update['numeric_files'].get('rollout.json') != update['numeric_sha256']:
         raise ContractError('sealed PPO numeric manifest path or checksum differs')
     header, _ = _read(numeric, pool.budget, deadline, update['numeric_sha256'], loans=control_loans)
-    shard_files = header['data']['files']
+    shard_files = payload_files(header['data'], 'rollout')
     if (header['schema_version'] != (8 if hpo else 7) or header.get('ppo_source') != proof['ppo_source']
             or shard_files != {name: sha for name, sha in update['numeric_files'].items() if name != 'rollout.json'}):
         raise ContractError('sealed PPO numeric manifest differs from the committed recipe or file inventory')
-    verify_numeric_files(numeric.parent, shard_files, deadline=deadline, budget=pool.budget)
+    verify_numeric_files(numeric.parent, header['data'], deadline=deadline, budget=pool.budget, verify_hash=verify_numeric_hash)
     del header, shard_files
     for loan in control_loans[mark:]:
         loan.close()
@@ -787,7 +788,6 @@ def _audit_update_data(originals: Any, ownership: Any, pool: PackedArtifactPool,
     from gf_common.group_pack_game import storage_binding
     from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as layout
     from gf_models.structured_artifacts import semantics_v3
-    from gf_models.structured_sealed import basename
     from gf_training.structured_rollout import _source_correspondence, read_game_rollout
     hpo = getattr(loaded.config, 'hpo_spec', {}).get('schema_version') == 6
     proof, generation = update['source_proof'], current['generation']
@@ -818,14 +818,7 @@ def _audit_update_data(originals: Any, ownership: Any, pool: PackedArtifactPool,
     numeric = ownership.directory / update['numeric']
     if numeric != ownership.directory / 'numeric' / f'batch-{generation - 1:06}':
         raise ContractError('cold numeric directory differs from exact batch')
-    for name, checksum in update['numeric_files'].items():
-        basename(name)
-        original = OriginalFile(numeric / name, deadline)
-        try:
-            if original.sha256 != checksum:
-                raise ContractError('cold numeric original checksum differs')
-        finally:
-            original.close()
+    source_options['_expected_files'] = update['numeric_files']
     if hpo:
         # Raw has positively retired; reconstruction shares the SAME Source
         # with retained controls/Originals, rather than the live bank envelope.
@@ -1109,7 +1102,8 @@ def _audit_committed_data(context: Any, ownership: Any, pool: PackedArtifactPool
     return current, parent_sha, chain_digest.hexdigest(), updates, empty_pack
 
 
-def _audit_saved_data(parent: Path, loaded: Any, state: Json, current: Json, scan: Any) -> Any:
+def _audit_saved_data(parent: Path, loaded: Any, state: Json, current: Json, scan: Any, *,
+                      decode: bool = True) -> Any:
     """Existing full saved tensor/optimizer/RNG checks under the actual caller scan."""
     from gf_common.card_instance_rules import card_instance_rules
     from gf_models.structured_sealed import (
@@ -1123,13 +1117,13 @@ def _audit_saved_data(parent: Path, loaded: Any, state: Json, current: Json, sca
         recipe = loaded.config.hpo_spec['training_recipe']
         artifact = inspect_retained_game_artifact_v4(target,
             expected_inference_digest=current['inference_sha256'], actions=loaded.config.actions,
-            rules=card_instance_rules(), scan=scan, training_recipe=recipe,
+            rules=card_instance_rules(), scan=scan, _decode=decode, _verify_hashes=None if decode else False, training_recipe=recipe,
             optimizer_recipe=adam_recipe(recipe['adam_learning_rate'], recipe['adam_beta1'],
                 recipe['adam_beta2'], recipe['adam_epsilon']))
     else:
         artifact = inspect_retained_game_artifact_v3(target,
             expected_inference_digest=current['inference_sha256'], actions=loaded.config.actions,
-            rules=card_instance_rules(), scan=scan)
+            rules=card_instance_rules(), scan=scan, _decode=decode, _verify_hashes=None if decode else False)
     assert artifact.resume is not None
     if (artifact.files != current['artifact_files'] or artifact.resume['resume_identity'] != state['resume_identity']
             or (not hpo and current['accepted_decisions'] != state['accepted_decisions'])
@@ -1140,7 +1134,7 @@ def _audit_saved_data(parent: Path, loaded: Any, state: Json, current: Json, sca
 
 
 def finalize_cold(control: HostControl, cold: ColdContinuation, *, loaded: Any) -> ColdFinalizedRustInvocation | ColdFinalizedRustParent:
-    """Actual fixed cold entry; full ordinary data audit, no Torch/CUDA calls."""
+    """Actual fixed cold entry with CPU-only PT and Source audit."""
     import hashlib
     from types import SimpleNamespace
 
@@ -1188,10 +1182,12 @@ def finalize_cold(control: HostControl, cold: ColdContinuation, *, loaded: Any) 
         scan = result._open_saved_scan(deadline)
         target = parent / 'artifacts' / f'{state["updates"]:06}'
         artifact = _audit_saved_data(parent, loaded, state, current, scan)
+        from gf_models.pt import file_identity
         for name, checksum in artifact.files.items():
-            original = OriginalFile(target / name, deadline)
+            path = target / name
+            original = OriginalFile(path, deadline, expected_sha256=checksum)
             result._held.append(original)
-            if original.sha256 != checksum:
+            if file_identity(original.identity) != scan.original_identity(path):
                 raise ContractError('cold held saved original changed')
         result.artifact = artifact
         audit = {'schema_version': 1, 'kind': 'rust-player-cold-audit-v1', 'run_id': state['run_id'],

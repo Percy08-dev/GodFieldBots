@@ -246,7 +246,7 @@ def test_reused_checkpoint_revalidates_original_weight_hash(tmp_path):
         await worker.close()
         manifest = json.loads((tmp_path / 'component-checkpoint/inference.json').read_text())
         # Corrupt the actual file named by ordinary artifact metadata.
-        weights = tmp_path / 'component-checkpoint' / manifest['weights']['shards'][0]['file']
+        weights = tmp_path / 'component-checkpoint' / manifest['weights']['file']
         weights.write_bytes(weights.read_bytes() + b'corrupt')
         next_worker = logical(pool, kind='mlp', options=options)
         with pytest.raises(ContractError, match='worker error'):

@@ -169,12 +169,19 @@ def diagnostic_dataset4(root: Path, *, prune_middle: bool = False) -> Path:
         for row in parent['generations']:
             number = row['generation']
             artifacts = directory/'artifacts'/f'{number:06}'
-            files = {name: write(artifacts/name, {}) for name in ('inference.json', 'resume.json')}
-            if prune_middle:
-                for name in ('weights-000000.npz', 'weights-000000.json', 'resume-000000.npz', 'resume-000000.json'):
-                    files[name] = write(artifacts/name, {'UNADMITTED': True})
-                files['inference.json'] = write(artifacts/'inference.json', {'weights': {'files': {
-                    k: v for k, v in files.items() if k.startswith('weights-')}}})
+            descriptors = {}
+            files = {}
+            artifacts.mkdir(parents=True, exist_ok=True)
+            for kind in ('weights', 'resume'):
+                name = f'{kind}.pt'
+                raw = b'unadmitted producer storage test bytes'
+                (artifacts / name).write_bytes(raw)
+                files[name] = digest(raw)
+                descriptors[kind] = {'format': 'torch-weights-only-v1', 'file': name,
+                    'size': len(raw), 'tensor_bytes': 8, 'sha256': files[name]}
+            files['inference.json'] = write(artifacts/'inference.json', {'weights': descriptors['weights']})
+            files['resume.json'] = write(artifacts/'resume.json', {
+                'inference_digest': files['inference.json'], 'state': descriptors['resume']})
             row.update(inference_sha256=files['inference.json'], resume_sha256=files['resume.json'],
                 update_sha256=None if number == 0 else write(directory/'updates'/f'{number:06}.json', {}),
                 artifact_files_sha256=object_digest(files))
@@ -228,8 +235,13 @@ def diagnostic_dataset4(root: Path, *, prune_middle: bool = False) -> Path:
             row['original_correspondence'] = game.final_correspondence(row['manifest_sha256'], ['e'*64]*64, packed=True)
         else:
             numeric = root/f'numeric-{index}'
-            sha = write(numeric/'rollout.json', {})
-            row['numeric'] = {'directory': str(numeric), 'sha256': sha, 'files': {'rollout.json': sha}}
+            data = b'unadmitted rollout storage audit bytes'
+            descriptor = {'format': 'torch-weights-only-v1', 'file': 'rollout.pt', 'size': len(data),
+                'tensor_bytes': 8, 'sha256': digest(data)}
+            sha = write(numeric/'rollout.json', {'data': descriptor})
+            (numeric/'rollout.pt').write_bytes(data)
+            row['numeric'] = {'directory': str(numeric), 'sha256': sha, 'files': {
+                'rollout.json': sha, 'rollout.pt': descriptor['sha256']}}
     value['source_set_sha256'] = game.source_identity(value['parents'], value['collections'])
     value['shared_generation'] = game.shared_generation(value['parents'], value['collections'])
     value['content_sha256'] = object_digest({k: v for k, v in value.items() if k != 'content_sha256'})

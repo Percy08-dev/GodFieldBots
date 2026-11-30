@@ -31,7 +31,7 @@ def test_three_models_metadata_and_no_npz_claim(tmp_path, kind):
         assert result['model'] == json.loads(json.dumps(inference['model']))
         assert result['state']['seed'] == state['seed'] and result['state']['config_sha256'] == state['config_sha256']
         assert result['generations'][0]['inference_sha256'] == record['inference_sha256']
-        assert result['npz_validated'] is result['journal5_validated'] is result['qualified'] is False
+        assert result['pt_decoded'] is result['journal5_validated'] is result['qualified'] is False
         assert result['kind'] == 'structured-parent-controls' and result['parent_qualification'] == 'not_performed'
         owner.recheck()
         assert owner._session.used_bytes() >= owner._session.control_reserved_bytes() > 0
@@ -135,8 +135,11 @@ def test_partial_uninitialized_adam_metadata_from_actual_c1(tmp_path, make_input
     monkeypatch.setattr(support, 'records_for', lambda *args, **kwargs: records_for(*args, empty=True, events=False, **kwargs))
     parent, _ = support.make_chain(tmp_path, make_input, updates=1)
     resume = json.loads((parent / 'artifacts/000001/resume.json').read_text())
-    assert resume['parameter_states']['event_encoder.weight_ih_l0'] == {'present': False}
-    assert any(item['present'] for item in resume['parameter_states'].values())
+    from gf_models.pt import read_pt
+    pt = read_pt(parent/'artifacts/000001', 'resume', resume['state'])
+    presence = {pt['parameter_names'][idx] for idx in pt['optimizer']['state']}
+    assert 'event_encoder.weight_ih_l0' not in presence
+    assert presence
     with NativeStructuredControls(parent, SETTINGS, deadline=time.monotonic() + 60) as owner:
         assert owner.result['state']['optimizer_steps'] == 4
 
@@ -310,15 +313,11 @@ def test_embedded_recipe_golden_and_build_source_binding():
     assert 'assets/structured-token-recipe-public-exact-v2.json' in script
 
 
-def test_native_actual_historical62_parent_uses_exact_old_descriptor():
+def test_native_actual_historical62_parent_requires_original_revision():
     from tests.test_structured_history_compat import ROOT
-    with NativeStructuredControls(ROOT, SETTINGS, deadline=time.monotonic() + 60) as owner:
-        value = owner.result
-        original = json.loads((ROOT / 'artifacts/000000/inference.json').read_text())
-        assert value['model'] == original['model']
-        assert value['semantics']['token_signature'] == original['token_signature']
-        assert 'aggregate_recipe' not in value['model']['event']
-        assert value['state']['updates'] == 2 and value['generations'][1]['artifact_status'] == 'deleted'
+    with (pytest.raises(ContractError, match='unsupported neural persistence.*original run revision'),
+          NativeStructuredControls(ROOT, SETTINGS, deadline=time.monotonic() + 60)):
+        pytest.fail('old NPZ checkpoint reached structural admission')
 
 
 @pytest.fixture
@@ -374,32 +373,21 @@ def test_named_parameter_and_adam_descriptor_metadata_is_strict(tmp_path, mutati
     artifact = root / 'artifacts/000000'
     inference = json.loads((artifact / 'inference.json').read_text())
     resume = json.loads((artifact / 'resume.json').read_text())
-    if mutation in ('name', 'shape', 'dtype'):
-        shard = inference['weights']['shards'][0]
-        arrays = shard['metadata']['arrays']
-        name = next(iter(arrays))
-        if mutation == 'name':
-            arrays[name + '.unknown'] = arrays.pop(name)
-        elif mutation == 'shape':
-            arrays[name]['shape'] = [1]
-            arrays[name]['bytes'] = 4
-        else:
-            arrays[name]['dtype'] = 'int64'
-            arrays[name]['bytes'] *= 2
-        atomic_json(artifact / shard['file'].replace('.npz', '.json'), shard['metadata'])
-        inference['weights']['files'][shard['file'].replace('.npz', '.json')] = sha256(artifact / shard['file'].replace('.npz', '.json'))
-        atomic_json(artifact / 'inference.json', inference)
-        resume['inference_digest'] = sha256(artifact / 'inference.json')
+    if mutation == 'name':
+        inference['weights']['file'] = '../weights.pt'
+    elif mutation == 'shape':
+        inference['weights']['tensor_bytes'] -= 4
+    elif mutation == 'dtype':
+        inference['weights']['tensor_bytes'] = 'float32'
     elif mutation == 'adam_presence':
-        name = next(iter(resume['parameter_states']))
-        resume['parameter_states'][name]['present'] = 0
+        resume['parameter_states'] = {}
     else:
-        resume['state']['shards'][0]['metadata']['arrays']['rng.torch_cpu']['dtype'] = None
+        resume['state']['tensor_bytes'] = None
+    atomic_json(artifact / 'inference.json', inference)
+    resume['inference_digest'] = sha256(artifact / 'inference.json')
     atomic_json(artifact / 'resume.json', resume)
     record['inference_sha256'] = record['artifact_files']['inference.json'] = sha256(artifact / 'inference.json')
     record['resume_sha256'] = record['artifact_files']['resume.json'] = sha256(artifact / 'resume.json')
-    if mutation in ('name', 'shape', 'dtype'):
-        record['artifact_files'].update(inference['weights']['files'])
     atomic_json(root / 'generations/000000.json', record)
     state['generation_sha256'] = sha256(root / 'generations/000000.json')
     atomic_json(root / 'run.json', state)
@@ -496,13 +484,13 @@ def test_owner_work_deadline_bounds_cancel_constructor_and_rechecks(tmp_path, mo
     assert owner._closed and owner._session.used_bytes() == 0
 
 
-def test_empty_collection_relative_path_rejected_by_native_and_python(tmp_path):
+def test_empty_collection_relative_path_rejected_by_native_and_python(tmp_path, make_input):
     import shutil
 
     from gf_training.structured_lineage import validate_component_chain
-    from tests.test_structured_history_compat import ROOT
-    root = tmp_path / 'parent'
-    shutil.copytree(ROOT, root)
+    from tests.structured_lineage_support import make_chain
+    pytest.importorskip('torch')
+    root, _ = make_chain(tmp_path, make_input, updates=2)
     update_path = root / 'updates/000001.json'
     update = json.loads(update_path.read_text())
     shutil.copyfile(root / update['collection'] / 'manifest.json', root / 'manifest.json')

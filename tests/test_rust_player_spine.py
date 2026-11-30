@@ -29,7 +29,7 @@ def prepare_cpu_source(root: Path, supervisor: Path, *, common: bool = False) ->
     text += f'\ndb_root = "{root / "database"}"\nram_root = "{root / "ram"}"\n'
     input_path = root / 'component-config.toml'
     input_path.write_text(text)
-    mode = ({'ppo_source': {'training_data': 'rust-ppo-training-v1', 'audit': 'sealed-pack-sha256-v1'}}
+    mode = ({'ppo_source': {'training_data': 'rust-ppo-training-v1', 'audit': 'sealed-pack-custody-v2'}}
         if os.environ.get('GFB_TEST_RUST_PPO_PARITY') == '1' and not common else {})
     loaded = load_config(input_path, {
         "run": {"concurrency": 1, "player_runtime": declaration, "output_dir": str(root / "parent"), **mode},

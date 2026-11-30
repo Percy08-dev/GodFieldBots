@@ -5,23 +5,22 @@ import hashlib
 import json
 import os
 import time
+import weakref
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from gf_common.artifacts import ArtifactAdmission, json_bound
 from gf_common.domain import ContractError, Json, canonical, digest, integer
 from gf_common.ram_bank import MAX_BANK_BYTES, ReadonlyRamBankSet
+from gf_models.adam_state import capture_adam, capture_weights, stat_identities
 from gf_models.arrays import MAX_ARRAY_BYTES, sha256
+from gf_models.pt import payload_files, save_pt, tensor_storage_bytes, tensor_storages
 from gf_models.sharded_arrays import (
-    _write_producer_bundle,
     create_output_directory,
     write_owned_json,
 )
 from gf_models.structured_artifacts import (
-    _cpu_array,
     _validate_shuffle_owner,
     producer_identity,
     validate_save_context,
@@ -40,16 +39,22 @@ def _backings(banks: ReadonlyRamBankSet) -> tuple[tuple[int, int, int], ...]:
 
 class OwnedSaveAck:
     """Issued only after this snapshot's actual writer completes all files."""
-    def __init__(self, token: object, snapshot: OwnedModelSnapshot, writer: object, files: Json, inference_manifest: Json) -> None:
+    def __init__(self, token: object, snapshot: OwnedModelSnapshot, writer: object, files: Json, inference_manifest: Json, resume_manifest: Json) -> None:
         if token is not _TOKEN or snapshot._writer is not writer:
             raise ContractError('actual snapshot writer completion required')
         self._snapshot, self._writer = snapshot, writer
         self._files = canonical(files).encode()
+        self._resume_manifest = (canonical(resume_manifest) + '\n').encode()
+        if hashlib.sha256(self._resume_manifest).hexdigest() != files['resume.json']:
+            raise ContractError('actual resume writer manifest/hash differs')
         self._inference_manifest=(canonical(inference_manifest)+'\n').encode()
         if hashlib.sha256(self._inference_manifest).hexdigest()!=files['inference.json']:
             raise ContractError('actual inference writer manifest/hash differs')
         self.generation, self.optimizer_steps = snapshot.generation, snapshot.optimizer_steps
-        self._inference, self._resume = _backings(snapshot.inference), _backings(snapshot.resume)
+        self._inference, self._resume = _backings(snapshot.inference), snapshot.resume
+        self.file_identities = stat_identities(snapshot._save_directory, files)
+        if any(self.file_identities[name] != expected for name, expected in snapshot._file_identities.items()):
+            raise ContractError('actual checkpoint PT changed before save completion')
 
     @property
     def files(self) -> Json:
@@ -62,31 +67,37 @@ class OwnedSaveAck:
     def require(self, snapshot: OwnedModelSnapshot) -> None:
         if (snapshot is not self._snapshot or snapshot.save_ack is not self or snapshot._writer is not self._writer
                 or self.generation != snapshot.generation or self.optimizer_steps != snapshot.optimizer_steps
-                or self._inference != _backings(snapshot.inference) or self._resume != _backings(snapshot.resume)):
+                or self._inference != _backings(snapshot.inference) or self._resume is not snapshot.resume):
             raise ContractError('save ACK differs from actual writer/snapshot/generation/backings')
 
 
 class OwnedModelSnapshot:
     def __init__(self, token: object, learner: Any, inference: ReadonlyRamBankSet,
-                 resume: ReadonlyRamBankSet, inference_metadata: Json, resume_metadata: Json,
-                 *, generation: int, budget: ArtifactAdmission, reservation: Any) -> None:
+                 resume: Json, inference_metadata: Json, resume_metadata: Json,
+                 *, generation: int, budget: ArtifactAdmission, reservation: Any, resume_reservation: Any) -> None:
         if token is not _TOKEN:
             raise ContractError('snapshot must originate at actual learner export')
-        self.inference, self.resume = inference, resume
+        self.inference = inference
+        self.resume: Json | None = resume
         self.generation, self.optimizer_steps = generation, learner.steps
         self._inference_metadata = canonical(inference_metadata).encode()
         self._resume_metadata = canonical(resume_metadata).encode()
         self._learner, self._budget, self._reservation = learner, budget, reservation
+        self._resume_reservation = resume_reservation
+        resume_storages = tensor_storages(resume)
+        self._resume_bytes = sum(storage.nbytes() for storage in resume_storages)
+        self._resume_storages: tuple[weakref.ReferenceType[Any], ...] | None = tuple(
+            weakref.ref(storage) for storage in resume_storages)
         self.timings: dict[str,float] = {}
         self._save_budget_limit = 512*1024**2
-        self.resident_bytes = inference.admitted_bytes+resume.admitted_bytes+16*json_bound((inference_metadata,resume_metadata))+65536
+        self.resident_bytes = inference.admitted_bytes+self._resume_bytes+16*json_bound((inference_metadata,resume_metadata))+65536
         self._manifest_reservation: Any = None
         self._writer: object | None = None
         self.save_ack: OwnedSaveAck | None = None
         self._actor_capability: Any = None
         self._state = 'SEALED'
         self.identity = digest({'generation': generation, 'steps': self.optimizer_steps,
-            'inference': _backings(inference), 'resume': _backings(resume),
+            'inference': _backings(inference), 'resume_tensor_bytes': self._resume_bytes,
             'inference_metadata': inference_metadata, 'resume_metadata': resume_metadata})
 
     @property
@@ -121,31 +132,35 @@ class OwnedModelSnapshot:
         started = time.perf_counter()
         self._state, self._writer = 'FAILED', object()
         integer(shard_bytes, 1, MAX_ARRAY_BYTES)
-        scratch = (35 * min(shard_bytes, max(self.inference.size, self.resume.size))
-            + 32 * (len(self._inference_metadata) + len(self._resume_metadata)) + 65536)
+        scratch = self.inference.size + 32 * (len(self._inference_metadata) + len(self._resume_metadata)) + 65536
+        self._save_directory = directory
+        assert self.resume is not None
+        import torch
         try:
             if self.resident_bytes+scratch>self._save_budget_limit:
                 raise ContractError('owned snapshot/save aggregate envelope exceeded before codec')
             with self._budget.reserve(scratch):
                 create_output_directory(directory, 'inference.json')
+                self._file_identities: dict[str, tuple[int, ...]] = {}
                 inference = json.loads(self._inference_metadata)
-                inference['weights'] = _write_producer_bundle(directory, 'weights',
-                    {name: self.inference.array(name) for name in self.inference.names}, shard_bytes=shard_bytes)
+                inference['weights'] = save_pt(directory, 'weights',
+                    {name: torch.from_numpy(self.inference.array(name).copy())
+                        for name in self.resume['parameter_names']},
+                    identities=self._file_identities)
                 write_owned_json(directory/'inference.json', inference)
                 inference_digest = sha256(directory/'inference.json')
                 resume = json.loads(self._resume_metadata)
                 resume['inference_digest'] = inference_digest
-                resume['state'] = _write_producer_bundle(directory, 'resume',
-                    {name: self.resume.array(name) for name in self.resume.names}, shard_bytes=shard_bytes)
+                resume['state'] = save_pt(directory, 'resume', self.resume, identities=self._file_identities)
                 write_owned_json(directory/'resume.json', resume)
-                files = {**inference['weights']['files'], **resume['state']['files'],
+                files = {**payload_files(inference['weights'], 'weights'), **payload_files(resume['state'], 'resume'),
                     'inference.json': inference_digest, 'resume.json': sha256(directory/'resume.json')}
                 manifest_charge=32*json_bound(inference)+65536
                 if self.resident_bytes+scratch+manifest_charge>self._save_budget_limit:
                     raise ContractError('owned saved inference metadata exceeds aggregate save envelope')
                 self._manifest_reservation=self._budget.reserve(manifest_charge)
                 self.resident_bytes+=manifest_charge
-                ack = OwnedSaveAck(_TOKEN, self, self._writer, files, inference)
+                ack = OwnedSaveAck(_TOKEN, self, self._writer, files, inference, resume)
             self.save_ack, self._state = ack, 'SAVED'
             self.timings['save_seconds'] = time.perf_counter()-started
             return ack
@@ -153,9 +168,20 @@ class OwnedModelSnapshot:
             self._learner._owned_failed = True
             raise
 
+    def retire_resume(self) -> None:
+        if self._resume_storages is not None:
+            self.resume = None
+            if self.save_ack is not None:
+                self.save_ack._resume = None
+            if any(storage() is not None for storage in self._resume_storages):
+                raise BufferError('live saved resume tensor storage still owns its reservation')
+            self._resume_reservation.close()
+            self._resume_storages = None
+            self.resident_bytes -= self._resume_bytes
+
     def close(self) -> None:
         self.inference.close()
-        self.resume.close()
+        self.retire_resume()
         self._reservation.close()
         if self._manifest_reservation is not None: self._manifest_reservation.close()
         if self._actor_capability is not None:
@@ -196,21 +222,22 @@ def export_learner_snapshot(learner: Any, *, budget: ArtifactAdmission,
     _validate_shuffle_owner(learner.shuffle)
     learner.synchronize()
     learner._owned_source_budget=budget
-    # Reserve the complete CPU export envelope before ANY model/Adam/RNG copy.
-    with budget.reserve(estimate['additional_bytes']):
-        weights = {name: _cpu_array(tensor) for name, tensor in learner.network.state_dict().items()}
-        state = {'rng.torch_cpu': _cpu_array(learner.torch.get_rng_state())}
-        cuda = learner.torch.cuda.get_rng_state_all() if devices else []
-        state.update({f'rng.torch_cuda.{index}': _cpu_array(value) for index, value in enumerate(cuda)})
-        presence = {}
-        for name, parameter in learner.network.named_parameters():
-            values = learner.optimizer.state.get(parameter)
-            presence[name] = {'present': bool(values)}
-            if values:
-                step = integer(int(values['step'].item()), 1, learner.steps)
-                state[f'adam.{name}.step'] = np.asarray(step, np.int64)
-                for key in ('exp_avg', 'exp_avg_sq'):
-                    state[f'adam.{name}.{key}'] = _cpu_array(values[key])
+    live_adam_bytes = sum(tensor.numel() * tensor.element_size()
+        for state in learner.optimizer.state.values() for tensor in state.values())
+    resume_upper = live_adam_bytes + (devices + 1) * 65536
+    export_bytes = estimate['weights_bytes'] + estimate['metadata_bytes']
+    resume_reservation = budget.reserve(resume_upper)
+    inference = reservation = export_reservation = None
+    try:
+        export_reservation = budget.reserve(export_bytes)
+        weights = {name: tensor.numpy() for name, tensor in capture_weights(learner.network).items()}
+        state = capture_adam(learner.network, learner.optimizer, learner.shuffle, learner.steps, learner.binding.device)
+        resume_bytes = tensor_storage_bytes(state)
+        if resume_bytes > resume_upper:
+            raise ContractError('Torch RNG export exceeds its pinned reservation')
+        shrink = getattr(resume_reservation, 'resize', None) or getattr(resume_reservation, 'shrink', None)
+        if shrink is not None:
+            shrink(resume_bytes)
         context = learner._context
         common = {'schema_version': context.schema, **context.classification(), **context.semantics(learner.model),
             'action_config_hash': learner.action_config_hash}
@@ -220,28 +247,31 @@ def export_learner_snapshot(learner: Any, *, budget: ArtifactAdmission,
         resume_metadata = {**common, 'kind': 'structured-resume', **options['_resume_metadata'],
             'model': asdict(learner.model), 'binding': asdict(learner.binding), 'resume_identity': learner.resume_identity,
             'producer': producer_identity(), 'optimizer_steps': learner.steps, 'optimizer_recipe': recipe,
-            'parameter_states': presence, 'cuda_rng_count': len(cuda), 'shuffle_rng': learner.shuffle.bit_generator.state}
+            'cuda_rng_count': len(state['torch_cuda_rng'])}
         metadata_charge=16*json_bound((inference_metadata,resume_metadata))+65536
-        names=len(weights)+len(state)
-        backing_count=(len(weights)+255)//256+(len(state)+255)//256
-        bank_charge=sum(array.nbytes for array in (*weights.values(),*state.values()))+1088*names+(65536+4096)*backing_count
-        if estimate['additional_bytes']+metadata_charge+bank_charge>save_budget_bytes:
+        names = len(weights)
+        backing_count = (names + 255) // 256
+        bank_charge = sum(array.nbytes for array in weights.values()) + 1088 * names + (65536 + 4096) * backing_count
+        if export_bytes + resume_bytes + metadata_charge + bank_charge > save_budget_bytes:
             raise ContractError('owned export/metadata/bank aggregate envelope exceeded before memfd')
         reservation = budget.reserve(metadata_charge)
-        inference = resume = None
-        try:
-            inference = ReadonlyRamBankSet.build(weights, budget, max_bytes=min(MAX_BANK_BYTES,save_budget_bytes))
-            resume = ReadonlyRamBankSet.build(state, budget, max_bytes=min(MAX_BANK_BYTES,save_budget_bytes-inference.admitted_bytes))
-            output = OwnedModelSnapshot(_TOKEN, learner, inference, resume, inference_metadata, resume_metadata,
-                generation=getattr(learner, '_owned_generation', 0), budget=budget, reservation=reservation)
-            output._save_budget_limit = save_budget_bytes
-            output.timings['snapshot_seconds'] = time.perf_counter()-started
-            learner._owned_snapshot = output
-            return output
-        except BaseException:
-            if inference is not None:
-                inference.close()
-            if resume is not None:
-                resume.close()
+        inference = ReadonlyRamBankSet.build(weights, budget, max_bytes=min(MAX_BANK_BYTES,save_budget_bytes))
+        del weights
+        export_reservation.close()
+        export_reservation = None
+        output = OwnedModelSnapshot(_TOKEN, learner, inference, state, inference_metadata, resume_metadata,
+            generation=getattr(learner, '_owned_generation', 0), budget=budget, reservation=reservation,
+            resume_reservation=resume_reservation)
+        output._save_budget_limit = save_budget_bytes
+        output.timings['snapshot_seconds'] = time.perf_counter()-started
+        learner._owned_snapshot = output
+        return output
+    except BaseException:
+        if inference is not None:
+            inference.close()
+        resume_reservation.close()
+        if export_reservation is not None:
+            export_reservation.close()
+        if reservation is not None:
             reservation.close()
-            raise
+        raise

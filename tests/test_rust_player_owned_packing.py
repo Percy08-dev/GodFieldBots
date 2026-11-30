@@ -11,6 +11,7 @@ import pytest
 from gf_common.domain import ContractError, digest
 from gf_common.structured import CandidateTable, Selection
 from gf_common.structured_tokens import tokenize_table
+from gf_models.pt import payload_files
 from gf_training.structured_rollout import (
     StructuredRollout,
     _write_rollout,
@@ -131,7 +132,7 @@ def test_final_guard_and_capacity_refuse_before_completed_manifest(tmp_path, fai
     def guard():
         nonlocal expired
         callbacks.append('full')
-        assert list(target.glob('rollout*.npz'))  # Shards precede completion guard.
+        assert (target / 'rollout.pt').is_file()  # The payload precedes the completion guard.
         assert not (target/'rollout.json').exists()
         if failure == 'guard':
             raise OSError('original changed')
@@ -161,7 +162,7 @@ def test_source_persist_uses_deadline_loops_full_completion_guard_and_numeric_or
         boundaries.append('entry' if source._rollout is None else 'completion')
         assert not (target/'rollout.json').exists()
         if source._rollout is not None:
-            assert list(target.glob('rollout*.npz'))
+            assert (target / 'rollout.pt').is_file()
     source.collection.require = full
     ticks = []
     actual_deadline = source._packing_deadline
@@ -176,7 +177,7 @@ def test_source_persist_uses_deadline_loops_full_completion_guard_and_numeric_or
         assert boundaries == ['entry', 'completion']
         assert events == ['parent', 'parent']
         assert len(ticks) > 50 and source.state == 'PERSISTED'
-        assert set(source._numeric_originals) == {'rollout.json', *metadata['data']['files']}
+        assert set(source._numeric_originals) == {'rollout.json', *payload_files(metadata['data'], 'rollout')}
         for name, original in source._numeric_originals.items():
             original.recheck()
             assert original.sha256 == source.numeric_files[name]

@@ -1387,51 +1387,66 @@ class RustPlayerStorage:
             raise ContractError("duplicate learner trajectory game identity")
         return rows
 
-    def bind_contexts(self, contexts: tuple[EpisodeEncodingContext, ...]) -> None:
-        """Bind one actual complete group before any original native admission."""
+    def bind_contexts(self, contexts: tuple[EpisodeEncodingContext, ...], *, shared: bool = False) -> None:
+        """Bind one complete group or the entire shared-server plan before admission."""
         if not self.deferred_contexts:
             raise ContractError("late contexts require explicit deferred mode")
-        self._rpc("contexts", contexts)
+        self._rpc("contexts", (contexts, shared))
 
-    def _bind_contexts(self, contexts: tuple[EpisodeEncodingContext, ...]) -> None:
+    def _bind_contexts(self, contexts: tuple[EpisodeEncodingContext, ...], shared: bool) -> None:
         if type(contexts) is not tuple or not contexts or any(type(c) is not EpisodeEncodingContext for c in contexts):
             raise ContractError("actual immutable episode contexts required")
         names = {c.episode_id for c in contexts}
         if len(names) != len(contexts) or any(name not in self.group_for for name in names):
             raise ContractError("duplicate or unplanned episode context")
-        group = self.group_for[contexts[0].episode_id]
-        if names != set(group.episodes) or any(name in self.encoders for name in names):
-            raise ContractError("complete previously unbound group contexts required")
+        expected_names = self.group_for.keys() if shared else set(self.group_for[contexts[0].episode_id].episodes)
+        if names != expected_names or any(name in self.encoders for name in names):
+            raise ContractError("complete previously unbound episode contexts required")
         if any(self.runtime.game_admission_attempted(c.run_id, c.trial, c.episode_id) for c in contexts):
             raise ContractError("actual native admission already attempted before context binding")
         if any(c.run_id != self.run_id or episode_encoding_plan(c) != self._context_plans[c.episode_id]
                 for c in contexts):
             raise ContractError("actual group context differs from original controls/policy plan")
+        shared_receipt = None
+        if shared:
+            first = contexts[0]
+            if (not is_shared_contract(first.actions.action_contract)
+                    or any(context.runtime_evidence is not first.runtime_evidence
+                           or context.actions.action_contract != first.actions.action_contract for context in contexts)):
+                raise ContractError("shared cohort requires one executed runtime receipt")
+            shared_receipt = validate_runtime_receipt(first.runtime_evidence, require_executed=True,
+                expected_contract=first.actions.action_contract)
         staged: dict[str, CanonicalEpisodeEncoder] = {}
         for context in contexts:
             # Own immutable controls, not caller-mutated receipt/policy dicts.
             policies = tuple(PolicyJournalContext(clone(p.native), clone(p.journal))
                 for p in context.policies)
+            receipt = shared_receipt if shared_receipt is not None else validate_runtime_receipt(
+                context.runtime_evidence, require_executed=True, expected_contract=context.actions.action_contract)
             context = replace(context, numeric_costs=clone(context.numeric_costs),
-                runtime_evidence=clone(context.runtime_evidence), clock=clone(context.clock),
+                runtime_evidence=receipt, clock=clone(context.clock),
                 policies=(policies[0], policies[1]))
-            receipt = validate_runtime_receipt(context.runtime_evidence, require_executed=True)
-            if receipt["action_contract"] != asdict(context.actions.action_contract):
-                raise ContractError("executed receipt differs from planned participant profile")
+            group = self.group_for[context.episode_id]
             staged[context.episode_id] = CanonicalEpisodeEncoder(
                 context, self.sinks[group.group_id], _writer_workspace=self._workspace_lease)
         if self._rollout is not None:
             from gf_training.structured_rollout import _record_binding
 
+            declarations: dict[tuple[int, int], tuple[Json, Json]] = {}
             for encoder in staged.values():
                 context = encoder.context
+                key = id(context.actions), id(context.rules)
+                if key not in declarations:
+                    declarations[key] = (asdict(context.rules),
+                        _record_binding(context.actions.action_contract, "qualified_game", False))
+                rules, classification = declarations[key]
                 self._rollout.bind(canonical({
                     "episode": context.episode_id, "trial": context.trial,
                     "policies": [policy.native for policy in context.policies],
                     "numeric_costs": context.numeric_costs, "clock": context.clock,
                     "learner_viewer": context.learner_viewer, "deadline": context.deadline,
-                    "rules": asdict(context.rules),
-                    "classification": _record_binding(context.actions.action_contract, "qualified_game", False),
+                    "rules": rules,
+                    "classification": classification,
                     "template_ids": self._rollout_header_ids(context),
                     "run": context.run_id, "runtime_evidence": context.runtime_evidence,
                 }).encode())
@@ -1559,11 +1574,14 @@ class RustPlayerStorage:
             "recording_peak_bytes": self.budget.peak,
         }
 
-    def _db(self, command: str, payload: bytes | None = None, **fields: Any) -> Any:
+    def _db(self, command: str, payload: bytes | None = None, *, native_pack: Any = None, **fields: Any) -> Any:
         assert self._database is not None
-        result = self._database.execute(
-            dict(version=1, request_id=self._request, command=command, **fields), payload
-        )
+        request = dict(version=1, request_id=self._request, command=command, **fields)
+        if native_pack is None:
+            result = self._database.execute(request, payload)
+        else:
+            self._database.execute_native_group(request, native_pack)
+            result = None
         self._request += 1
         return result
 
@@ -1585,16 +1603,15 @@ class RustPlayerStorage:
             prepared = self._rollout.pack([(m.kind, m.name, m.data) for m in members],
                                           self.settings.max_pack_bytes, self.deadline)
             raw_size = prepared.raw_bytes
-            compressed = self.budget.reserve(prepared.size)
+            # The Rust owner retains its compressed bytes and encoded index.
+            # Fund the Python copy, SQLite's transient bind, and decoded index rows.
+            compressed = self.budget.reserve(2 * prepared.size + 2 * prepared.index_bytes
+                                             + 1024 * prepared.member_count)
         pack = None
-        submit_workspace = None
         try:
             if prepared is None:
                 pack = encode_pack(members, max_uncompressed_bytes=raw_size)
                 compressed.resize(len(pack))
-            else:
-                pack = prepared.copy()
-                prepared = None
             episodes = [
                 {
                     "episode_id": e,
@@ -1603,11 +1620,10 @@ class RustPlayerStorage:
                 }
                 for e in group.episodes
             ]
-            if self._rollout is not None:
-                submit_workspace = self._rollout.reserve_submit_workspace(raw_size)
             self._db(
                 "submit",
                 pack,
+                native_pack=prepared,
                 group_id=group.group_id,
                 raw_bytes=raw_size,
                 record=group.record,
@@ -1620,8 +1636,7 @@ class RustPlayerStorage:
             raise
         finally:
             pack = None
-            if submit_workspace is not None:
-                submit_workspace.close()
+            prepared = None
             compressed.close()
         del members, index
         self.committed.add(group.group_id)
@@ -1854,7 +1869,7 @@ class RustPlayerStorage:
                     command.accepted = True
                     command.done.set()
                 elif command.kind == "contexts":
-                    self._bind_contexts(command.value)
+                    self._bind_contexts(*command.value)
                     command.accepted = True
                     command.done.set()
                 elif command.kind == "inventory":

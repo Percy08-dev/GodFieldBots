@@ -13,6 +13,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from gf_common.artifact_hash_policy import hash_verification_environment
+from gf_common.checkpoint_mirror import checkpoint_mirror_environment
 from gf_common.domain import ContractError, Json, digest
 from gf_common.ram_bank import RamBankChannel
 from gf_common.shared_inference import shared_runtime
@@ -74,7 +76,8 @@ class SharedInferenceService:
             try:
                 self.process=subprocess.Popen([sys.executable,'-E','-m','gf_simulator_client.shared_bootstrap'],
                     stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0,
-                    env={'PATH':os.defpath,'LANG':'C.UTF-8','LC_ALL':'C.UTF-8'},pass_fds=inherited)
+                    env={'PATH':os.defpath,'LANG':'C.UTF-8','LC_ALL':'C.UTF-8',
+                         **hash_verification_environment(), **checkpoint_mirror_environment()},pass_fds=inherited)
             except Exception as error:
                 self._popen_failure=error  # Actual synchronous creator exception, not a PID inference.
                 raise

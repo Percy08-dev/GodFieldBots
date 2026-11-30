@@ -274,7 +274,7 @@ def test_format4_only_owned_rng_is_restored_and_missing_shards_fail_before_netwo
         and actual_np[2:] == numpy_state[2:]
     )
     manifest = json.loads((directory / "inference.json").read_text())
-    (directory / manifest["weights"]["shards"][0]["file"]).unlink()
+    (directory / manifest["weights"]["file"]).unlink()
     import gf_models.structured_network as networks
 
     monkeypatch.setattr(
@@ -294,14 +294,14 @@ def test_format4_only_owned_rng_is_restored_and_missing_shards_fail_before_netwo
 
 def test_separate_manifest_commits_and_prepublication_failures(tmp_path, monkeypatch):
     directory, network, model, binding, args = saved(tmp_path)
-    actual_write = artifacts.write_bundle
+    actual_write = artifacts.save_pt
 
     def fail_resume(path, prefix, *values, **settings):
         if prefix == "resume":
             raise OSError("injected before resume manifest")
         return actual_write(path, prefix, *values, **settings)
 
-    monkeypatch.setattr(artifacts, "write_bundle", fail_resume)
+    monkeypatch.setattr(artifacts, "save_pt", fail_resume)
     with pytest.raises(OSError, match="injected"):
         artifacts.save_resume_v3(
             directory,
@@ -324,7 +324,7 @@ def test_separate_manifest_commits_and_prepublication_failures(tmp_path, monkeyp
     )
     monkeypatch.setattr(
         artifacts,
-        "write_bundle",
+        "save_pt",
         lambda *args, **kwargs: (_ for _ in ()).throw(
             OSError("injected before inference manifest")
         ),
@@ -350,9 +350,9 @@ def test_format4_closed_metadata_and_shard_faults_precede_network(tmp_path, monk
     path = directory / "inference.json"
     manifest = json.loads(path.read_text())
     if failure == "extra_shard_descriptor":
-        manifest["weights"]["files"]["weights-999999.npz"] = "0" * 64
+        manifest["weights"]["file"] = "foreign.pt"
     elif failure == "modified_shard":
-        shard = directory / manifest["weights"]["shards"][0]["file"]
+        shard = directory / manifest["weights"]["file"]
         shard.write_bytes(shard.read_bytes() + b"modified")
     elif failure == "wrong_rule":
         manifest["rule_signature"] = "0" * 64

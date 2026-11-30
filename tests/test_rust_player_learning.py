@@ -5,6 +5,7 @@ from dataclasses import asdict
 import pytest
 
 from gf_common.domain import ContractError, canonical, digest
+from gf_models.pt import payload_files
 from tests.test_rust_player_config import (
     NORMAL_BASE,
     RUN_ID,
@@ -259,7 +260,7 @@ def test_source_consume_dispatches_owned_bridge_after_original_checks_and_admits
     source.plan.execution_deadline = time.monotonic()+60
     numeric = tmp_path / 'numeric'
     metadata = _write_rollout(numeric, rollout)
-    source.numeric_files = {**metadata['data']['files'], 'rollout.json': sha256(numeric / 'rollout.json')}
+    source.numeric_files = {**payload_files(metadata['data'], 'rollout'), 'rollout.json': sha256(numeric / 'rollout.json')}
     source._numeric_metadata = canonical(metadata)
     source._numeric_originals = {name: OriginalFile(numeric / name, source.plan.execution_deadline)
         for name in source.numeric_files}
@@ -612,7 +613,7 @@ def test_model3_restore_binds_actual_resume_metadata_before_publication(tmp_path
     source.save(path)
     held = sha256(path / 'resume.json')
     resume = json.loads((path / 'resume.json').read_bytes())
-    resume['shuffle_rng']['uinteger'] ^= 1
+    resume['producer']['code_revision'] = 'a' * 40
     (path / 'resume.json').write_text(canonical(resume) + '\n')
     target = learner_for()
     network, optimizer = target.network, target.optimizer
@@ -641,7 +642,8 @@ def test_model3_restore_binds_second_materializing_read_and_matching_restore(tmp
     target = learner_for()
     target.restore(path, expected_resume_sha256=held)
     assert_same_learners(source, target)
-    expected_rng = np.load(path / 'resume-000000.npz', allow_pickle=False)['rng.torch_cpu']
+    from gf_models.pt import read_pt
+    expected_rng = read_pt(path, 'resume', json.loads(original_bytes)['state'])['torch_cpu_rng'].numpy()
     np.testing.assert_array_equal(target.torch.get_rng_state().numpy(), expected_rng)
     actual_read = artifacts.read_json
     calls = []
@@ -651,8 +653,7 @@ def test_model3_restore_binds_second_materializing_read_and_matching_restore(tmp
             calls.append(kwargs.get('expected_digest'))
             if len(calls) == 1:
                 changed = dict(value)
-                changed['shuffle_rng'] = json.loads(json.dumps(value['shuffle_rng']))
-                changed['shuffle_rng']['uinteger'] ^= 1
+                changed['optimizer_steps'] += 1
                 (path / 'resume.json').write_text(canonical(changed) + '\n')
         return value
     monkeypatch.setattr(artifacts, 'read_json', mutate_between_reads)

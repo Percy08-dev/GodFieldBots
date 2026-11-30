@@ -26,22 +26,14 @@ from gf_common.card_instance_rules import CardInstanceRules
 from gf_common.domain import ContractError, Json, digest, integer
 from gf_models.arrays import MAX_ARRAY_BYTES, sha256
 from gf_models.config import LEGACY_PPO_UPDATE, PPOUpdateConfig
+from gf_models.pt import payload_files
 from gf_models.structured_artifacts import (
     _ArtifactContext,
     _game_context_v3,
     validate_save_context,
 )
 from gf_models.structured_artifacts import (
-    _inspect_inference as inspect_inference,
-)
-from gf_models.structured_artifacts import (
     _load_inference as load_inference,
-)
-from gf_models.structured_artifacts import (
-    _read_resume as read_resume,
-)
-from gf_models.structured_artifacts import (
-    _restore_resume as restore_resume,
 )
 from gf_models.structured_artifacts import (
     _save_inference as save_inference,
@@ -414,7 +406,7 @@ class Learner:
                              purpose=self.purpose, synthetic_capacity=self.synthetic_capacity, _context=self._context)
         return {"inference_digest": sha256(directory / "inference.json"),
                 "resume_digest": sha256(directory / "resume.json"),
-                "files": {**manifest["weights"]["files"], **resume["state"]["files"],
+                "files": {**payload_files(manifest["weights"], "weights"), **payload_files(resume["state"], "resume"),
                           "inference.json": sha256(directory / "inference.json"),
                           "resume.json": sha256(directory / "resume.json")}}
 
@@ -431,22 +423,16 @@ class Learner:
         staged = resource_estimate(self.model, self.binding, **self._options)["total_bytes"]
         if existing_bytes + staged > min(self.model.resources.max_owned_bytes, self.binding.managed_budget_bytes):
             raise ContractError("staged resume plus live learner exceeds managed reservation")
-        inspect_inference(directory, model=self.model, binding=self.binding,
-                          action_config_hash=self.action_config_hash, action_contract=self.action_contract,
-                          purpose=self.purpose, synthetic_capacity=self.synthetic_capacity, _context=self._context)
-        # Stream/validate every resume shard and RNG/header before constructing
-        # a staged network. The final publisher revalidates its own fresh data.
-        read_resume(directory, self.model, self.binding, self.resume_identity, action_contract=self.action_contract,
-                    purpose=self.purpose, synthetic_capacity=self.synthetic_capacity, _context=self._context,
-                    expected_resume_sha256=expected_resume_sha256)
-        network, _ = load_inference(directory, model=self.model, binding=self.binding,
+        from gf_models.structured_artifacts import _apply_resume_state, _read_resume
+        manifest, payload = _read_resume(directory, self.model, self.binding, self.resume_identity,
+            action_contract=self.action_contract, purpose=self.purpose, synthetic_capacity=self.synthetic_capacity,
+            _context=self._context, expected_resume_sha256=expected_resume_sha256)
+        network, _ = load_inference(directory, model=self.model, binding=self.binding, _durable_only=True,
                                      action_config_hash=self.action_config_hash, action_contract=self.action_contract,
                           purpose=self.purpose, synthetic_capacity=self.synthetic_capacity, _context=self._context)
         optimizer = self.torch.optim.Adam(network.parameters(), lr=3e-4, betas=(.9, .999), eps=1e-8)
-        steps = restore_resume(directory, network, optimizer, self.shuffle, self.model,
-                                self.binding, self.resume_identity, action_contract=self.action_contract,
-                                purpose=self.purpose, synthetic_capacity=self.synthetic_capacity, _context=self._context,
-                                expected_resume_sha256=expected_resume_sha256)
+        steps = _apply_resume_state(network, optimizer, self.shuffle, self.model, self.binding,
+            manifest, payload, context=self._context)
         self.network, self.optimizer, self.steps = network, optimizer, steps
 
 

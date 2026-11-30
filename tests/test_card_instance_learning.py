@@ -87,7 +87,7 @@ def test_game4_raw_numeric_parity_and_rng_neutral(tmp_path, temporal, hand, devi
     declaration = semantics_v3(learner.model, layout=LAYOUT, action_contract=ACTIONS.action_contract, rules=RULES)
     target = tmp_path / 'numeric'
     manifest = _write_rollout(target, rollout, shard_bytes=32768)
-    assert manifest['schema_version'] == 4 and manifest['data']['schema_version'] == 1
+    assert manifest['schema_version'] == 4 and manifest['data']['format'] == 'torch-weights-only-v1'
     restored = read_game_rollout(target, sha256(target / 'rollout.json'), learner.model, actions=ACTIONS,
         rules=RULES, declaration=declaration, expected_correspondence=correspondence(rollout))
     assert restored.episodes[0].records == rollout.episodes[0].records
@@ -174,7 +174,7 @@ def test_numeric_rejects_correspondence_and_version_before_arrays(tmp_path, monk
     import gf_training.structured_rollout as module
     def forbidden(*args, **kwargs):
         pytest.fail('mixed context reached array admission')
-    monkeypatch.setattr(module, 'inspect_bundle', forbidden)
+    monkeypatch.setattr(module, 'read_pt', forbidden)
     manifest['schema_version'] = 3
     (target / 'rollout.json').write_text(canonical(manifest))
     with pytest.raises(ContractError, match='recipe'):

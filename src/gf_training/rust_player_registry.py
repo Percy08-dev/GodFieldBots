@@ -13,6 +13,7 @@ from gf_common.domain import ContractError, Json, clone, digest
 from gf_common.ram_bank import MAX_BANK_BYTES, ReadonlyRamBankSet
 from gf_common.rust_player import LEARNED_POLICY_KINDS
 from gf_common.rust_ppo_source import source_encoder
+from gf_models.pt import file_identity, payload_files
 from gf_models.rust_player import serialized_torch
 from gf_training.group_pack_source import OriginalFile
 from gf_training.hpo_owned_lineage import OwnedControlWriter
@@ -156,10 +157,10 @@ class RustSavedPolicy:
                 output._inference_backings = _backings(output.inference)
                 manifest = output.manifest
                 for name, expected in {"inference.json": pair.inference_digest,
-                        **manifest["weights"]["files"]}.items():
-                    original = OriginalFile(pair.directory / name, budget.deadline)
+                        **payload_files(manifest["weights"], "weights")}.items():
+                    original = OriginalFile(pair.directory / name, budget.deadline, expected_sha256=expected)
                     output._held[name] = original
-                    if original.sha256 != expected:
+                    if file_identity(original.identity) != pair.file_identities[name]:
                         raise ContractError("saved inference original differs from actual writer")
                 shallow = (sys.getsizeof(output) + sys.getsizeof(vars(output))
                     + sys.getsizeof(output._held)
@@ -211,7 +212,7 @@ class RustSavedPolicy:
         self.require()
         if not self._resume_retired:
             if self._snapshot is not None:
-                self._snapshot.resume.close()  # positive close only; aliases keep the SAME charge
+                self._snapshot.retire_resume()
             self._resume_retired = True
 
     def retain(self, owner: object) -> _PolicyLease:
@@ -584,7 +585,7 @@ class RustRunRegistry:
             operating=self.config.hpo_spec['operating'] if self.hpo else None, pending=pending)
         for generation, policy in tuple(self.policies.items()):
             policy.retire_resume()
-            if not (set(policy.manifest['weights']['files']) | {'inference.json'}) <= protected[generation]:
+            if not (set(payload_files(policy.manifest['weights'], 'weights')) | {'inference.json'}) <= protected[generation]:
                 if policy._consumers:
                     protected[generation].update(self.records[generation]['artifact_files'])
                 else:

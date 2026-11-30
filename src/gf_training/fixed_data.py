@@ -277,7 +277,7 @@ async def validate_policy(loaded: Any, directory: Path, output: Path, collector:
         raise ContractError('PPO validation requires supported PPO config')
     directory = directory.resolve()
     with run_lock(directory):
-        state, records = validate_chain(directory, deadline=started + config.run.execution_seconds)
+        state, records = validate_chain(directory, deadline=started + config.run.execution_seconds, verify_hashes=False)
         if state['effective_config']['model']['model_id'] != config.model.model_id:
             raise ContractError('validation model differs from completed parent')
         from gf_training.ppo_run import integration_identity

@@ -23,6 +23,8 @@ flowchart LR
 
 ## 設定・互換性・検証
 
+保存形式と旧 run の再現条件は[ニューラルモデルの保存互換性](README.md#ニューラルモデルの保存互換性)を参照してください。
+
 [代表設定](../../configs/models/mlp.toml) · [実装](../../src/gf_models/mlp/model.py) · [MLP PPO 設計](../adr/0008-mlp-ppo-generations-and-fixed-data.md) · [MLP PPO 検証](../verification/mlp-ppo.md)。 重みと特徴レシピは当該世代の推論マニフェストに対応する。
 
 ## 代表実行の図

@@ -103,12 +103,12 @@ class NativeStructuredControls:
     @staticmethod
     def _validate(encoded: bytes) -> None:
         value = json.loads(encoded)
-        closed(value, {'schema_version', 'kind', 'validation_scope', 'npz_validated', 'journal5_validated', 'qualified',
+        closed(value, {'schema_version', 'kind', 'validation_scope', 'pt_decoded', 'journal5_validated', 'qualified',
             'parent_qualification', 'directory', 'state', 'clocks', 'model', 'execution', 'semantics', 'actions_sha256',
             'action_contract', 'purpose', 'synthetic_capacity', 'identity_sha256', 'generations', 'control_fingerprint'})
         if (type(value['schema_version']) is not int or value['schema_version'] != 2 or value['kind'] != 'structured-parent-controls'
                 or value['validation_scope'] != 'metadata-maps-filehashes-only'
-                or any(value[key] is not False for key in ('npz_validated', 'journal5_validated', 'qualified', 'synthetic_capacity'))
+                or any(value[key] is not False for key in ('pt_decoded', 'journal5_validated', 'qualified', 'synthetic_capacity'))
                 or value['parent_qualification'] != 'not_performed' or value['purpose'] != 'component'):
             raise ContractError('controls-only result cannot claim numeric/Source authority')
         parse_action_contract(value['action_contract'])

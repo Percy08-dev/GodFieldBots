@@ -3874,6 +3874,7 @@ fn gf_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<player_runtime::game::storage::StorageBundle>()?;
     module.add_class::<player_runtime::game::storage::RecordingAccount>()?;
     module.add_class::<player_runtime::game::storage::RecordingLease>()?;
+    module.add_class::<player_runtime::game::storage::rollout::RolloutPack>()?;
     module.add_class::<player_runtime::training::PlayerPpoEpisode>()?;
     module.add_class::<player_runtime::training::PlayerPpoBatch>()?;
     module.add_function(wrap_pyfunction!(player_runtime::training::build_player_ppo_batch, module)?)?;

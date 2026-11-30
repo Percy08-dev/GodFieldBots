@@ -110,7 +110,12 @@ def evaluation_account():
 
 def inference_files(tmp_path, *, large=False):
     import hashlib
-    files = {'inference.json': b'{"fixture":"DATA only"}', 'weights-000.npz': b'x' * (2 * 1024**2 if large else 100)}
+    import json
+    weights = b'x' * (2 * 1024**2 if large else 100)
+    descriptor = {'format': 'torch-weights-only-v1', 'file': 'weights.pt', 'size': len(weights),
+        'tensor_bytes': len(weights) - 20, 'sha256': hashlib.sha256(weights).hexdigest()}
+    files = {'inference.json': json.dumps({'fixture':'DATA only','weights':descriptor}).encode(),
+        'weights.pt': weights}
     for name, raw in files.items():
         (tmp_path / name).write_bytes(raw)
     return {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}
@@ -130,7 +135,7 @@ def test_independent_readonly_originals_survive_other_owner_close_without_weight
         for original in old: original.close()
         owner.require()
         for fd in fds: os.fstat(fd)
-        assert budget.peak < (tmp_path / 'weights-000.npz').stat().st_size
+        assert budget.peak < (tmp_path / 'weights.pt').stat().st_size
         assert owner.files == expected
         owner.close()
         for fd in fds:
@@ -147,19 +152,19 @@ def test_readonly_original_constructor_failure_retains_nested_owner_and_funding(
     expected = inference_files(tmp_path)
     budget, phase = evaluation_account()
     actual = module.OriginalFile
-    if fault == 'wrong-sha': expected['weights-000.npz'] = '0' * 64
+    if fault == 'wrong-sha': expected['weights.pt'] = '0' * 64
     elif fault == 'replacement':
-        def replaced(path, deadline):
-            original = actual(path, deadline)
-            if path.name == 'weights-000.npz':
+        def replaced(path, deadline, **options):
+            original = actual(path, deadline, **options)
+            if path.name == 'weights.pt':
                 path.rename(path.with_suffix('.old'))
                 path.write_bytes(b'foreign')
             return original
         monkeypatch.setattr(module, 'OriginalFile', replaced)
     else:
-        def failed(path, deadline):
-            original = actual(path, deadline)
-            if path.name == 'weights-000.npz':
+        def failed(path, deadline, **options):
+            original = actual(path, deadline, **options)
+            if path.name == 'weights.pt':
                 error = OSError('after actual nested original constructor')
                 error.cleanup_owner = original
                 raise error
@@ -180,7 +185,7 @@ def test_readonly_original_positive_close_retry_keeps_actual_charge(tmp_path):
     from gf_training.rust_player_evaluation import _RetainedInferenceFiles
     budget, phase = evaluation_account()
     owner = _RetainedInferenceFiles(tmp_path, inference_files(tmp_path), budget=budget, parent_budget=phase)
-    original = owner._held['weights-000.npz']
+    original = owner._held['weights.pt']
     fd, actual = original.fd, original.close
     def fail(): raise OSError('before original terminal close')
     original.close = fail
@@ -694,10 +699,10 @@ def test_fd_owner_preserves_original_before_fallible_dictionary_transfer(tmp_pat
     fds = []
     class RefuseTransfer(dict):
         def __setitem__(self, key, value): raise MemoryError('dict transfer failed')
-    def construct(path, deadline):
-        original = actual(path, deadline)
+    def construct(path, deadline, **options):
+        original = actual(path, deadline, **options)
         fds.append(original.fd)
-        if path.name == 'weights-000.npz': owner._held = RefuseTransfer(owner._held)
+        if path.name == 'weights.pt': owner._held = RefuseTransfer(owner._held)
         return original
     monkeypatch.setattr(module, 'OriginalFile', construct)
     with pytest.raises(MemoryError) as failed:
@@ -816,7 +821,7 @@ def test_unknown_terminal_fd_close_is_quarantined_without_number_retry_or_refund
     from gf_training.rust_player_evaluation import _RetainedInferenceFiles
     budget, phase = evaluation_account()
     owner = _RetainedInferenceFiles(tmp_path, inference_files(tmp_path), budget=budget, parent_budget=phase)
-    target = owner._held['weights-000.npz']
+    target = owner._held['weights.pt']
     number = target.fd
     actual_close = os.close
     attempts = []

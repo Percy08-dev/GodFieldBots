@@ -26,6 +26,8 @@ resume validates its external restore boundary once without replaying unused dat
 
 ## Alternatives and consequences
 
+The neural save and transfer rules are superseded by [ADR0094](0094-neural-pt-persistence.md).
+
 Repeated full audits remain the legacy/control path and explicit audit tools.
 Unchecked public dataclasses, a general trust cache, disk spool and actor hidden
 state reuse fail the requested ownership or computation contract. The chosen

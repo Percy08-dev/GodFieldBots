@@ -113,7 +113,7 @@ class _ActorSnapshotBinding:
 
 def _issue_actor_snapshot(owner: Any, *, inference: ReadonlyRamBankSet, metadata: Json,
                           check_origin: Callable[[Any], None], budget: ArtifactAdmission) -> OwnedActorSnapshot:
-    """Only actual local-save/Wire7 completion invokes this private mint."""
+    """Only actual local-save/Wire8 completion invokes this private mint."""
     check_origin(owner)
     reservation = budget.reserve(16 * json_bound(metadata) + 4096)
     try:

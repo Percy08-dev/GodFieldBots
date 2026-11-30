@@ -443,8 +443,8 @@ def test_snapshot_save_exposes_actual_immutable_writer_manifest_without_readback
     manifest=ack.inference_manifest
     from gf_common.domain import canonical
     assert hashlib.sha256((canonical(manifest)+'\n').encode()).hexdigest()==ack.files['inference.json']
-    manifest['weights']['files'].clear()
-    assert ack.inference_manifest['weights']['files']
+    manifest['weights'].clear()
+    assert ack.inference_manifest['weights']['file']=='weights.pt'
     assert snapshot.inference_manifest==ack.inference_manifest
     snapshot.close()
 
@@ -488,8 +488,7 @@ def test_wire7_rejects_tampered_actual_saved_manifest_and_reaps(tmp_path,monkeyp
     def tamper(*args,**kwargs):
         result=receive(*args,**kwargs)
         if kwargs['purpose']=='save':
-            files=result.value['inference_manifest']['weights']['files']
-            files[next(iter(files))]='0'*64
+            result.value['inference_manifest']['weights']['sha256'] = '0' * 64
         return result
     monkeypatch.setattr(module,'_receive_control',tamper)
     async def run():

@@ -10,6 +10,8 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
+from gf_common.artifact_hash_policy import hash_verification_environment
+from gf_common.checkpoint_mirror import checkpoint_mirror_environment
 from gf_common.domain import ContractError, Json, RuntimePolicyBinding, digest, integer
 from gf_common.hpo_progress import ProgressCallback, observe, pool_diagnostic
 from gf_simulator_client.card_instance_worker import CardInstanceParticipantWorker
@@ -204,6 +206,7 @@ class ResidentPhysicalWorker(StructuredParticipantWorker):
             self._spawn(pool.ledger, pool.resident_bytes, arguments,
                 {'PATH': os.defpath, 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8', 'PYTHONHASHSEED': '0',
                     'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1',
+                    **hash_verification_environment(), **checkpoint_mirror_environment(),
                     **({'GF_BOTS_PERFORMANCE_TIMING': '1'} if pool.shared and pool.service.diagnostics is not None else {})},
                 **({'pass_fds': pass_fds} if pass_fds else {}))
             if self.owned_channel is not None:

@@ -9,6 +9,7 @@ import pytest
 
 from gf_common.domain import ContractError, canonical, digest
 from gf_models.arrays import sha256
+from gf_models.pt import payload_files
 from gf_training.hpo_collection import selection_for_counts
 from gf_training.hpo_numeric_worker import digest_projection, validate_projection, wire_identity
 from gf_training.hpo_rollout import HpoRollout, write_hpo_rollout
@@ -42,7 +43,7 @@ def numerical_request(tmp_path):
     rollout = HpoRollout(records, learner.model, recipe, actions=ACTIONS, rules=RULES,
         selected_locations=tuple((0, index) for index in selection['indices']))
     manifest = write_hpo_rollout(tmp_path / 'numeric', rollout, selection=selection)
-    files = {'rollout.json': sha256(tmp_path / 'numeric/rollout.json'), **manifest['data']['files']}
+    files = {'rollout.json': sha256(tmp_path / 'numeric/rollout.json'), **payload_files(manifest['data'], 'rollout')}
     correspondence = _source_correspondence('b'*64, _hpo_semantics(learner.model, rollout._context),
         tuple(_episode_correspondence_digest(record) for record in records), game=True, hpo=True)
     projection = {'recipe': 'card-instance-hpo-source-update-v1', 'parent_run_id': 'unqualified-component',
@@ -122,7 +123,7 @@ def test_actual_cpu_serve_admits_first_manifest_and_releases_preliminary_copies(
 import hashlib,inspect,json,sys,weakref
 from pathlib import Path
 from gf_common.domain import ContractError
-from gf_models import sharded_arrays
+from gf_models import pt, sharded_arrays
 from gf_training import hpo_rollout,structured_numeric_worker
 from gf_training.hpo_numeric import HpoLearner
 requests=json.loads(sys.stdin.read())
@@ -147,17 +148,19 @@ def observed_read(path,*args,**kwargs):
     refs.append(weakref.ref(value))
     return value
 sharded_arrays.read_json=observed_read
-original_descriptors=sharded_arrays.validate_bundle_metadata
+original_descriptors=pt.pt_descriptor
 def observed_descriptors(*args,**kwargs):
     if report['budgets']:
-        report['descriptor_limits'].append(kwargs.get('max_decoded_bytes'))
+        report['descriptor_limits'].append(kwargs.get('max_bytes'))
     return original_descriptors(*args,**kwargs)
-sharded_arrays.validate_bundle_metadata=observed_descriptors
+pt.pt_descriptor=observed_descriptors
 original_decode=hpo_rollout.read_hpo_rollout
 def observed_decode(*args,**kwargs):
     report['decoder_calls']+=1
     caller=inspect.currentframe().f_back
-    report['released']=refs[0]() is None and all(name not in caller.f_locals for name in ('manifest','files','descriptors'))
+    files=kwargs['_expected_files']
+    report['released']=(refs[0]() is None and 'manifest' not in caller.f_locals
+        and set(files)=={'rollout.json','rollout.pt'} and all(len(digest)==64 for digest in files.values()))
     return original_decode(*args,**kwargs)
 hpo_rollout.read_hpo_rollout=observed_decode
 original_update=HpoLearner.update

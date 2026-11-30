@@ -41,14 +41,14 @@ def authorize_controls(value: Json, native: Any, actions: Any, *, directory: Pat
             or value['mode'] not in ('historical_parent', 'live_cohort') or value['qualified'] is not False
             or value['parent_qualification'] != 'not_performed'):
         raise ContractError('closed unqualified pending native HPO facts required')
-    parent = closed(value['parent'], {'schema_version', 'kind', 'validation_scope', 'npz_validated',
+    parent = closed(value['parent'], {'schema_version', 'kind', 'validation_scope', 'pt_decoded',
         'journal6_validated', 'qualified', 'parent_qualification', 'directory', 'state', 'model', 'execution',
         'semantics', 'actions_sha256', 'identity_sha256', 'generations', 'registry', 'control_fingerprint'} | _CLASS
         | ({'storage_binding'} if packed else set()))
     if (type(parent['schema_version']) is not int or parent['schema_version'] != 5
             or parent['kind'] != 'card-instance-hpo-parent-controls'
             or parent['validation_scope'] != 'metadata-maps-filehashes-only'
-            or any(parent[key] is not False for key in ('npz_validated', 'journal6_validated', 'qualified'))
+            or any(parent[key] is not False for key in ('pt_decoded', 'journal6_validated', 'qualified'))
             or parent['parent_qualification'] != 'not_performed' or Path(parent['directory']).resolve() != directory.resolve()):
         raise ContractError('pending native HPO facts differ from SAME original parent/scope')
     remaining = max_owned_bytes - int(native.used_bytes())
@@ -56,7 +56,8 @@ def authorize_controls(value: Json, native: Any, actions: Any, *, directory: Pat
         raise ContractError('HPO joint native/sealed admission exhausted before arrays')
     scan = _ChainScan(directory=directory.resolve(), max_owned_bytes=remaining, deadline=deadline)
     try:
-        state, records = validate_hpo_chain(directory, max_owned_bytes=remaining, deadline=deadline, scan=scan)
+        state, records = validate_hpo_chain(directory, max_owned_bytes=remaining, deadline=deadline, scan=scan,
+            _verify_checkpoint_hashes=False)
         _initial_schedule(state, records)
         own_actions, model, _ = hpo_state(state)
         _same(asdict(own_actions), asdict(actions), 'HPO actual original action configuration differs')

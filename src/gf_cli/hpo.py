@@ -50,6 +50,11 @@ from gf_cli.hpo_storage import (
     read_campaign_manifest,
     storage_destinations,
 )
+from gf_common.artifact_hash_policy import (
+    add_verify_hashes,
+    hash_verification,
+    hash_verification_record,
+)
 from gf_common.card_instance import ActionConfigV3
 from gf_common.card_instance_collection import HPO_EVALUATION_STREAM_VERSION
 from gf_common.domain import ContractError, Json, canonical, clone, digest, integer
@@ -805,6 +810,8 @@ def main(argv: list[str] | None = None) -> int:
     recovery.add_argument('--reason', help='mandatory reason for --release-unconfirmed; rejected for restart')
     for command in (run, comparison):
         command.add_argument('--progress', choices=('auto','plain','off'), default='auto')
+    for command in (run, comparison, inspection):
+        add_verify_hashes(command)
     watcher = commands.add_parser('watch', description='Read-only diagnostic observer; no execution locks')
     watcher.add_argument('--path',type=Path,required=True)
     watcher.add_argument('--interval',type=float,default=1.)
@@ -818,6 +825,11 @@ def main(argv: list[str] | None = None) -> int:
             recovery.error('--release-unconfirmed requires --reason')
         if args.confirm_environment_restarted and args.reason is not None:
             recovery.error('--reason is only valid with --release-unconfirmed')
+    with hash_verification(getattr(args, 'verify_hashes', False)):
+        return _run_command(args)
+
+
+def _run_command(args: argparse.Namespace) -> int:
     try:
         if args.command == 'watch':
             from gf_cli.hpo_progress import watch
@@ -863,7 +875,7 @@ def main(argv: list[str] | None = None) -> int:
                 left, right, output = (Path(destination_path(str(path), Path.cwd()))
                                        for path in (args.left, args.right, args.output))
                 result = asyncio.run(compare_trials(loaded, left, right, output, progress=args.progress))
-        print(canonical(result))
+        print(canonical(result | hash_verification_record() if hasattr(args, 'verify_hashes') else result))
         return 2 if result.get('status') == 'blocked' else 0
     except (OSError, ValueError, RuntimeError, TimeoutError) as error:
         print(canonical({'schema_version': 1, 'kind': 'hpo-command-failure', 'error': type(error).__name__, 'message': str(error)}))

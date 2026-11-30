@@ -62,7 +62,7 @@ class _PreparedInference:
             self._origin_facts=(self.generation,self.identity)
             self._generation_sha256=state['generation_sha256']
             self._files=canonical({name:sha for name,sha in facts['files'].items()
-                if name=='inference.json' or name.startswith('weights-')}).encode()
+                if name=='inference.json' or name == 'weights.pt'}).encode()
             for bank in snapshot.inference.banks: banks.append(bank.retain(self._budget))
             self.inference=ReadonlyRamBankSet(tuple(banks))
         except BaseException:
@@ -199,7 +199,7 @@ def _detach_external_policy(imported: Any) -> OwnedExternalFinalPolicy:
         owner._state=canonical(imported.state).encode()
         owner._state_sha256=imported.scan.verified_digest(imported.scan.root/'run.json')
         owner._files=canonical({name:sha for name,sha in facts['files'].items()
-            if name=='inference.json' or name.startswith('weights-')}).encode()
+            if name=='inference.json' or name == 'weights.pt'}).encode()
         owner.generation,owner.identity=snapshot.generation,snapshot.identity
         owner._origin_facts=(owner.generation,owner.identity)
         for bank in snapshot.inference.banks: banks.append(bank.retain(owner._budget))

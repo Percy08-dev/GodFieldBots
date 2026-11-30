@@ -22,6 +22,8 @@ from typing import Any
 
 import numpy as np
 
+from gf_common.artifact_hash_policy import hash_verification_environment
+from gf_common.checkpoint_mirror import checkpoint_mirror_environment, own_checkpoint_mirror
 from gf_common.domain import (
     REVIEWED_SPEC_HASHES,
     ContractError,
@@ -181,7 +183,7 @@ class LearningProcess:
     def _environment(self) -> dict[str, str]:
         return {'PATH': os.defpath, 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8', 'PYTHONHASHSEED': '0',
                        'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1',
-                       'CUBLAS_WORKSPACE_CONFIG': ':4096:8'}
+                       'CUBLAS_WORKSPACE_CONFIG': ':4096:8', **hash_verification_environment(), **checkpoint_mirror_environment()}
 
     def _process_created(self) -> None:
         pass
@@ -603,7 +605,7 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
             else:
                 state, records = ((initial_state,cold_records) if owned or rust else ops.validate_parent(directory, config, identity_deadline,
                     extra_owned_bytes=initial_scan.retained if initial_scan is not None else 0)
-                    if ops else validate_chain(directory, require_complete=False, deadline=identity_deadline))
+                    if ops else validate_chain(directory, require_complete=False, deadline=identity_deadline, verify_hashes=False))
                 if initial_scan is not None:
                     initial_scan.finalize()
                 if state['status'] != 'paused' or (state['updates'] == 0 and 0 not in scheduled):
@@ -647,6 +649,20 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                 initial_scan = None
             else:
                 atomic_json(directory / 'run.json', state)
+            weights_mirror = (None if rust or owned else cold_scope.enter_context(own_checkpoint_mirror(
+                directory, limit=config.preprocessing.memory_budget_mib * 1024**2)))
+            cold_through = state['updates'] if mode == 'resume' else -1
+
+            def prepare_weights(generation: int, binding: Any) -> None:
+                if weights_mirror is not None:
+                    from gf_models.pt import prepare_live_weights
+                    from gf_models.sharded_arrays import read_json
+                    path = checkpoint_path(directory, generation)
+                    manifest = read_json(path / 'inference.json',
+                        expected_digest=binding.policy_options['expected_manifest_digest'])
+                    prepare_live_weights(path, manifest['weights'],
+                        allow_cold_import=generation <= cold_through, deadline=execution)
+
             ledger = None
             if game:
                 ops.bind_run(ownership, state)
@@ -695,6 +711,9 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                     restore=checkpoint_path(directory, state['updates']) if mode == 'resume' else None, deadline=execution)
                     if ops else await child.request(request, execution))
                 if mode == 'fresh':
+                    if weights_mirror is not None:
+                        from gf_models.pt import require_live_checkpoint
+                        require_live_checkpoint(checkpoint_path(directory, 0), initial)
                     state['hardware'] = initial['hardware']
                     if ops:
                         ops.commit(directory, state, config, generation=0, update=None, controls=ops.controls(rng,pool,0) if hpo else _controls(rng, pool, 0), acknowledgement=initial, deadline=execution)
@@ -731,6 +750,7 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                                     {'random-structured-v1': RuntimePolicyBinding('random'), 'heuristic-structured-v1': RuntimePolicyBinding('heuristic')}
                                     if ops else {'random': RuntimePolicyBinding('random'), 'heuristic': RuntimePolicyBinding('heuristic')})
                         learner_label, learner_binding = ops.binding(directory, generation, config, execution) if ops else owned_binding(directory, generation)
+                        prepare_weights(generation, learner_binding)
                         registry[learner_label] = learner_binding
                         mixed = None
                         if game:
@@ -745,6 +765,7 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                         snapshots = []
                         for snapshot in pool:
                             label, binding = ops.binding(directory, snapshot, config, execution) if ops else owned_binding(directory, snapshot)
+                            prepare_weights(snapshot, binding)
                             registry[label] = binding
                             snapshots.append(label)
                         if game and not hpo and mixed is not None:
@@ -898,6 +919,10 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                             else:
                                 metrics = await child.request({'command': 'update', 'batch': str(numeric), 'batch_hash': numeric_hash,
                                                                'output': str(checkpoint_path(directory, next_generation)), 'action_hash': digest(asdict(config.actions))}, execution)
+                            if weights_mirror is not None:
+                                from gf_models.pt import require_live_checkpoint
+                                require_live_checkpoint(checkpoint_path(directory, next_generation),
+                                    acknowledgement if ops else metrics)
                             check_clock()
                             update_seconds = time.monotonic() - update_started
                             if time.monotonic() >= execution or measure_owned(execution) > training.max_owned_bytes:
@@ -957,6 +982,8 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                         else:
                             commit_generation(directory, state, generation=next_generation, update=update, controls=_controls(rng, pool, next_generation), deadline=execution)
                             retain(directory, next_generation, deadline=execution)
+                    if weights_mirror is not None:
+                        weights_mirror.retain({next_generation, *pool})
                     check_clock()
                     if time.monotonic() >= execution:
                         raise RuntimeError('PPO commit/retention execution/storage overrun')
@@ -1006,6 +1033,14 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                 except BaseException as cleanup_error:  # noqa: BLE001 -- persist cleanup failure before release.
                     error = error or cleanup_error
                     state['cleanup_failure'] = str(cleanup_error)
+            if weights_mirror is not None:
+                weights_mirror.quarantine = bool(state.get('cleanup_failure'))
+                try:
+                    weights_mirror.close()
+                except BaseException as failure:  # noqa: BLE001 -- mirror retirement owns a positive cleanup result.
+                    weights_mirror.quarantine = True
+                    error = error or failure
+                    state['cleanup_failure'] = str(failure)
             if not rust and (set(child.health) - {'exit_code', 'stderr_bytes'} or child.health.get('exit_code') != 0):
                 error = error or RuntimeError('PPO learner cleanup health failed')
             try:

@@ -2,6 +2,16 @@
 
 ## Status and scope
 
+[ADR0094](adr/0094-neural-pt-persistence.md) defines PT as the neural checkpoint
+and PPO operand format. Numerical owners acquire typed tensors. Control owners
+bind small manifests, inventory, size and original file identity. Continuous
+serving uses the learner's immutable inference snapshot. Explicit hash
+verification checks acquired payloads against their saved digests. Native
+collection registers a shared-server cohort before admission and uses its
+producer-owned compressed Pack through SQLite and durable publication.
+Physical Pack and semantic Source audits retain their respective entry points.
+[Verification](verification/neural-pt-persistence.md)
+
 [ADR0090](adr/0090-single-shared-testserver.md) adds explicitly selected
 single-process Simulator collection for native PPO and HPO with revision
 `2e8435e`. The collection owns one seed plan and one process.

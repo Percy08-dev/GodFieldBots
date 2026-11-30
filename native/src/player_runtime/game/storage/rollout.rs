@@ -483,18 +483,6 @@ impl Drop for WriterThreads {
     }
 }
 
-#[pyclass(frozen)]
-pub(crate) struct RolloutSubmitWorkspace {
-    lease: Mutex<Option<Lease>>,
-}
-
-#[pymethods]
-impl RolloutSubmitWorkspace {
-    fn close(&self) {
-        self.lease.lock().unwrap().take();
-    }
-}
-
 #[derive(Default)]
 struct Contexts {
     active: HashMap<String, Active>,
@@ -830,19 +818,33 @@ impl RolloutWriter {
 
 #[pyclass(frozen)]
 pub(crate) struct RolloutPack {
-    bytes: BudgetVec<u8>,
-    #[pyo3(get)]
-    raw_bytes: usize,
+    encoded: crate::rollout_group_pack::EncodedPack,
 }
 
 #[pymethods]
 impl RolloutPack {
     #[getter]
     fn size(&self) -> usize {
-        self.bytes.len()
+        self.encoded.bytes.len()
     }
-    fn copy<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.bytes)
+    #[getter]
+    fn raw_bytes(&self) -> usize {
+        self.encoded.raw_bytes
+    }
+    #[getter]
+    fn member_count(&self) -> usize {
+        self.encoded.member_count
+    }
+    #[getter]
+    fn index_bytes(&self) -> usize {
+        self.encoded.index.len()
+    }
+    #[getter]
+    fn sha256(&self) -> &str {
+        &self.encoded.sha256
+    }
+    fn sqlite_parts<'py>(&self, py: Python<'py>) -> (Bound<'py, PyBytes>, Bound<'py, PyBytes>) {
+        (PyBytes::new(py, &self.encoded.bytes), PyBytes::new(py, &self.encoded.index))
     }
 }
 
@@ -988,18 +990,6 @@ impl RolloutWriter {
         py.detach(|| self.abort_actor_journals(deadline)).map_err(python_error)
     }
 
-    fn reserve_submit_workspace(&self, raw_size: usize) -> PyResult<RolloutSubmitWorkspace> {
-        // Pack decompression and its decoded index can overlap native work.
-        // Keep the existing shared read-workspace admission for this path.
-        let bytes = raw_size
-            .checked_mul(2)
-            .ok_or_else(|| python_error(Error::resource("Pack read workspace overflow")))?;
-        let lease = self.budget.reserve(bytes).map_err(python_error)?;
-        Ok(RolloutSubmitWorkspace {
-            lease: Mutex::new(Some(lease)),
-        })
-    }
-
     fn pack<'py>(
         &self,
         py: Python<'py>,
@@ -1012,13 +1002,10 @@ impl RolloutWriter {
             .map(|(kind, name, data)| (kind.as_str(), name.as_str(), data.as_bytes()))
             .collect::<Vec<_>>();
         let control = Control::new(deadline).map_err(python_error)?;
-        let (pack, uncompressed) = py
+        let encoded = py
             .detach(|| crate::rollout_group_pack::encode(&bytes, raw_limit, &self.budget, &control))
             .map_err(python_error)?;
-        Ok(RolloutPack {
-            bytes: pack,
-            raw_bytes: uncompressed,
-        })
+        Ok(RolloutPack { encoded })
     }
 }
 

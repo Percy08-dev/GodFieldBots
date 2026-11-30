@@ -1,5 +1,7 @@
 # Model5 MLP・現在フレーム W1
 
+保存形式と旧 run の再現条件は[ニューラルモデルの保存互換性](README.md#ニューラルモデルの保存互換性)を参照してください。
+
 [Model5 共通並列ベース](mlp-v5-position-temporal.md)の
 `temporal.kind = "parallel-window-mlp"`、`window_size = 1` の構成です。
 本人の現在状態、現在手札、現在までの可視区間イベントと既存の履歴集約が入力です。

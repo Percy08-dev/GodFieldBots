@@ -4,12 +4,18 @@ from __future__ import annotations
 import os
 import sys
 
+from gf_common.artifact_hash_policy import hash_verification_environment
+from gf_common.checkpoint_mirror import install_child_checkpoint_mirror
+
 _TIMING = os.environ.get("GF_BOTS_PERFORMANCE_TIMING") == "1"
 _VIEWER = sys.argv[1:]
 sys.argv[:] = ['gf-resident-participant-worker']
+_hash_environment = hash_verification_environment()
+install_child_checkpoint_mirror()
 os.environ.clear()
 os.environ.update({'PATH': os.defpath, 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8', 'PYTHONHASHSEED': '0',
-    'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1', 'CUDA_VISIBLE_DEVICES': ''})
+    'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1', 'CUDA_VISIBLE_DEVICES': '',
+    **_hash_environment})
 
 from pathlib import Path
 from typing import Any
@@ -113,6 +119,7 @@ class ResidentEpisodeTransport:
         else:
             from gf_common.structured_layout import layout_for_contract
             from gf_models.hpo_config import model_config_v4
+            from gf_models.pt import payload_files
             from gf_models.structured_artifacts import inspect_game_inference_v4
             from gf_models.structured_config import InferenceBindingV2
             if options.get('version') != '4':
@@ -126,8 +133,8 @@ class ResidentEpisodeTransport:
                 return manifest
             manifest = inspect()
             identity = digest({'policy_sha256': policy_sha, 'inference_sha256': options['expected_manifest_digest'],
-                'weights_sha256': digest(manifest['weights']['files'])})
-            weight_bytes = manifest['weights']['decoded_bytes']
+                'weights_sha256': digest(payload_files(manifest['weights'], 'weights'))})
+            weight_bytes = manifest['weights']['tensor_bytes']
         if self.checkpoint != (options['expected_manifest_digest'] if options is not None and model_id != 'heuristic_refresh' else policy_sha):
             raise ContractError('resident selected checkpoint differs from original request')
         # This explicit cache never edits a pre-existing network: frozen aliases remain immutable.
