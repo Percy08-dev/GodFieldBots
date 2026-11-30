@@ -296,11 +296,12 @@ class RustPlayerCollector:
         )
 
     def _uses_actor_owned_journal(self, *, native_rollout: bool) -> bool:
+        if not native_rollout:
+            return False
         server = self.config.server
         model = self.config.model
         return (
-            native_rollout
-            and self.declaration["scheduler"] == "tokio"
+            self.declaration["scheduler"] == "tokio"
             and model.version == "5"
             and model.temporal.kind == PARALLEL_WINDOW_MLP
             and model.temporal.window_size == 8
