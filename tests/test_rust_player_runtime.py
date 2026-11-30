@@ -385,6 +385,7 @@ def fault_proxy(startup, mode):
     state = {
         "calls": [],
         "dropped": False,
+        "empty_event_cursor_sent": False,
         "pages": {},
         "act_started": threading.Event(),
         "release": threading.Event(),
@@ -436,6 +437,15 @@ def fault_proxy(startup, mode):
             if "/events/" in parsed.path and mode == "stalled_cursor":
                 data["has_more"] = True
                 data["next_cursor"] = cursor
+            empty_event_cursor = (
+                mode == "empty_event_cursor"
+                and "/events/" in parsed.path
+                and status == 200
+                and not state["empty_event_cursor_sent"]
+            )
+            if empty_event_cursor:
+                data["has_more"] = False
+                data["next_cursor"] = ""
             if "/events/" in parsed.path and mode == "paginate" and page is None:
                 next_cursor = f"fault-page-{len(state['calls'])}"
                 rest = copy.deepcopy(data)
@@ -487,6 +497,8 @@ def fault_proxy(startup, mode):
                     self.send_header("cache-control", headers["cache-control"])
                 self.end_headers()
                 self.wfile.write(encoded)
+                if empty_event_cursor:
+                    state["empty_event_cursor_sent"] = True
             except BrokenPipeError, ConnectionResetError:
                 pass
 

@@ -663,7 +663,9 @@ impl Http {
             let next = if page["next_cursor"].is_null() {
                 None
             } else {
-                Some(page["next_cursor"].string()?.to_owned())
+                let next = page["next_cursor"].string()?;
+                ensure(!next.is_empty(), "empty event cursor")?;
+                Some(next.to_owned())
             };
             let more = page["has_more"].boolean()?;
             ensure(

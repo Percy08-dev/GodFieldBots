@@ -127,6 +127,7 @@ def _with_cpu_learner(spec, directory):
         ("abort_turn_limit", "truncated", "turn_limit_exceeded", False),
         ("abort_timeout", "aborted", "player_action_timeout", False),
         pytest.param("wrong_attestation", "incomplete", None, True, id="shared-before-create"),
+        pytest.param("empty_event_cursor", "incomplete", None, True, id="shared-empty-event-cursor"),
         pytest.param("drop_act_always", "incomplete", None, True, id="shared-lost-act-responses"),
         pytest.param("writer_failure", "incomplete", None, True, id="shared-writer-failure"),
     ],
@@ -278,8 +279,13 @@ def test_actual_rust_rollout_preserves_fault_terminal(
                     )
                     pending_count += len(end["pending_decisions"])
                     assert not any(row["kind"] == "transition" for row in rows)
-                if fault == "stale_hints":
+                if fault in ("stale_hints", "empty_event_cursor"):
                     assert not records and pending_count == 0
+                    if fault == "empty_event_cursor":
+                        assert proxy["empty_event_cursor_sent"]
+                        assert not proxy["act_started"].is_set()
+                        assert report["decisions"] == 0
+                        assert "empty event cursor" in report["error"]
                 elif fault in ("mismatch_ack", "drop_act_always"):
                     assert records == ["pending"] and pending_count == 1
                     if fault == "drop_act_always":
