@@ -795,58 +795,67 @@ pub fn validate_events_controlled(value: &Value, control: &Control) -> Result<()
 }
 fn validate_events_impl(value: &Value, control: Option<&Control>) -> Result<()> {
     for event in value.array()? {
-        poll(control)?;
-        let tag = event.require("type")?.string()?;
-        let fields: &[&str] = match tag {
-            "turn_started" => &["type", "turn", "active_player"],
-            "action_accepted" | "sun_amulet_activated" | "player_ascended" | "player_defeated" => {
-                &["type", "player"]
+        validate_event_impl(event, control)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_event_controlled(value: &Value, control: &Control) -> Result<()> {
+    validate_event_impl(value, Some(control))
+}
+
+fn validate_event_impl(event: &Value, control: Option<&Control>) -> Result<()> {
+    poll(control)?;
+    let tag = event.require("type")?.string()?;
+    let fields: &[&str] = match tag {
+        "turn_started" => &["type", "turn", "active_player"],
+        "action_accepted" | "sun_amulet_activated" | "player_ascended" | "player_defeated" => {
+            &["type", "player"]
+        }
+        "artifact_used" | "artifact_drawn" | "devil_appeared" | "artifact_discarded"
+        | "guardian_set" | "guardian_left" | "guardian_acted" => {
+            &["type", "player", "definition_id"]
+        }
+        "miracle_used" => &["type", "player", "definition_id", "mp_spent"],
+        "attack_declared" => &["type", "attacker", "target", "attack"],
+        "attack_missed" => &["type", "attacker", "target"],
+        "damage_applied" | "healed" => &["type", "player", "amount"],
+        "resource_changed" => &["type", "player", "hp_delta", "mp_delta", "money_delta"],
+        "buy_offered" => &["type", "buyer", "seller", "definition_id", "price"],
+        "sale_offered" => &["type", "seller", "target", "definition_id", "price"],
+        "artifact_transferred" => &["type", "from", "to", "definition_id", "price"],
+        "status_changed" => &["type", "player", "status", "active"],
+        "phenomenon_invoked" => &["type", "definition_id"],
+        "game_ended" => &["type", "result"],
+        _ => return fail("unknown player event"),
+    };
+    event.closed(
+        fields,
+        match tag {
+            "damage_applied" => &["remaining_hp"],
+            "healed" => &["hp"],
+            _ => &[],
+        },
+    )?;
+    for (key, item) in event.object()? {
+        match key.as_str() {
+            "player" | "attacker" | "target" | "active_player" | "buyer" | "seller" | "from"
+            | "to" => {
+                player(item)?;
             }
-            "artifact_used" | "artifact_drawn" | "devil_appeared" | "artifact_discarded"
-            | "guardian_set" | "guardian_left" | "guardian_acted" => {
-                &["type", "player", "definition_id"]
+            "turn" | "price" | "mp_spent" => {
+                item.integer(0, U32)?;
             }
-            "miracle_used" => &["type", "player", "definition_id", "mp_spent"],
-            "attack_declared" => &["type", "attacker", "target", "attack"],
-            "attack_missed" => &["type", "attacker", "target"],
-            "damage_applied" | "healed" => &["type", "player", "amount"],
-            "resource_changed" => &["type", "player", "hp_delta", "mp_delta", "money_delta"],
-            "buy_offered" => &["type", "buyer", "seller", "definition_id", "price"],
-            "sale_offered" => &["type", "seller", "target", "definition_id", "price"],
-            "artifact_transferred" => &["type", "from", "to", "definition_id", "price"],
-            "status_changed" => &["type", "player", "status", "active"],
-            "phenomenon_invoked" => &["type", "definition_id"],
-            "game_ended" => &["type", "result"],
-            _ => return fail("unknown player event"),
-        };
-        event.closed(
-            fields,
-            match tag {
-                "damage_applied" => &["remaining_hp"],
-                "healed" => &["hp"],
-                _ => &[],
-            },
-        )?;
-        for (key, item) in event.object()? {
-            match key.as_str() {
-                "player" | "attacker" | "target" | "active_player" | "buyer" | "seller"
-                | "from" | "to" => {
-                    player(item)?;
-                }
-                "turn" | "price" | "mp_spent" => {
-                    item.integer(0, U32)?;
-                }
-                "attack" | "amount" | "remaining_hp" | "hp" | "hp_delta" | "mp_delta"
-                | "money_delta" => {
-                    item.integer(I32_MIN, I32_MAX)?;
-                }
-                "active" => {
-                    item.boolean()?;
-                }
-                "result" => result(item)?,
-                _ => {
-                    text_value(item)?;
-                }
+            "attack" | "amount" | "remaining_hp" | "hp" | "hp_delta" | "mp_delta"
+            | "money_delta" => {
+                item.integer(I32_MIN, I32_MAX)?;
+            }
+            "active" => {
+                item.boolean()?;
+            }
+            "result" => result(item)?,
+            _ => {
+                text_value(item)?;
             }
         }
     }

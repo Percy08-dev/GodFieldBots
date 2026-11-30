@@ -9,11 +9,16 @@ use super::super::{
     search::Table,
     training::Episode,
 };
-use super::capture::OwnedAction;
+use super::{
+    BASELINE_JOURNAL_EPISODE_EVENTS, BASELINE_JOURNAL_INTERVAL_EVENTS, GameSpec,
+    capture::{self, OwnedAction, OwnedPending},
+};
 use crate::{
     budget::{Budget, BudgetVec, Control, JsonAdmission},
     error::Result,
     json::{self as wire, Value, ValueExt},
+    python_formatter::PythonFormatter,
+    rollout_group_pack::VerifiedCandidate,
     structured_controls::{SourceFormat, digest},
     structured_journal::{
         self as journal, card_instance::{self, WireProfile}, event_prefix_initial, event_prefix_next, event_prefix_text,
@@ -21,18 +26,43 @@ use crate::{
     structured_source::episode_digest_context,
 };
 use serde::{
-    Deserializer,
+    Deserializer, Serialize,
     de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::{Map, json};
 use sha2::{Digest, Sha256};
-use std::{
-    fmt,
-    sync::Arc,
-};
+use std::{fmt, io, sync::Arc};
 
 const CODEC: &str = "candidate-columns-v2";
-type Member = (String, BudgetVec<u8>);
+pub(super) enum Member {
+    Bytes(String, BudgetVec<u8>),
+    Candidate(VerifiedCandidate),
+}
+
+impl Member {
+    pub(super) fn capacity_bytes(&self) -> usize {
+        match self {
+            Self::Bytes(_, value) => value.capacity_bytes(),
+            Self::Candidate(candidate) => candidate.capacity_bytes(),
+        }
+    }
+
+    #[cfg(test)]
+    fn name(&self) -> &str {
+        match self {
+            Self::Bytes(name, _) => name,
+            Self::Candidate(candidate) => candidate.name().rsplit('/').next().unwrap(),
+        }
+    }
+
+    #[cfg(test)]
+    fn data(&self) -> &[u8] {
+        match self {
+            Self::Bytes(_, value) => value,
+            Self::Candidate(candidate) => candidate.data(),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum PendingProjection {
@@ -333,11 +363,11 @@ pub(super) mod tests {
 
     fn journal_rows(members: &[Member], actor: u8) -> Vec<Value> {
         let filename = format!("player-{actor}.jsonl");
-        let bytes = &members
+        let bytes = members
             .iter()
-            .find(|(name, _)| *name == filename)
+            .find(|member| member.name() == filename)
             .unwrap()
-            .1;
+            .data();
         std::str::from_utf8(bytes)
             .unwrap()
             .lines()
@@ -409,8 +439,8 @@ pub(super) mod tests {
         assert_eq!(control_writer.members.len(), 1);
         assert_eq!(projected_writer.members.len(), 1);
         assert_eq!(
-            &*control_writer.members[0].1,
-            &*projected_writer.members[0].1
+            control_writer.members[0].data(),
+            projected_writer.members[0].data()
         );
         let before = &control_writer.learner_rows()[0];
         let after = &projected_writer.learner_rows()[0];
@@ -492,16 +522,26 @@ pub(super) mod tests {
             wire_writer
                 .consume("ack", &bytes, &budget, &control)
                 .unwrap();
-            let (typed_writer, originals) =
-                super::super::storage::rollout::fixed_actor_actions(actor_writer, &pending, &ack);
+            let (typed_writer, originals) = super::super::storage::rollout::fixed_actor_actions(
+                actor_writer,
+                &episode,
+                pending,
+                Some(ack),
+            );
             assert_eq!(originals, [original, bytes]);
 
             assert_eq!(
                 &**wire_writer.seats[0].journal.as_ref().unwrap(),
                 &**typed_writer.seats[0].journal.as_ref().unwrap()
             );
-            assert_eq!(wire_writer.members[0].0, typed_writer.members[0].0);
-            assert_eq!(&*wire_writer.members[0].1, &*typed_writer.members[0].1);
+            assert_eq!(
+                wire_writer.members[0].name(),
+                typed_writer.members[0].name()
+            );
+            assert_eq!(
+                wire_writer.members[0].data(),
+                typed_writer.members[0].data()
+            );
             let expected = &wire_writer.learner_rows()[0];
             let recorded = &typed_writer.learner_rows()[0];
             assert_eq!(&*expected.payload, &*recorded.payload);
@@ -514,13 +554,89 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn deferred_pending_without_ack_is_preserved_as_interrupted() {
+        let (writer, episode) = writer_fixture();
+        let capture = pending_fixture(&episode, &writer.policies[0]);
+        let pending = OwnedAction::Pending(owned_pending_fixture(&capture));
+        let original = serde_json::to_vec(&pending).unwrap();
+        let (mut writer, originals) =
+            super::super::storage::rollout::fixed_actor_actions(writer, &episode, pending, None);
+        assert_eq!(originals, [original]);
+        let terminal = terminal_fixture(&writer, json!("actual-game"), "incomplete", Value::Null);
+        consume_fixture(&mut writer, "terminal", &terminal).unwrap();
+        let members = writer.into_members().unwrap();
+        let rows = journal_rows(&members, 1);
+        assert!(rows.iter().all(|row| row["kind"] != "acknowledgement"));
+        assert_eq!(rows.last().unwrap()["pending_decisions"], json!([0]));
+    }
+
+    #[test]
+    fn registered_actor_rejects_caps_and_search_identity_drift_before_create() {
+        use crate::player_runtime::{
+            Config, PreparedActorInputs,
+            search::{Costs, SearchRecipe},
+        };
+        let (mut writer, episode) = writer_fixture();
+        let config = Arc::new(Config::parse(&episode["actions"], &episode["rules"]).unwrap());
+        let costs = Arc::new(Costs::parse(&episode["numeric_costs"]).unwrap());
+        let recipe = SearchRecipe::new(&config, &episode["rules"], &costs).unwrap();
+        let mut spec: GameSpec = serde_json::from_value(json!({
+            "run":"run","trial":"trial","episode":writer.seats[0].header["episode_id"],
+            "deadline":f64::MAX,"cleanup_deadline":f64::MAX,"server":{},
+            "actions":episode["actions"],"rules":episode["rules"],"numeric_costs":episode["numeric_costs"],
+            "policies":writer.policies,"max_decisions":2,"learner_viewer":1,
+        })).unwrap();
+        for (seat, policy) in writer.seats.iter_mut().zip(&mut spec.policies) {
+            policy.limits = Some(serde_json::from_value(json!({
+                "max_interval_events":128,"max_episode_events":10000,"max_decisions":1000,
+                "max_candidates":config.max_candidates,"max_positions":18,"aggregate_window":128,
+            })).unwrap());
+            seat.header["caps"]["max_candidates"] = json!(config.max_candidates);
+            seat.header["caps"]["max_positions"] = json!(config.max_sequence_length);
+        }
+        writer.policies = spec
+            .policies
+            .each_ref()
+            .map(|policy| serde_json::to_value(policy).unwrap());
+        let event_recipe = Arc::new(
+            crate::structured_tokens::Recipe::corrected(
+                16,
+                &Budget::new(64 << 20),
+                &Control::new(f64::MAX).unwrap(),
+            )
+            .unwrap(),
+        );
+        spec.prepared = Some(Arc::new(PreparedActorInputs {
+            config: config.clone(),
+            costs: [costs.clone(), costs],
+            search: [recipe.clone(), recipe],
+            search_seeds: [0, 0],
+            event_recipe,
+            serving: [None, None],
+        }));
+        writer.check_actor_context(&spec).unwrap();
+        writer.seats[0].header["caps"]["max_candidates"] = json!(config.max_candidates - 1);
+        assert!(
+            writer
+                .check_actor_context(&spec)
+                .unwrap_err()
+                .to_string()
+                .contains("caps differ")
+        );
+        writer.seats[0].header["caps"]["max_candidates"] = json!(config.max_candidates);
+        writer.seats[1].header["generator_version"] = json!("foreign");
+        assert!(writer.check_actor_context(&spec).is_err());
+        assert!(writer.game.is_none());
+    }
+
+    #[test]
     fn owned_pending_validates_all_candidate_rows_before_custody() {
         let (mut writer, episode) = writer_fixture();
-        let capture = pending_fixture(&episode, &writer.policies[0]);
-        let mut pending = owned_pending_fixture(&capture);
-        writer.policies[0] = serde_json::to_value(&pending.policy).unwrap();
+        let mut capture = pending_fixture(&episode, &writer.policies[0]);
         // Candidate 0 is selected. A malformed unselected row must also fail.
-        pending.generated.table.numerics[1] = [1, 0, 0, 0];
+        capture["generated"]["table"]["numerics"][1] = json!([1, 0, 0, 0]);
+        let pending = owned_pending_fixture(&capture);
+        writer.policies[0] = serde_json::to_value(&pending.policy).unwrap();
         let owned = OwnedAction::Pending(pending);
         let original = serde_json::to_vec(&owned).unwrap();
         let budget = Budget::new(64 << 20);
@@ -637,7 +753,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             lines[2]["table"]["sha256"],
-            format!("{:x}", Sha256::digest(&*writer.members[0].1))
+            format!("{:x}", Sha256::digest(writer.members[0].data()))
         );
         assert_eq!(
             lines[3],
@@ -693,20 +809,20 @@ pub(super) mod tests {
         let other = journal_rows(&members, 2);
         assert_eq!(other.len(), 2);
         assert_eq!(other.last().unwrap()["pending_decisions"], json!([]));
-        let replay = &members
+        let replay = members
             .iter()
-            .find(|(n, _)| n == "replay-player-2.json")
+            .find(|member| member.name() == "replay-player-2.json")
             .unwrap()
-            .1;
+            .data();
         assert_eq!(
             serde_json::from_slice::<Value>(replay).unwrap(),
             terminal["replays"][0]
         );
-        let original_terminal = &members
+        let original_terminal = members
             .iter()
-            .find(|(name, _)| name == "native-terminal.json")
+            .find(|member| member.name() == "native-terminal.json")
             .unwrap()
-            .1;
+            .data();
         assert_eq!(
             serde_json::from_slice::<Value>(original_terminal).unwrap()["banks"],
             terminal["banks"],
@@ -751,9 +867,9 @@ pub(super) mod tests {
         assert!(!writer.requires_training());
         let members = writer.into_members().unwrap();
         assert_eq!(members.len(), 1);
-        assert_eq!(members[0].0, "native-terminal.json");
+        assert_eq!(members[0].name(), "native-terminal.json");
         assert_eq!(
-            serde_json::from_slice::<Value>(&members[0].1).unwrap(),
+            serde_json::from_slice::<Value>(members[0].data()).unwrap(),
             pick(&terminal, &["report", "banks", "terminal_observations"]).unwrap()
         );
     }
@@ -876,6 +992,7 @@ struct Seat {
     decisions: usize,
     lifecycle_ack: Option<LifecycleAck>,
     owned: Vec<Arc<JsonAdmission>>,
+    actor_event_heap: usize,
 }
 impl Seat {
     fn new(header: Value) -> Result<Self> {
@@ -894,6 +1011,7 @@ impl Seat {
             decisions: 0,
             lifecycle_ack: None,
             owned: Vec::new(),
+            actor_event_heap: 0,
         })
     }
 
@@ -931,6 +1049,10 @@ pub(super) struct EpisodeWriter {
     revision: Option<u64>,
     terminal: Option<Value>,
     members: Vec<Member>,
+    actor_member_bytes: usize,
+    actor_row_bytes: usize,
+    actor_encoded_events: Option<Vec<BudgetVec<u8>>>,
+    actor_encoded_event_bytes: usize,
 }
 
 fn seed(header: &Value) -> Result<u64> {
@@ -980,6 +1102,62 @@ fn emit(
         output.push(b'\n')?;
     }
     Ok(output)
+}
+
+struct LineSink<'a> {
+    bytes: &'a mut BudgetVec<u8>,
+    failure: Option<crate::error::Error>,
+}
+
+impl io::Write for LineSink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(bytes).map_err(|failure| {
+            self.failure = Some(failure);
+            io::Error::other("actor Journal line admission failed")
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn append_line<T: Serialize>(out: &mut BudgetVec<u8>, row: &T, control: &Control) -> Result<()> {
+    control.check()?;
+    let mut sink = LineSink {
+        bytes: out,
+        failure: None,
+    };
+    row.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut sink,
+        PythonFormatter,
+    ))
+    .map_err(|error_value| {
+        sink.failure
+            .unwrap_or_else(|| error(error_value.to_string()))
+    })?;
+    out.push(b'\n')
+}
+
+// Field order is the canonical object key order used by the raw Journal path.
+#[derive(Serialize)]
+struct ActorEventLine<'a> {
+    boundary: &'a Value,
+    delta: &'a Value,
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct ActorDecisionLine<'a> {
+    command: &'a Value,
+    decision: usize,
+    frame: &'a Value,
+    kind: &'static str,
+    search_report: &'a Value,
+    selection: &'a Value,
+    table: &'a Value,
+    timings: &'a Value,
 }
 
 fn encode_object(value: &Value, budget: &Arc<Budget>, control: &Control) -> Result<BudgetVec<u8>> {
@@ -1134,6 +1312,10 @@ impl EpisodeWriter {
             revision: None,
             terminal: None,
             members: Vec::new(),
+            actor_member_bytes: 0,
+            actor_row_bytes: 0,
+            actor_encoded_events: None,
+            actor_encoded_event_bytes: 0,
         })
     }
 
@@ -1219,6 +1401,250 @@ impl EpisodeWriter {
                     control,
                 )
             }
+        }
+    }
+
+    pub(super) fn profile(&self) -> WireProfile {
+        self.profile
+    }
+
+    pub(super) fn check_actor_context(&self, spec: &GameSpec) -> Result<()> {
+        let header = &self.seats[0].header;
+        ensure(
+            header["run_id"] == spec.run
+                && header["episode_id"] == spec.episode
+                && header["actions"] == spec.actions
+                && self.trial == spec.trial
+                && self.rules == spec.rules
+                && self.numeric_costs == spec.numeric_costs
+                && self.clock == spec.clock
+                && spec.learner_viewer == Some((self.learner + 1) as u8)
+                && self.deadline == spec.deadline,
+            "actor Journal registered context differs from the game",
+        )?;
+        let prepared = spec
+            .prepared
+            .as_ref()
+            .ok_or_else(|| error("prepared actor Journal inputs required"))?;
+        for (i, (writer, actor)) in self.policies.iter().zip(&spec.policies).enumerate() {
+            let policy =
+                serde_json::to_value(actor).map_err(|failure| error(failure.to_string()))?;
+            ensure(
+                writer == &policy,
+                "actor Journal registered policy differs from the game",
+            )?;
+            let header = &self.seats[i].header;
+            prepared.search[i].check_journal_header(header)?;
+            let (interval, episode, decisions) = actor.limits.as_ref().map_or(
+                (
+                    BASELINE_JOURNAL_INTERVAL_EVENTS,
+                    BASELINE_JOURNAL_EPISODE_EVENTS,
+                    None,
+                ),
+                |limits| {
+                    (
+                        limits.max_interval_events,
+                        limits.max_episode_events,
+                        Some(limits.max_decisions),
+                    )
+                },
+            );
+            let caps = &header["caps"];
+            ensure(
+                caps["max_interval_events"] == interval
+                    && caps["max_episode_events"] == episode
+                    && caps["max_decisions"].as_u64() == decisions.map(|n| n as u64)
+                    && (decisions.is_some()
+                        || caps.get("max_decisions").is_some_and(Value::is_null))
+                    && caps["max_candidates"] == prepared.config.max_candidates
+                    && caps["max_positions"] == prepared.config.max_sequence_length
+                    && actor.limits.as_ref().is_none_or(|limits| {
+                        prepared.config.max_candidates <= limits.max_candidates
+                            && prepared.config.max_sequence_length <= limits.max_positions
+                    }),
+                "actor Journal registered caps differ from the game",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_actor(
+        &mut self,
+        game: &str,
+        prefixes: [[u8; 32]; 2],
+        budget: &Arc<Budget>,
+        control: &Control,
+    ) -> Result<()> {
+        for (seat, prefix) in self.seats.iter_mut().zip(prefixes) {
+            seat.header["game_id"] = json!(game);
+            seat.prefix = prefix;
+            seat.journal = Some(emit([seat.header.clone()], budget, control)?);
+        }
+        self.game = Some(game.into());
+        Ok(())
+    }
+
+    /// Terminal output for a pending captured by the match task. The original
+    /// ingress, chronology and selection are already bound before Act.
+    pub(super) fn write_actor_pending(
+        &mut self,
+        data: &mut OwnedPending,
+        prefix: [u8; 32],
+        event_bytes: usize,
+        budget: &Arc<Budget>,
+        control: &Control,
+    ) -> Result<()> {
+        let actor = data.actor;
+        let viewer = usize::from(actor - 1);
+        let seat = &mut self.seats[viewer];
+        let count = seat.decisions;
+        let frame = &data.frame;
+        let delta = &data.delta;
+        let table = &data.generated.table;
+        let revision = frame["revision"].as_u64().expect("owned frame revision");
+        let candidates = table.kinds.len();
+        let elements = table.slots.len();
+        let (columns, size) = candidate_layout(candidates, elements);
+        let name = format!("player-{actor}-decision-{count:010}.columns");
+        let candidate = VerifiedCandidate::new(
+            format!("{}/{}", data.episode, name),
+            journal_candidates::encode_generated(table, size, budget, control)?,
+            control,
+        )?;
+        let descriptor = json!({"schema_version":2,"codec":CODEC,"file":name,"count":candidates,
+            "elements":elements,"bytes":size,"sha256":candidate.sha256_hex(),"frame_hash":table.frame_hash,
+            "table_hash":table.table_hash,"columns":columns,"action_contract":seat.header["action_contract"],
+            "purpose":"qualified_game","synthetic_capacity":false,"codebook_sha256":self.validation.codebook_sha256});
+        let logprob = data.scores.as_ref().map(|score| score.logprob);
+        let value = data.scores.as_ref().map(|score| score.value);
+        let selection = json!({"table_hash":table.table_hash,"index":data.selected,"policy_version":seat.header["policy"],
+            "logprob":logprob,"value":value});
+        let proof = if viewer == self.learner {
+            let payload = wire::canonical(&frame["payload"], budget, control)?;
+            let proof = RowProof {
+                revision,
+                frame_hash: table.frame_hash.clone(),
+                table_hash: table.table_hash.clone(),
+                candidates,
+                selected: data.selected as i64,
+                logprob: logprob.expect("admitted learner score"),
+                value: value.expect("admitted learner score"),
+                correspondence: json!({"frame_hash":frame["frame_hash"],"payload_sha256":format!("{:x}",Sha256::digest(&*payload)),
+                    "revision":revision,"interval_start":frame["interval_start"],"interval_start_hash":frame["interval_start_hash"],
+                    "boundary":frame["boundary"],"table_hash":table.table_hash,"selection":selection}),
+                payload,
+            };
+            self.actor_row_bytes += proof.payload.capacity_bytes()
+                + std::mem::size_of::<RowProof>()
+                + proof.frame_hash.capacity()
+                + proof.table_hash.capacity();
+            Some(proof)
+        } else {
+            None
+        };
+        let journal = seat.journal.as_mut().expect("opened actor Journal");
+        if let Some(last) = seat.last_accepted {
+            append_line(
+                journal,
+                &json!({"kind":"transition","decision":last,"next_decision":count,
+                "reward":0,"terminal":false}),
+                control,
+            )?;
+        }
+        append_line(
+            journal,
+            &ActorEventLine {
+                boundary: &frame["boundary"],
+                delta,
+                kind: "events",
+            },
+            control,
+        )?;
+        append_line(
+            journal,
+            &ActorDecisionLine {
+                command: &data.command,
+                decision: count,
+                frame,
+                kind: "decision",
+                search_report: &data.generated.report,
+                selection: &selection,
+                table: &descriptor,
+                timings: &json!({}),
+            },
+            control,
+        )?;
+        self.actor_member_bytes += candidate.capacity_bytes();
+        self.members.push(Member::Candidate(candidate));
+        // This retained Replay-reconciliation copy coexists with the typed
+        // input for the current conversion. Match its JSON input charge.
+        seat.actor_event_heap += event_bytes * 32;
+        let Value::Array(events) = std::mem::take(&mut data.delta["events"]) else {
+            unreachable!("owned history delta");
+        };
+        seat.events.extend(events);
+        seat.prefix = prefix;
+        seat.last_accepted = None;
+        seat.last_revision = Some(revision);
+        seat.decisions += 1;
+        self.pending = Some(Pending {
+            viewer,
+            command: data.command.clone(),
+            proof,
+        });
+        Ok(())
+    }
+
+    pub(super) fn write_actor_ack(
+        &mut self,
+        data: &capture::Ack<'_>,
+        control: &Control,
+    ) -> Result<()> {
+        let pending = self.pending.take().expect("seal after matching pending");
+        let actual = data.acknowledgement;
+        let response = pick(
+            actual,
+            &[
+                "command_id",
+                "previous_revision",
+                "state_revision",
+                "status",
+                "result",
+            ],
+        )?;
+        let seat = &mut self.seats[pending.viewer];
+        let index = seat.decisions - 1;
+        append_line(
+            seat.journal.as_mut().expect("opened actor Journal"),
+            &json!({"kind":"acknowledgement","decision":index,"response":response}),
+            control,
+        )?;
+        self.record_ack(pending, actual, index);
+        Ok(())
+    }
+
+    pub(super) fn actor_retained_bytes(&self) -> usize {
+        self.actor_member_bytes
+            + self.actor_row_bytes
+            + self.actor_encoded_event_bytes
+            + self
+                .seats
+                .iter()
+                .map(|seat| {
+                    seat.journal.as_ref().map_or(0, BudgetVec::capacity_bytes)
+                        + seat.actor_event_heap
+                        + seat.events.capacity() * std::mem::size_of::<Value>()
+                })
+                .sum::<usize>()
+    }
+
+    pub(super) fn retain_actor_encoded_events(&mut self, events: Option<Vec<BudgetVec<u8>>>) {
+        if let Some(events) = events {
+            self.actor_encoded_event_bytes +=
+                events.iter().map(BudgetVec::capacity_bytes).sum::<usize>();
+            self.actor_encoded_events
+                .get_or_insert_with(Vec::new)
+                .extend(events);
         }
     }
 
@@ -1525,7 +1951,7 @@ impl EpisodeWriter {
         seat.reserve_line_bytes(lines.len())?;
         control.check()?;
         seat.append(&lines)?;
-        self.members.push((name, member));
+        self.members.push(Member::Bytes(name, member));
         seat.owned.push(owned);
         seat.events.extend(events.iter().cloned());
         seat.prefix = prefix;
@@ -1609,20 +2035,27 @@ impl EpisodeWriter {
         control.check()?;
         seat.append(&append)?;
         let pending = self.pending.take().expect("checked pending");
+        self.record_ack(pending, actual, index);
+        Ok(())
+    }
+
+    fn record_ack(&mut self, pending: Pending, actual: &Value, index: usize) {
         self.revision = actual["state_revision"].as_u64();
+        let seat = &mut self.seats[pending.viewer];
         seat.last_accepted = Some(index);
-        match ack["status"].as_str().expect("validated status") {
-            "terminal" => seat.lifecycle_ack = Some(LifecycleAck::Natural(ack["result"].clone())),
+        match actual["status"].as_str().expect("validated status") {
+            "terminal" => {
+                seat.lifecycle_ack = Some(LifecycleAck::Natural(actual["result"].clone()))
+            }
             "aborted" => seat.lifecycle_ack = Some(LifecycleAck::Aborted),
             _ => {}
         }
-        if ack["status"] == "active" || ack["status"] == "terminal" {
+        if actual["status"] == "active" || actual["status"] == "terminal" {
             seat.accepted.push(pending.command["action"].clone());
             if let Some(proof) = pending.proof {
                 seat.rows.push(proof);
             }
         }
-        Ok(())
     }
 
     fn consume_terminal(
@@ -1846,12 +2279,12 @@ impl EpisodeWriter {
                     "rollout Replay terminal closure differs",
                 )?;
             }
-            members.push((
+            members.push(Member::Bytes(
                 format!("replay-player-{viewer}.json"),
                 encode_object(replay, budget, control)?,
             ));
         }
-        members.push((
+        members.push(Member::Bytes(
             "native-terminal.json".into(),
             encode_object(
                 &pick(data, &["report", "banks", "terminal_observations"])?,
@@ -1877,13 +2310,14 @@ impl EpisodeWriter {
     pub(super) fn retained_bytes(&self) -> usize {
         self.members
             .iter()
-            .map(|(_, bytes)| bytes.capacity_bytes())
+            .map(Member::capacity_bytes)
             .sum::<usize>()
             + self
                 .seats
                 .iter()
                 .map(|seat| {
                     seat.journal.as_ref().map_or(0, BudgetVec::capacity_bytes)
+                        + seat.actor_event_heap
                         + seat
                             .rows
                             .iter()
@@ -1896,6 +2330,7 @@ impl EpisodeWriter {
                 .as_ref()
                 .and_then(|p| p.proof.as_ref())
                 .map_or(0, |r| r.payload.capacity_bytes())
+            + self.actor_encoded_event_bytes
     }
 
     #[cfg(test)]
@@ -1992,11 +2427,14 @@ impl EpisodeWriter {
         )?;
         let facts = json!({"episode_id":episode,"game_id":game,"viewer":viewer,"checkpoint":checkpoint,
             "epoch":epoch,"decisions":learner.rows.len(),"episode_digest":digest});
-        let events = learner
-            .events
-            .iter()
-            .map(|event| wire::canonical(event, budget, control))
-            .collect::<Result<Vec<_>>>()?;
+        let events = match self.actor_encoded_events.take() {
+            Some(events) => events,
+            None => learner
+                .events
+                .iter()
+                .map(|event| wire::canonical(event, budget, control))
+                .collect::<Result<Vec<_>>>()?,
+        };
         let mut retained = 0usize;
         for data in learner
             .rows
@@ -2030,7 +2468,7 @@ impl EpisodeWriter {
         )?;
         if self.game.is_some() {
             for (viewer, seat) in self.seats.into_iter().enumerate() {
-                self.members.push((
+                self.members.push(Member::Bytes(
                     format!("player-{}.jsonl", viewer + 1),
                     seat.journal
                         .ok_or_else(|| error("rollout journal not opened"))?,

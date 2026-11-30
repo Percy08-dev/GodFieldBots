@@ -13,9 +13,113 @@ use crate::{
 use reqwest::{Client, Method, RequestBuilder, Response, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 pub(super) type SharedCredentials = HashMap<PathBuf, HeaderValue>;
+
+#[derive(Debug)]
+pub(super) struct VerifiedCatalog {
+    definitions: Value,
+    lengths: HashMap<String, usize>,
+}
+
+impl VerifiedCatalog {
+    pub(super) fn from_definitions(definitions: Value) -> Result<Self> {
+        // The source has already passed the pinned catalog digest. Compute the
+        // retained JSON-size units for each own definition once, outside play.
+        let lengths = definitions
+            .as_object()
+            .expect("catalog definitions map")
+            .iter()
+            .map(|(id, definition)| {
+                Ok((
+                    id.clone(),
+                    id.len()
+                        + serde_json::to_vec(definition)
+                            .map_err(|e| error(e.to_string()))?
+                            .len(),
+                ))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            definitions,
+            lengths,
+        })
+    }
+
+    pub(super) fn definition_bytes(&self, observation: &Value) -> usize {
+        let cards = observation["own"]["cards"]
+            .as_array()
+            .expect("validated own cards");
+        cards
+            .iter()
+            .enumerate()
+            .filter_map(|(i, card)| {
+                let id = &card["definition_id"];
+                if cards[..i]
+                    .iter()
+                    .any(|previous| previous["definition_id"] == *id)
+                {
+                    return None;
+                }
+                self.lengths.get(id.as_str().unwrap())
+            })
+            .sum()
+    }
+
+    fn from_public_definitions(
+        definitions: Vec<Value>,
+        pin_control: Option<&Control>,
+    ) -> Result<Self> {
+        let Some(control) = pin_control else {
+            return Self::from_definitions(Value::Object(
+                definitions
+                    .into_iter()
+                    .map(|value| Ok((value["definition_id"].string()?.to_owned(), value)))
+                    .collect::<Result<_>>()?,
+            ));
+        };
+        // Match the same complete definition pins used by historical own-frame
+        // validation. Public-ja-v4 retains the public-ja-v3 definitions.
+        let pins = card_instance::embedded_pins()["definition_sha256"].object()?;
+        ensure(
+            definitions.len() == pins.len(),
+            "public catalog pinned definition count mismatch",
+        )?;
+        let budget = Budget::new(12usize << 30);
+        let mut mapped = serde_json::Map::new();
+        let mut lengths = HashMap::with_capacity(definitions.len());
+        for definition in definitions {
+            let id = definition.require("definition_id")?.string()?.to_owned();
+            let expected = pins
+                .get(&id)
+                .ok_or_else(|| error("public catalog contains unpinned definition ID"))?
+                .string()?;
+            let bytes = crate::json::canonical(&definition, &budget, control)?;
+            ensure(
+                format!("{:x}", Sha256::digest(&*bytes)) == expected,
+                "perceived definition differs from pinned catalog",
+            )?;
+            lengths.insert(id.clone(), id.len() + bytes.len());
+            ensure(
+                mapped.insert(id, definition).is_none(),
+                "duplicate pinned definition ID",
+            )?;
+        }
+        Ok(Self {
+            definitions: Value::Object(mapped),
+            lengths,
+        })
+    }
+}
+
+impl std::ops::Deref for VerifiedCatalog {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.definitions
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +158,20 @@ fn no_store(response: &Response) -> bool {
     response.headers().get("cache-control").and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.split(',').any(|p| p.trim().eq_ignore_ascii_case("no-store")))
 }
+
+fn decode_response_body(bytes: &[u8], actor_control: Option<&Control>) -> Result<Value> {
+    if let Some(control) = actor_control {
+        // serde_json's arbitrary-precision Value decoder otherwise consumes its
+        // internal number member before DTO validation can inspect the raw key.
+        crate::json::reject_reserved_number_members(bytes, control)?;
+    }
+    let value = serde_json::from_slice(bytes)
+        .map_err(|e| error(format!("invalid response JSON; no resend: {e}")))?;
+    if let Some(control) = actor_control {
+        control.check()?;
+    }
+    Ok(value)
+}
 pub fn client() -> Result<Client> {
     Client::builder()
         .no_proxy()
@@ -77,13 +195,21 @@ pub struct Http {
     cached: Option<Value>,
     poisoned: bool,
     reconnect: bool,
+    last_response_len: usize,
+    actor_json_control: Option<Control>,
     pub(crate) facts: HttpFacts,
     pub deadline: f64,
     pub metrics: Option<std::sync::Arc<super::metrics::Metrics>>,
 }
 impl Http {
-    pub(super) fn new(client: Client, server: Server, deadline: f64, profile: WireProfile,
-                      shared_authorization: Option<HeaderValue>) -> Result<Self> {
+    pub(super) fn new(
+        client: Client,
+        server: Server,
+        deadline: f64,
+        profile: WireProfile,
+        shared_authorization: Option<HeaderValue>,
+        actor_ingress: bool,
+    ) -> Result<Self> {
         let url = reqwest::Url::parse(&server.base_url).map_err(|e| error(e.to_string()))?;
         ensure(
             url.scheme() == "http"
@@ -113,9 +239,18 @@ impl Http {
             cached: None,
             poisoned: false,
             reconnect: false,
+            last_response_len: 0,
+            actor_json_control: actor_ingress.then(|| Control::new(deadline)).transpose()?,
             facts: HttpFacts::default(),
             deadline,
         })
+    }
+
+    fn eligible_response_control(&self) -> Result<Option<Control>> {
+        self.actor_json_control
+            .as_ref()
+            .map(|control| control.at_deadline(self.deadline))
+            .transpose()
     }
     fn wire_request(
         &self,
@@ -273,6 +408,7 @@ impl Http {
             };
             let status = response.status();
             if status == 204 {
+                self.last_response_len = 0;
                 return Ok(Value::Null);
             }
             // A body-read failure is uncertain transport delivery too; retry the SAME command.
@@ -294,10 +430,14 @@ impl Http {
                     String::from_utf8_lossy(&bytes)
                 )));
             }
-            return serde_json::from_slice(&bytes)
-                .map_err(|e| error(format!("invalid response JSON; no resend: {e}")));
+            self.last_response_len = bytes.len();
+            let control = self.eligible_response_control()?;
+            return decode_response_body(&bytes, control.as_ref());
         }
         unreachable!()
+    }
+    pub(super) fn last_response_len(&self) -> usize {
+        self.last_response_len
     }
     pub async fn create(&mut self) -> Result<(String, Option<SharedSlotReceipt>)> {
         self.attest().await?;
@@ -387,33 +527,33 @@ impl Http {
         // Caller owns the allocated game even if this fence fails; see Game::create.
         Ok((game, None))
     }
-    pub async fn catalog(&mut self) -> Result<Value> {
+    pub(super) async fn catalog(&mut self) -> Result<VerifiedCatalog> {
         let profile = self.profile;
         let contract = profile.frame_contract();
         let api = profile.gameplay_api();
         let catalog_version = contract["catalog_version"].as_str().unwrap();
-        let catalog = self
+        let mut catalog = self
             .request(Method::GET, &format!("/{api}/card-catalogs/{catalog_version}"), None, false)
             .await?;
-        let mut content = catalog.clone();
-        content
+        let observed = catalog
             .as_object_mut()
             .ok_or_else(|| error("catalog object required"))?
             .remove("content_sha256");
-        ensure(
-            catalog["content_sha256"] == contract["catalog_sha256"]
-                && super::hash(&content)? == contract["catalog_sha256"],
-            "public catalog hash mismatch",
-        )?;
-        let definitions = catalog["definitions"]
-            .as_array()
-            .ok_or_else(|| error("catalog definitions required"))?;
-        Ok(Value::Object(
-            definitions
-                .iter()
-                .map(|v| Ok((v["definition_id"].string()?.to_owned(), v.clone())))
-                .collect::<Result<_>>()?,
-        ))
+        let expected = &contract["catalog_sha256"];
+        ensure(observed.as_ref() == Some(expected), "public catalog hash mismatch")?;
+        let control = self.eligible_response_control()?;
+        let digest = if let Some(control) = &control {
+            crate::structured_controls::digest(&catalog, &Budget::new(12usize << 30), control)?
+        } else {
+            super::hash(&catalog)?
+        };
+        ensure(digest == *expected, "public catalog hash mismatch")?;
+        let Some(Value::Array(definitions)) =
+            catalog.as_object_mut().unwrap().remove("definitions")
+        else {
+            return Err(error("catalog definitions required"));
+        };
+        VerifiedCatalog::from_public_definitions(definitions, control.as_ref())
     }
     pub async fn join(&mut self, game: &str, command: &str, viewer: u8) -> Result<()> {
         let v = self
@@ -481,6 +621,7 @@ impl Http {
         max_events: usize,
     ) -> Result<(Vec<Value>, Option<String>)> {
         let mut events = vec![];
+        let mut wire_bytes = 0usize;
         loop {
             let mut url = reqwest::Url::parse(&format!(
                 "{}/{}/games/{game}/events/{viewer}",
@@ -495,6 +636,9 @@ impl Http {
             let metrics = self.metrics.clone();
             let mut span = metrics.as_ref().map(|m| super::metrics::PageSpan::new(m));
             let page = self.request(Method::GET, &path, None, false).await?;
+            wire_bytes = wire_bytes
+                .checked_add(self.last_response_len)
+                .ok_or_else(|| Error::resource("own event wire bytes overflow"))?;
             page.closed(
                 &[
                     "public_event_schema_version",
@@ -531,6 +675,7 @@ impl Http {
             events.extend(rows.iter().cloned());
             cursor = next;
             if !more {
+                self.last_response_len = wire_bytes;
                 return Ok((events, cursor));
             }
         }
@@ -546,6 +691,18 @@ impl Http {
     }
     pub async fn act(&mut self, game: &str, viewer: u8, pending: &Value) -> Result<Value> {
         self.act_with_recipe(game, viewer, pending, None).await
+    }
+
+    pub(super) async fn act_deferred(
+        &mut self,
+        game: &str,
+        viewer: u8,
+        pending: &Value,
+        recipe: &Recipe,
+    ) -> Result<ActAck> {
+        let value = self.act_with_recipe(game, viewer, pending, Some(recipe)).await?;
+        // Journal 6 binds a positive ACK to the next state revision.
+        ActAck::new(value, pending, self.last_response_len())
     }
 
     pub(super) async fn act_with_recipe(
@@ -640,7 +797,7 @@ impl Http {
             &local_recipe
         };
         for event in v["events"].array()? {
-            card_instance::event_for_profile(event, recipe, &budget, &control, profile, Some(viewer as i128))?;
+            card_instance::owned_event_for_profile(event, recipe, &control, profile, Some(viewer as i128))?;
         }
         let obs = &v["next_observation"];
         if !obs.is_null() {
@@ -687,9 +844,88 @@ impl Http {
     }
 }
 
+/// Actor Journal acknowledgement after complete HTTP-ingress validation.
+pub(super) struct ActAck {
+    value: Value,
+    bytes: usize,
+}
+
+impl ActAck {
+    fn new(value: Value, pending: &Value, bytes: usize) -> Result<Self> {
+        ensure(
+            pending["expected_revision"]
+                .as_u64()
+                .and_then(|r| r.checked_add(1))
+                == value["state_revision"].as_u64(),
+            "acknowledgement revision mismatch",
+        )?;
+        Ok(Self { value, bytes })
+    }
+
+    pub(super) fn value(&self) -> &Value {
+        &self.value
+    }
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn checked_fixture(
+        value: Value,
+        viewer: u8,
+        pending: &Value,
+        profile: WireProfile,
+        bytes: usize,
+    ) -> Result<Self> {
+        Http::validate_act_ack_for_profile(&value, viewer, pending, None, profile)?;
+        Self::new(value, pending, bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_response_rejects_nested_reserved_number_member_before_parsing() {
+        let control = Control::new(crate::budget::monotonic() + 5.).unwrap();
+        for body in [
+            br#"{"events":[{"amount":{"$serde_json::private::Number":"6"}}]}"#.as_slice(),
+            br#"{"turns":[{"decisions":[{"amount":{"\u0024serde_json::private::Numb\u0065r":"6"}}]}]}"#,
+        ] {
+            assert!(matches!(decode_response_body(body, Some(&control)),
+                Err(Error::Contract(reason)) if reason == "reserved serde numeric member key"));
+            assert!(decode_response_body(body, None).is_ok());
+        }
+        let ordinary = br#"{"text":"$serde_json::private::Number","events":[{"amount":6}]}"#;
+        assert_eq!(decode_response_body(ordinary, Some(&control)).unwrap()["events"][0]["amount"], 6);
+        let expired = Control::new(crate::budget::monotonic() / 2.).unwrap();
+        assert!(matches!(decode_response_body(ordinary, Some(&expired)), Err(Error::Deadline)));
+    }
+
+    #[test]
+    fn deferred_catalog_checks_complete_pinned_definition_contents() {
+        let control = Control::new(crate::budget::monotonic() + 15.).unwrap();
+        let catalog: Value = serde_json::from_slice(include_bytes!(
+            "../../../tests/fixtures/card_instance_v2_catalog.json"
+        )).unwrap();
+        let definitions = catalog["definitions"].as_array().unwrap();
+        let verified = VerifiedCatalog::from_public_definitions(definitions.clone(), Some(&control)).unwrap();
+        assert_eq!(verified.as_object().unwrap().len(), 296);
+        assert_eq!(verified["magical-stick"]["definition_id"], "magical-stick");
+
+        let mut tampered = definitions.clone();
+        tampered[0]["classification"]["definition_class"] = json!("foreign");
+        assert!(VerifiedCatalog::from_public_definitions(tampered, Some(&control)).is_err());
+
+        let mut duplicate = definitions.clone();
+        duplicate[0] = duplicate[1].clone();
+        assert!(VerifiedCatalog::from_public_definitions(duplicate, Some(&control)).is_err());
+
+        let mut missing = definitions.clone();
+        missing.pop();
+        assert!(VerifiedCatalog::from_public_definitions(missing, Some(&control)).is_err());
+    }
 
     #[test]
     fn act_ack_accepts_only_the_draw_form_of_the_concealed_marker() {

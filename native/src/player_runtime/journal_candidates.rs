@@ -6,14 +6,18 @@ use super::{
     search::Table as ActorTable,
 };
 use crate::structured_journal::{TARGETS, card_instance::KINDS};
-use crate::{error::Result, json::ValueExt};
+use crate::{
+    budget::{Budget, BudgetVec, Control},
+    error::Result,
+    json::ValueExt,
+};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{fmt, io};
+use std::{fmt, io, sync::Arc};
 
 #[derive(Deserialize)]
 struct Capture<'a> {
@@ -146,6 +150,59 @@ pub(super) struct Candidates<'a> {
 
 const fn align_i64(offset: usize) -> usize {
     (offset + 7) & !7
+}
+
+/// Columns from an immutable producer-owned search table. Raw or external
+/// captures use the independent full-column checker above this boundary.
+pub(super) fn encode_generated(
+    table: &ActorTable,
+    size: usize,
+    budget: &Arc<Budget>,
+    control: &Control,
+) -> Result<BudgetVec<u8>> {
+    control.check()?;
+    let n = table.kinds.len();
+    let numeric_start = align_i64(2 * n);
+    let presence_start = numeric_start + 32 * n;
+    let offset_start = align_i64(presence_start + 4 * n);
+    let slot_start = offset_start + 8 * (n + 1);
+    let mut out = BudgetVec::with_capacity(budget, size)?;
+    out.resize(size, 0)?;
+    for (raw, kind) in out[..n].iter_mut().zip(&table.kinds) {
+        *raw = KINDS
+            .iter()
+            .position(|k| *k == kind.as_str())
+            .expect("generated candidate kind") as u8;
+    }
+    for (raw, target) in out[n..2 * n].iter_mut().zip(&table.targets) {
+        *raw = TARGETS
+            .iter()
+            .position(|t| *t == target.as_str())
+            .expect("generated candidate target") as u8;
+    }
+    for (raw, value) in out[numeric_start..presence_start]
+        .chunks_exact_mut(8)
+        .zip(table.numerics.iter().flatten())
+    {
+        raw.copy_from_slice(&value.to_le_bytes());
+    }
+    for (raw, value) in out[presence_start..presence_start + 4 * n]
+        .iter_mut()
+        .zip(table.presence.iter().flatten())
+    {
+        *raw = u8::from(*value);
+    }
+    for (raw, offset) in out[offset_start..slot_start]
+        .chunks_exact_mut(8)
+        .zip(&table.offsets)
+    {
+        raw.copy_from_slice(&(*offset as i64).to_le_bytes());
+    }
+    for (raw, slot) in out[slot_start..].iter_mut().zip(&table.slots) {
+        *raw = *slot as u8;
+    }
+    control.check()?;
+    Ok(out)
 }
 
 pub(super) fn check(

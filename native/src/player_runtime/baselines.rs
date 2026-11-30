@@ -1,9 +1,9 @@
 //! Participant-local Random, Heuristic and Refresh state. No thread-local policy state.
 use super::{
-    Config, Input, Result, VisibleEvent, ensure, error, hash,
+    Config, Input, InputBinding, Result, VisibleEvent, ensure, error, hash,
     rng::PythonRng,
     rules::{self, Family, Incoming},
-    search::{Proposal, Table, family},
+    search::{CandidateTable, Proposal, SealedDecision, Table, TablePosition, family},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -196,16 +196,75 @@ struct Previous {
     table_hash: String,
     index: usize,
 }
+#[derive(Clone, Debug)]
+struct DeferredPrevious {
+    position: TablePosition,
+    actor: u8,
+    episode: String,
+    boundary: usize,
+    turn: u64,
+    index: usize,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefreshState {
     last: Option<Previous>,
+    #[serde(skip)]
+    deferred_last: Option<DeferredPrevious>,
     own_turn: Option<u64>,
     decision: u64,
     samples: Vec<(i64, u64)>,
     pending: Option<Pending>,
 }
+
+pub(super) struct RefreshSnapshot(RefreshState);
+
+impl RefreshSnapshot {
+    pub(super) fn value(&self, decision: Option<&SealedDecision>) -> Result<Value> {
+        let mut state = self.0.clone();
+        if let Some(last) = state.deferred_last.take() {
+            let sealed = decision
+                .filter(|sealed| last.position.same_table(&sealed.position))
+                .ok_or_else(|| {
+                    error("deferred Refresh snapshot has no matching sealed decision")
+                })?;
+            state.last = Some(Previous {
+                actor: last.actor,
+                episode: last.episode,
+                revision: last.position.frame.revision,
+                frame_hash: sealed.frame_hash.clone(),
+                boundary: last.boundary,
+                prefix_hash: sealed.prefix_hash.clone(),
+                turn: last.turn,
+                table_hash: sealed.table_hash.clone(),
+                index: last.index,
+            });
+        }
+        serde_json::to_value(state).map_err(|e| error(e.to_string()))
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.0.samples.capacity() * size_of::<(i64, u64)>()
+            + self
+                .0
+                .deferred_last
+                .as_ref()
+                .map_or(0, |last| last.episode.capacity())
+            + self.0.last.as_ref().map_or(0, |last| {
+                last.episode.capacity()
+                    + last.frame_hash.capacity()
+                    + last.prefix_hash.capacity()
+                    + last.table_hash.capacity()
+            })
+    }
+}
+
 impl RefreshState {
+    pub(super) fn snapshot(&self) -> RefreshSnapshot {
+        RefreshSnapshot(self.clone())
+    }
+
     pub fn select(
         &mut self,
         input: &Input,
@@ -213,36 +272,81 @@ impl RefreshState {
         table: &Table,
         threshold: u64,
     ) -> Result<usize> {
+        self.select_owned(input, config, table.into(), threshold)
+    }
+
+    pub(super) fn select_owned(
+        &mut self,
+        input: &Input,
+        config: &Config,
+        table: CandidateTable<'_>,
+        threshold: u64,
+    ) -> Result<usize> {
         require_game_capacity(config)?;
-        let rows = table.proposals();
-        if let Some(last) = &self.last {
-            ensure(
-                input.actor == last.actor && input.episode == last.episode,
-                "refresh history changed participant/episode without reset",
-            )?;
-            ensure(
-                last.boundary <= input.boundary
-                    && input.prefix_hash(last.boundary) == last.prefix_hash,
-                "refresh history prefix changed",
-            )?;
-            if input.frame_hash == last.frame_hash {
+        let previous = match (input.binding(), table) {
+            (InputBinding::Persisted { frame_hash, hashes }, CandidateTable::Persisted(table)) => {
                 ensure(
-                    table.table_hash == last.table_hash,
-                    "repeated refresh frame changed supplied candidates",
+                    self.deferred_last.is_none(),
+                    "refresh history binding changed",
                 )?;
-                ensure(
-                    last.index < table.kinds.len(),
-                    "invalid restored refresh selection",
-                )?;
-                return Ok(last.index);
+                if let Some(last) = &self.last {
+                    ensure(
+                        input.actor == last.actor && input.episode == last.episode,
+                        "refresh history changed participant/episode without reset",
+                    )?;
+                    ensure(
+                        last.boundary <= input.boundary
+                            && crate::structured_journal::event_prefix_text(&hashes[last.boundary])
+                                == last.prefix_hash,
+                        "refresh history prefix changed",
+                    )?;
+                    if *frame_hash == last.frame_hash {
+                        ensure(
+                            table.table_hash == last.table_hash,
+                            "repeated refresh frame changed supplied candidates",
+                        )?;
+                        ensure(
+                            last.index < table.kinds.len(),
+                            "invalid restored refresh selection",
+                        )?;
+                        return Ok(last.index);
+                    }
+                }
+                self.last
+                    .as_ref()
+                    .map(|last| (last.revision, last.boundary, last.turn))
             }
+            (InputBinding::Deferred(position), CandidateTable::Deferred(generated)) => {
+                ensure(
+                    self.last.is_none() && position.same_frame(&generated.position().frame),
+                    "refresh deferred table/frame binding mismatch",
+                )?;
+                if let Some(last) = &self.deferred_last {
+                    ensure(
+                        position.same_owner(&last.position.frame),
+                        "refresh history changed participant/episode without reset",
+                    )?;
+                    if position.same_frame(&last.position.frame) {
+                        ensure(
+                            last.position.same_table(generated.position()),
+                            "repeated refresh frame changed supplied candidates",
+                        )?;
+                        return Ok(last.index);
+                    }
+                }
+                self.deferred_last
+                    .as_ref()
+                    .map(|last| (last.position.frame.revision, last.boundary, last.turn))
+            }
+            _ => return Err(error("refresh table/input binding mode mismatch")),
+        };
+        if let Some((revision, boundary, turn)) = previous {
             ensure(
-                input.revision > last.revision
-                    && input.interval_start == last.boundary
-                    && input.turn >= last.turn,
+                input.revision > revision && input.interval_start == boundary && input.turn >= turn,
                 "refresh history frontier/revision/turn did not advance",
             )?;
         }
+        let rows = table.proposals();
         let mut next = self.clone();
         if input.choice == "turn_action" && Some(input.turn) != next.own_turn {
             next.own_turn = Some(input.turn);
@@ -251,8 +355,8 @@ impl RefreshState {
                 .checked_add(1)
                 .ok_or_else(|| error("refresh decision overflow"))?;
         }
-        if let Some(previous) = &self.last {
-            for event in &input.events[previous.boundary..input.boundary] {
+        if let Some((_, boundary, _)) = previous {
+            for event in &input.events[boundary..input.boundary] {
                 let Some(pending) = next.pending.as_mut() else {
                     break;
                 };
@@ -326,17 +430,36 @@ impl RefreshState {
         } else {
             heuristic(input, config, &rows)?
         };
-        next.last = Some(Previous {
-            actor: input.actor,
-            episode: input.episode.clone(),
-            revision: input.revision,
-            frame_hash: input.frame_hash.clone(),
-            boundary: input.boundary,
-            prefix_hash: input.prefix_hash(input.boundary),
-            turn: input.turn,
-            table_hash: table.table_hash.clone(),
-            index,
-        });
+        match table {
+            CandidateTable::Persisted(table) => {
+                let InputBinding::Persisted { frame_hash, hashes } = input.binding() else {
+                    unreachable!()
+                };
+                next.last = Some(Previous {
+                    actor: input.actor,
+                    episode: input.episode.clone(),
+                    revision: input.revision,
+                    frame_hash: frame_hash.clone(),
+                    boundary: input.boundary,
+                    prefix_hash: crate::structured_journal::event_prefix_text(
+                        &hashes[input.boundary],
+                    ),
+                    turn: input.turn,
+                    table_hash: table.table_hash.clone(),
+                    index,
+                });
+            }
+            CandidateTable::Deferred(generated) => {
+                next.deferred_last = Some(DeferredPrevious {
+                    position: generated.position().clone(),
+                    actor: input.actor,
+                    episode: input.episode.clone(),
+                    boundary: input.boundary,
+                    turn: input.turn,
+                    index,
+                });
+            }
+        }
         *self = next;
         Ok(index)
     }

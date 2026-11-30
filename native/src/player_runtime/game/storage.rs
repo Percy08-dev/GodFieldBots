@@ -376,12 +376,16 @@ pub struct Record {
     action_capture: Mutex<Option<Weak<OwnedAction>>>,
     actor_terminal: bool,
     _reservation: Reservation,
-    terminal_journal: Mutex<Option<Box<rollout::ActorJournal>>>,
+    terminal_journal: Mutex<Option<Box<rollout::SealedActorJournal>>>,
 }
 
 impl Record {
-    fn take_terminal_journal(&self) -> Option<rollout::ActorJournal> {
-        self.terminal_journal.lock().unwrap().take().map(|journal| *journal)
+    fn take_terminal_journal(&self) -> Option<rollout::SealedActorJournal> {
+        self.terminal_journal
+            .lock()
+            .unwrap()
+            .take()
+            .map(|journal| *journal)
     }
 
     fn take_action_capture(&self) -> Option<Weak<OwnedAction>> {
@@ -541,6 +545,34 @@ impl Mailbox {
         }).transpose()
     }
 
+    pub(in crate::player_runtime) fn actor_rollout_active(&self) -> bool {
+        self.state.lock().unwrap().actor_journals.is_some()
+    }
+
+    pub(super) fn retain_actor_history(
+        &self,
+        retained: &mut Option<Reservation>,
+        bytes: usize,
+        deadline: f64,
+    ) -> Result<()> {
+        let bytes = bytes
+            .checked_mul(32)
+            .ok_or_else(|| Error::resource("actor event estimate overflow"))?;
+        match retained {
+            Some(reservation) => {
+                let total = reservation
+                    .bytes()
+                    .checked_add(bytes)
+                    .ok_or_else(|| Error::resource("actor event estimate overflow"))?;
+                reservation.resize_until(total, deadline)
+            }
+            None => {
+                *retained = Some(self.account.reserve_until(bytes, true, Some(deadline))?);
+                Ok(())
+            }
+        }
+    }
+
     fn require_open(&self) -> Result<()> {
         if self.closed.load(Ordering::Acquire) {
             return Err(self.state.lock().unwrap().closed.clone().expect("closed mailbox"));
@@ -658,7 +690,7 @@ impl Mailbox {
         deadline: f64,
         training: Option<Arc<Episode>>,
         http_diagnostics: Option<TerminalHttpDiagnostics>,
-        journal: Option<rollout::ActorJournal>,
+        journal: Option<rollout::SealedActorJournal>,
     ) -> Result<()> {
         self.publish_original("terminal", episode, game, value, release_key, deadline, training,
             http_diagnostics, None, journal).await
@@ -674,7 +706,7 @@ impl Mailbox {
         mut training: Option<Arc<Episode>>,
         http_diagnostics: Option<TerminalHttpDiagnostics>,
         mut action_capture: Option<Weak<OwnedAction>>,
-        mut terminal_journal: Option<rollout::ActorJournal>,
+        mut terminal_journal: Option<rollout::SealedActorJournal>,
     ) -> Result<()> {
         super::super::requests::wait_duration(deadline)?;
         let prepared = self.encode_capture(value, deadline)?;

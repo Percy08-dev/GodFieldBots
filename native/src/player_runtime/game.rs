@@ -7,13 +7,13 @@ use super::{
     baselines::{self, RefreshState},
     batch::Dispatcher,
     ensure, error,
-    history::History,
-    http::{Http, Server, SharedCredentials, SharedSlotReceipt},
+    history::{DeferredFrame, History},
+    http::{ActAck, Http, Server, SharedCredentials, SharedSlotReceipt, VerifiedCatalog},
     numeric::ServingRow,
-    training::Trajectory,
     requests::Identity,
     rng::{PythonRng, search_seed},
-    search::{self, Costs, Table},
+    search::{self, CandidateTable, Costs, DeferredGenerated, Generated},
+    training::Trajectory,
 };
 use crate::{
     budget::{Budget, Control},
@@ -25,6 +25,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 use storage::Mailbox;
+
+// WorkerCaps used by the registered native baseline Journal.
+const BASELINE_JOURNAL_INTERVAL_EVENTS: usize = 4096;
+const BASELINE_JOURNAL_EPISODE_EVENTS: usize = 262144;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -65,13 +69,13 @@ impl PolicySpec {
 fn threshold() -> Value {
     json!(12)
 }
-pub(super) type SharedCatalog = Arc<tokio::sync::Mutex<Option<Arc<Value>>>>;
+pub(super) type SharedCatalog = Arc<tokio::sync::Mutex<Option<Arc<VerifiedCatalog>>>>;
 
 async fn load_pair_catalog(
     cache: &SharedCatalog,
     deadline: f64,
-    load: impl std::future::Future<Output = Result<Value>>,
-) -> Result<Arc<Value>> {
+    load: impl std::future::Future<Output = Result<VerifiedCatalog>>,
+) -> Result<Arc<VerifiedCatalog>> {
     // Bound only the wait for custody. The actual HTTP call retains its own
     // deadline, transport-error accounting and error classification.
     let wait = super::requests::wait_duration(deadline)?;
@@ -109,6 +113,8 @@ pub struct GameSpec {
     pub clock: Value,
     #[serde(skip)]
     pub(super) shared_catalog: Option<SharedCatalog>,
+    #[serde(skip)]
+    pub(super) prepared: Option<Arc<super::PreparedActorInputs>>,
     #[serde(skip)]
     shared_authorization: Option<reqwest::header::HeaderValue>,
 }
@@ -218,8 +224,14 @@ impl GameSpec {
 /// Policy interface is scoped to one participant's input, table and own state.
 /// It has no HTTP, routing, storage, rejection diagnostics or other seat access.
 trait OwnPolicy: Send {
-    fn select(&mut self, input: &Input, config: &Config, table: &Table) -> Result<Option<usize>>;
+    fn select(
+        &mut self,
+        input: &Input,
+        config: &Config,
+        table: CandidateTable<'_>,
+    ) -> Result<Option<usize>>;
     fn state(&self) -> Value;
+    fn snapshot(&self) -> capture::PolicySnapshot;
 }
 struct Baseline {
     kind: String,
@@ -228,25 +240,42 @@ struct Baseline {
     threshold: u64,
 }
 impl OwnPolicy for Baseline {
-    fn select(&mut self, input: &Input, config: &Config, table: &Table) -> Result<Option<usize>> {
+    fn select(
+        &mut self,
+        input: &Input,
+        config: &Config,
+        table: CandidateTable<'_>,
+    ) -> Result<Option<usize>> {
         Ok(Some(match self.kind.as_str() {
             "random" => self.rng.range(table.kinds.len() as u64)? as usize,
             "heuristic" => baselines::heuristic(input, config, &table.proposals())?,
-            "refresh" => self.refresh.select(input, config, table, self.threshold)?,
+            "refresh" => self
+                .refresh
+                .select_owned(input, config, table, self.threshold)?,
             _ => unreachable!(),
         }))
     }
     fn state(&self) -> Value {
         json!({"rng":self.rng.state(),"refresh":self.refresh})
     }
+
+    fn snapshot(&self) -> capture::PolicySnapshot {
+        capture::PolicySnapshot::Baseline {
+            rng: Box::new(self.rng.clone()),
+            refresh: self.refresh.snapshot(),
+        }
+    }
 }
 struct Inference;
 impl OwnPolicy for Inference {
-    fn select(&mut self, _: &Input, _: &Config, _: &Table) -> Result<Option<usize>> {
+    fn select(&mut self, _: &Input, _: &Config, _: CandidateTable<'_>) -> Result<Option<usize>> {
         Ok(None)
     }
     fn state(&self) -> Value {
         Value::Null
+    }
+    fn snapshot(&self) -> capture::PolicySnapshot {
+        capture::PolicySnapshot::Inference
     }
 }
 struct Participant {
@@ -258,11 +287,17 @@ struct Participant {
     accepted: Vec<Value>,
 }
 impl Participant {
-    fn new(
+    #[cfg(test)]
+    fn new(actor: u8, episode: String, spec: PolicySpec, profile: WireProfile) -> Result<Self> {
+        Self::new_prepared(actor, episode, spec, profile, None)
+    }
+
+    fn new_prepared(
         actor: u8,
         episode: String,
         spec: PolicySpec,
         profile: WireProfile,
+        prepared: Option<&super::PreparedActorInputs>,
     ) -> Result<Self> {
         let policy: Box<dyn OwnPolicy> = if spec.learned() {
             Box::new(Inference)
@@ -274,9 +309,20 @@ impl Participant {
                 threshold: baselines::comparison_threshold(&spec.attack_threshold)?,
             })
         };
+        let (history, seed) = if let Some(prepared) = prepared {
+            (
+                History::new_deferred(actor, episode, profile, prepared.event_recipe.clone()),
+                prepared.search_seeds[usize::from(actor - 1)],
+            )
+        } else {
+            (
+                History::new_for_profile(actor, episode, profile)?,
+                search_seed(spec.seed)?,
+            )
+        };
         Ok(Self {
-            history: History::new_for_profile(actor, episode, profile)?,
-            search: PythonRng::seed(search_seed(spec.seed)?),
+            history,
+            search: PythonRng::seed(seed),
             policy,
             spec,
             decisions: 0,
@@ -319,6 +365,49 @@ struct Actor {
     final_observations: Vec<Value>,
     replays: Vec<Value>,
     training: Option<Trajectory>,
+    history_recording: Option<storage::Reservation>,
+}
+
+enum DecisionFrame {
+    Wire(Value, Value),
+    Deferred(DeferredFrame),
+}
+
+impl DecisionFrame {
+    fn value(&self) -> &Value {
+        match self {
+            Self::Wire(frame, _) => frame,
+            Self::Deferred(frame) => frame.value(),
+        }
+    }
+}
+
+enum DecisionSearch {
+    Wire(Generated),
+    Deferred(DeferredGenerated),
+}
+
+impl DecisionSearch {
+    fn table(&self) -> CandidateTable<'_> {
+        match self {
+            Self::Wire(generated) => (&generated.table).into(),
+            Self::Deferred(generated) => generated.into(),
+        }
+    }
+}
+
+enum ActionResponse {
+    Wire(Value),
+    Deferred(ActAck),
+}
+
+impl ActionResponse {
+    fn value(&self) -> &Value {
+        match self {
+            Self::Wire(value) => value,
+            Self::Deferred(ack) => ack.value(),
+        }
+    }
 }
 fn command_id() -> Result<String> {
     use std::io::Read;
@@ -336,7 +425,7 @@ fn command_id() -> Result<String> {
         &h[20..]
     ))
 }
-fn action(frame: &Value, table: &Table, index: usize) -> Result<Value> {
+fn action(frame: &Value, table: CandidateTable<'_>, index: usize) -> Result<Value> {
     ensure(
         index < table.kinds.len(),
         "selected candidate outside own table",
@@ -401,10 +490,23 @@ impl Actor {
             spec.deadline,
             profile,
             spec.shared_authorization.take(),
+            spec.prepared.is_some(),
         )?;
         let seats = [
-            Participant::new(1, spec.episode.clone(), spec.policies[0].clone(), profile)?,
-            Participant::new(2, spec.episode.clone(), spec.policies[1].clone(), profile)?,
+            Participant::new_prepared(
+                1,
+                spec.episode.clone(),
+                spec.policies[0].clone(),
+                profile,
+                spec.prepared.as_deref(),
+            )?,
+            Participant::new_prepared(
+                2,
+                spec.episode.clone(),
+                spec.policies[1].clone(),
+                profile,
+                spec.prepared.as_deref(),
+            )?,
         ];
         let report = GameReport {
             episode: spec.episode.clone(),
@@ -429,6 +531,7 @@ impl Actor {
             final_observations: vec![],
             replays: vec![],
             training: None,
+            history_recording: None,
         })
     }
     async fn play(
@@ -438,6 +541,14 @@ impl Actor {
         cancel: &super::scheduler::Cancellation,
         journal: &mut Option<storage::rollout::ActorJournal>,
     ) -> Result<()> {
+        let prepared = self.spec.prepared.as_deref();
+        ensure(
+            prepared.is_some() == journal.is_some(),
+            "prepared game and actor Journal must agree",
+        )?;
+        if let Some(journal) = journal {
+            journal.check_context(&self.spec)?;
+        }
         if self.spec.learner_viewer.is_some() {
             self.training = Some(Trajectory::new(storage.account().account));
         }
@@ -455,14 +566,24 @@ impl Actor {
         for viewer in [1, 2] {
             self.http.join(&game, &command_id()?, viewer).await?;
         }
-        let config = Config::parse(&self.spec.actions, &self.spec.rules)?;
-        let costs = [
-            Costs::parse(self.spec.policies[0].effective_costs(&self.spec.numeric_costs))?,
-            Costs::parse(self.spec.policies[1].effective_costs(&self.spec.numeric_costs))?,
-        ];
+        let legacy_config;
+        let legacy_costs;
+        let (config, costs) = if let Some(prepared) = prepared {
+            (
+                prepared.config.as_ref(),
+                prepared.costs.each_ref().map(Arc::as_ref),
+            )
+        } else {
+            legacy_config = Config::parse(&self.spec.actions, &self.spec.rules)?;
+            legacy_costs = [
+                Costs::parse(self.spec.policies[0].effective_costs(&self.spec.numeric_costs))?,
+                Costs::parse(self.spec.policies[1].effective_costs(&self.spec.numeric_costs))?,
+            ];
+            (&legacy_config, legacy_costs.each_ref())
+        };
         let budget = Budget::new(12usize << 30);
         let control = Control::new(f64::MAX)?;
-        let typed_capture = journal.is_some() || storage.native_rollout_active();
+        let typed_capture = storage.native_rollout_active();
         let mut obs = self.http.observe(&game, 1).await?;
         loop {
             if !obs["result"].is_null() {
@@ -482,8 +603,14 @@ impl Actor {
                 obs["actionable"] == true,
                 "unsupported non-actionable actor",
             )?;
-            let seat = &mut self.seats[(actor - 1) as usize];
-            let limits = seat.limits();
+            let observation_bytes = self.http.last_response_len();
+            let seat_index = usize::from(actor - 1);
+            let seat = &mut self.seats[seat_index];
+            let mut limits = seat.limits();
+            if prepared.is_some() && seat.spec.limits.is_none() {
+                limits.max_interval_events = BASELINE_JOURNAL_INTERVAL_EVENTS;
+                limits.max_episode_events = BASELINE_JOURNAL_EPISODE_EVENTS;
+            }
             ensure(
                 seat.decisions < limits.max_decisions,
                 "configured own model decision capacity exceeded",
@@ -499,6 +626,18 @@ impl Actor {
                         .min(limits.max_episode_events - seat.history.events.len()),
                 )
                 .await?;
+            let event_bytes = if events.is_empty() {
+                0
+            } else {
+                self.http.last_response_len()
+            };
+            if prepared.is_some() && event_bytes > 0 {
+                storage.retain_actor_history(
+                    &mut self.history_recording,
+                    event_bytes,
+                    self.spec.deadline,
+                )?;
+            }
             seat.history.append(
                 events,
                 cursor,
@@ -506,43 +645,116 @@ impl Actor {
                 limits.max_interval_events,
             )?;
             let options = self.http.options(&game, actor).await?;
-            let (frame, delta) = seat.history.frame(obs.clone(), options, &definitions)?;
-            let input = seat.history.input(&frame, &config)?;
-            let search_before = seat.search.state();
-            let policy_before = seat.policy.state();
+            let frame_bytes = observation_bytes * 2
+                + self.http.last_response_len()
+                + definitions.definition_bytes(&obs);
+            let frame = if prepared.is_some() {
+                DecisionFrame::Deferred(seat.history.deferred_frame(obs, options, &definitions)?)
+            } else {
+                let (frame, delta) = seat.history.frame(obs, options, &definitions)?;
+                DecisionFrame::Wire(frame, delta)
+            };
+            let input = match &frame {
+                DecisionFrame::Wire(frame, _) => seat.history.input(frame, config)?,
+                DecisionFrame::Deferred(frame) => seat.history.deferred_input(frame, config)?,
+            };
+            let search_before = prepared.is_none().then(|| seat.search.state());
+            let policy_before = prepared.is_none().then(|| seat.policy.state());
+            let deferred_policy_before = prepared.is_some().then(|| seat.policy.snapshot());
             let mut clock = search::Clock::parse(&self.spec.clock)?;
-            let generated = search::generate_typed(
-                &input,
-                &config,
-                &self.spec.rules,
-                &costs[(actor - 1) as usize],
-                &mut seat.search,
-                &mut clock,
-            )?;
+            let generated = if let Some(prepared) = prepared {
+                DecisionSearch::Deferred(search::generate_deferred(
+                    &input,
+                    config,
+                    costs[seat_index],
+                    &prepared.search[seat_index],
+                    &mut seat.search,
+                    &mut clock,
+                )?)
+            } else {
+                DecisionSearch::Wire(search::generate_typed(
+                    &input,
+                    config,
+                    &self.spec.rules,
+                    costs[seat_index],
+                    &mut seat.search,
+                    &mut clock,
+                )?)
+            };
+            let table = generated.table();
             ensure(
-                generated.table.kinds.len() <= limits.max_candidates,
+                table.kinds.len() <= limits.max_candidates,
                 "configured candidate capacity exceeded",
             )?;
             let mut scores = None;
             let mut training_row = None;
-            let selected =
-                if let Some(index) = seat.policy.select(&input, &config, &generated.table)? {
-                    index
-                } else {
-                    let row = if self.spec.learner_viewer == Some(actor) {
-                        let training = self.training.as_mut().expect("explicit learner trajectory");
-                        training.reserve_next()?;
-                        let (serving, kept) = ServingRow::build_training(
-                            &frame, &seat.history.events, &input, &config, &generated.table,
-                            limits.aggregate_window, limits.max_positions, &budget, &control, training.account(),
+            let selected = if let Some(index) = seat.policy.select(&input, config, table)? {
+                index
+            } else {
+                let learner = self.spec.learner_viewer == Some(actor);
+                let row =
+                    if let (DecisionFrame::Deferred(frame), DecisionSearch::Deferred(generated)) =
+                        (&frame, &generated)
+                    {
+                        let recipe = prepared.expect("deferred inputs").serving[seat_index]
+                            .as_deref()
+                            .expect("deferred serving recipe");
+                        let account = if learner {
+                            let trajectory =
+                                self.training.as_mut().expect("explicit learner trajectory");
+                            trajectory.reserve_next()?;
+                            Some(trajectory.account())
+                        } else {
+                            None
+                        };
+                        let (serving, kept) = ServingRow::build_deferred(
+                            frame,
+                            &seat.history.events,
+                            &input,
+                            config,
+                            generated,
+                            recipe,
+                            limits.max_positions,
+                            &budget,
+                            &control,
+                            account,
                         )?;
-                        training_row = Some(kept);
+                        training_row = kept;
                         serving
+                    } else if let CandidateTable::Persisted(table) = table {
+                        if learner {
+                            let training =
+                                self.training.as_mut().expect("explicit learner trajectory");
+                            training.reserve_next()?;
+                            let (serving, kept) = ServingRow::build_training(
+                                frame.value(),
+                                &seat.history.events,
+                                &input,
+                                config,
+                                table,
+                                limits.aggregate_window,
+                                limits.max_positions,
+                                &budget,
+                                &control,
+                                training.account(),
+                            )?;
+                            training_row = Some(kept);
+                            serving
+                        } else {
+                            ServingRow::build_owned(
+                                frame.value(),
+                                &seat.history.events,
+                                &input,
+                                config,
+                                table,
+                                limits.aggregate_window,
+                                limits.max_positions,
+                                &budget,
+                                &control,
+                            )?
+                        }
                     } else {
-                        ServingRow::build_owned(
-                            &frame, &seat.history.events, &input, &config, &generated.table,
-                            limits.aggregate_window, limits.max_positions, &budget, &control,
-                        )?
+                        unreachable!("decision input and search use the same preparation")
                     };
                     let mut measurement = super::metrics::InferenceSpan::new(&dispatcher.metrics);
                     let identity = Identity {
@@ -566,94 +778,134 @@ impl Actor {
                         "own inference answer identity mismatch",
                     )?;
                     Ok::<_, crate::error::Error>(answer)
-                    }.await;
-                    measurement.finish(&result);
-                    let answer = result?;
-                    let selected = answer.sample;
-                    scores = Some(capture::Scores {
-                        identity: answer.identity,
-                        logprob: f64::from(answer.logs[selected]),
-                        sample: selected,
-                        value: f64::from(answer.value),
-                    });
-                    selected
-                };
-            let command = json!({"command_id":command_id()?,"expected_revision":input.revision,"action":action(&frame,&generated.table,selected)?});
+                }
+                .await;
+                measurement.finish(&result);
+                let answer = result?;
+                let selected = answer.sample;
+                scores = Some(capture::Scores {
+                    identity: answer.identity,
+                    logprob: f64::from(answer.logs[selected]),
+                    sample: selected,
+                    value: f64::from(answer.value),
+                });
+                selected
+            };
             // Immutable validated pending and writer custody precede the first Act.
-            let search_after = seat.search.state();
-            let policy_after = seat.policy.state();
+            let command_id = command_id()?;
+            let command;
             let owned_capture;
-            let (command, scores) = if typed_capture {
-                owned_capture = Arc::new(capture::OwnedAction::Pending(capture::OwnedPending {
-                    schema: "rust-player-pending-v1",
-                    run: self.spec.run.clone(),
-                    trial: self.spec.trial.clone(),
-                    game: game.clone(),
-                    episode: self.spec.episode.clone(),
-                    actor,
-                    frame,
-                    delta,
-                    generated,
-                    selected,
-                    scores,
-                    command,
-                    search_rng_before: search_before,
-                    search_rng_after: search_after,
-                    policy_state_before: policy_before,
-                    policy_state_after: policy_after,
-                    sampling_seed: seat.spec.seed,
-                    policy: seat.spec.clone(),
-                }));
-                if let Some(journal) = journal {
-                    journal.accept_action(storage, cancel, &owned_capture)?;
-                } else {
-                    storage.publish_action(&owned_capture, self.spec.deadline).await?;
+            let (command, scores) = match (frame, generated) {
+                (DecisionFrame::Deferred(frame), DecisionSearch::Deferred(generated)) => {
+                    let journal = journal.as_mut().expect("bound actor Journal");
+                    let capture = capture::DeferredPending::new(
+                        frame,
+                        generated,
+                        selected,
+                        scores,
+                        command_id,
+                        deferred_policy_before.expect("deferred policy state"),
+                        seat.policy.snapshot(),
+                        frame_bytes,
+                        event_bytes,
+                    )?;
+                    journal.accept_action(storage, cancel, &self.spec, &game, actor, capture)?;
+                    let pending = journal.pending();
+                    (pending.command(), pending.scores())
                 }
-                match &*owned_capture {
-                    capture::OwnedAction::Pending(pending) => (&pending.command, pending.scores.as_ref()),
-                    capture::OwnedAction::Ack(_) => unreachable!("published pending"),
+                (DecisionFrame::Wire(frame, delta), DecisionSearch::Wire(generated)) => {
+                    command = json!({"command_id":command_id,"expected_revision":input.revision,
+                   "action":action(&frame,(&generated.table).into(),selected)?});
+                    let search_before = search_before.expect("legacy search state");
+                    let policy_before = policy_before.expect("legacy policy state");
+                    let search_after = seat.search.state();
+                    let policy_after = seat.policy.state();
+                    if typed_capture {
+                        owned_capture =
+                            Arc::new(capture::OwnedAction::Pending(capture::OwnedPending {
+                                schema: "rust-player-pending-v1",
+                                run: self.spec.run.clone(),
+                                trial: self.spec.trial.clone(),
+                                game: game.clone(),
+                                episode: self.spec.episode.clone(),
+                                actor,
+                                frame,
+                                delta,
+                                generated,
+                                selected,
+                                scores,
+                                command,
+                                search_rng_before: search_before,
+                                search_rng_after: search_after,
+                                policy_state_before: policy_before,
+                                policy_state_after: policy_after,
+                                sampling_seed: seat.spec.seed,
+                                policy: seat.spec.clone(),
+                            }));
+                        storage
+                            .publish_action(&owned_capture, self.spec.deadline)
+                            .await?;
+                        match &*owned_capture {
+                            capture::OwnedAction::Pending(pending) => {
+                                (&pending.command, pending.scores.as_ref())
+                            }
+                            capture::OwnedAction::Ack(_) => unreachable!("published pending"),
+                        }
+                    } else {
+                        let pending = capture::Pending {
+                            schema: "rust-player-pending-v1",
+                            run: &self.spec.run,
+                            trial: &self.spec.trial,
+                            game: &game,
+                            episode: &self.spec.episode,
+                            actor,
+                            frame: &frame,
+                            delta: &delta,
+                            generated: (&generated).into(),
+                            selected,
+                            scores: scores.as_ref(),
+                            command: &command,
+                            search_rng_before: &search_before,
+                            search_rng_after: &search_after,
+                            policy_state_before: &policy_before,
+                            policy_state_after: &policy_after,
+                            sampling_seed: seat.spec.seed,
+                            policy: &seat.spec,
+                        };
+                        storage
+                            .publish(
+                                "pending",
+                                &self.spec.episode,
+                                &game,
+                                &pending,
+                                None,
+                                self.spec.deadline,
+                            )
+                            .await?;
+                        (&command, scores.as_ref())
+                    }
                 }
-            } else {
-                let pending = capture::Pending {
-                    schema: "rust-player-pending-v1",
-                    run: &self.spec.run,
-                    trial: &self.spec.trial,
-                    game: &game,
-                    episode: &self.spec.episode,
-                    actor,
-                    frame: &frame,
-                    delta: &delta,
-                    generated: (&generated).into(),
-                    selected,
-                    scores: scores.as_ref(),
-                    command: &command,
-                    search_rng_before: &search_before,
-                    search_rng_after: &search_after,
-                    policy_state_before: &policy_before,
-                    policy_state_after: &policy_after,
-                    sampling_seed: seat.spec.seed,
-                    policy: &seat.spec,
-                };
-                storage
-                    .publish(
-                        "pending",
-                        &self.spec.episode,
-                        &game,
-                        &pending,
-                        None,
-                        self.spec.deadline,
-                    )
-                    .await?;
-                (&command, scores.as_ref())
+                _ => unreachable!("decision input and search use the same preparation"),
             };
-            let ack = if typed_capture {
-                self.http
-                    .act_with_recipe(&game, actor, command, Some(seat.history.event_recipe()))
-                    .await?
+            let response = if prepared.is_some() {
+                ActionResponse::Deferred(
+                    self.http
+                        .act_deferred(&game, actor, command, seat.history.event_recipe())
+                        .await?,
+                )
+            } else if typed_capture {
+                ActionResponse::Wire(
+                    self.http
+                        .act_with_recipe(&game, actor, command, Some(seat.history.event_recipe()))
+                        .await?,
+                )
             } else {
-                self.http.act(&game, actor, command).await?
+                ActionResponse::Wire(self.http.act(&game, actor, command).await?)
             };
-            if ack["status"] != "aborted" && let Some(row) = training_row {
+            let ack = response.value();
+            if ack["status"] != "aborted"
+                && let Some(row) = training_row
+            {
                 let scores = scores.expect("accepted learner MLP inference");
                 self.training.as_mut().expect("explicit learner trajectory")
                     .accept(row, scores.identity.request, scores.sample, scores.logprob, scores.value);
@@ -668,39 +920,46 @@ impl Actor {
             seat.decisions += 1;
             self.report.decisions += 1;
             let active = ack["status"] == "active";
-            if typed_capture {
-                let owned_ack = Arc::new(capture::OwnedAction::Ack(capture::OwnedAck {
-                    schema: "rust-player-ack-v1",
-                    game: game.clone(),
-                    episode: self.spec.episode.clone(),
-                    actor,
-                    command: command.clone(),
-                    acknowledgement: ack,
-                }));
-                if let Some(journal) = journal {
-                    journal.accept_ack(storage, cancel, &owned_ack)?;
-                } else {
-                    storage.publish_action(&owned_ack, self.spec.deadline).await?;
+            match response {
+                ActionResponse::Deferred(ack) => {
+                    journal
+                        .as_mut()
+                        .expect("bound actor Journal")
+                        .accept_ack(storage, cancel, ack)?;
                 }
-            } else {
-                let record = capture::Ack {
-                    schema: "rust-player-ack-v1",
-                    game: &game,
-                    episode: &self.spec.episode,
-                    actor,
-                    command,
-                    acknowledgement: &ack,
-                };
-                storage
-                    .publish(
-                        "ack",
-                        &self.spec.episode,
-                        &game,
-                        &record,
-                        None,
-                        self.spec.deadline,
-                    )
-                    .await?;
+                ActionResponse::Wire(ack) if typed_capture => {
+                    let owned_ack = Arc::new(capture::OwnedAction::Ack(capture::OwnedAck {
+                        schema: "rust-player-ack-v1",
+                        game: game.clone(),
+                        episode: self.spec.episode.clone(),
+                        actor,
+                        command: command.clone(),
+                        acknowledgement: ack,
+                    }));
+                    storage
+                        .publish_action(&owned_ack, self.spec.deadline)
+                        .await?;
+                }
+                ActionResponse::Wire(ack) => {
+                    let record = capture::Ack {
+                        schema: "rust-player-ack-v1",
+                        game: &game,
+                        episode: &self.spec.episode,
+                        actor,
+                        command,
+                        acknowledgement: &ack,
+                    };
+                    storage
+                        .publish(
+                            "ack",
+                            &self.spec.episode,
+                            &game,
+                            &record,
+                            None,
+                            self.spec.deadline,
+                        )
+                        .await?;
+                }
             }
             if !active {
                 break;
@@ -759,7 +1018,7 @@ impl Actor {
                 Ok(replay) => {
                     let accepted: Vec<_> =
                         self.seats[(viewer - 1) as usize].accepted.iter().collect();
-                    match card_instance::reconcile_replay_for_profile(
+                    match card_instance::reconcile_replay_for_profile_with_recipe(
                         &replay,
                         &game,
                         viewer as i128,
@@ -768,6 +1027,7 @@ impl Actor {
                         &Budget::new(12usize << 30),
                         &Control::new(f64::MAX).unwrap(),
                         self.profile,
+                        self.spec.prepared.as_ref().map(|p| p.event_recipe.as_ref()),
                     ) {
                         Ok(closure) => {
                             closures.push(closure.cloned());
@@ -891,11 +1151,45 @@ pub(super) async fn run(
     }
     actor.cleanup(&dispatcher, &cancel).await;
     let game = actor.game.as_deref().unwrap_or("");
+    let healthy = actor.report.end_kind == "natural"
+        && actor.report.error.is_none()
+        && actor.report.cleanup_errors.is_empty()
+        && actor.report.inference_released
+        && actor.replays.len() == 2
+        && actor.final_observations.len() == 2;
+    let deadline = if journal.is_some() && healthy {
+        actor.spec.deadline
+    } else {
+        actor.spec.cleanup_deadline
+    };
+    let journal = match journal {
+        Some(journal) => match journal.seal_turns(
+            &storage,
+            deadline,
+            &actor.spec,
+            Some([&actor.seats[0].history, &actor.seats[1].history]),
+            if healthy {
+                actor.training.as_mut()
+            } else {
+                None
+            },
+        ) {
+            Ok(sealed) => Some(sealed),
+            Err(error) => {
+                cancel.cancel();
+                storage.close(error.clone());
+                actor
+                    .report
+                    .cleanup_errors
+                    .push(format!("terminal journal conversion: {error}"));
+                return actor.report;
+            }
+        },
+        None => None,
+    };
     let mut training = None;
     if let Some(trajectory) = actor.training.take()
-        && actor.report.end_kind == "natural" && actor.report.error.is_none()
-        && actor.report.cleanup_errors.is_empty() && actor.report.inference_released
-        && actor.replays.len() == 2 && actor.final_observations.len() == 2
+        && healthy
     {
         match trajectory.finish(&actor.spec, game, &actor.report.outcome) {
             Ok(episode) => training = Some(episode),
@@ -928,7 +1222,6 @@ pub(super) async fn run(
         replays: &actor.replays,
         banks: [(&actor.seats[0]).into(), (&actor.seats[1]).into()],
     };
-    let deadline = actor.spec.cleanup_deadline;
     let http_diagnostics = storage::TerminalHttpDiagnostics {
         facts: actor.http.facts,
         abnormal: actor.report.end_kind != "natural"
@@ -980,9 +1273,27 @@ mod pair_catalog_tests {
         }).await, Err(Error::Deadline)));
         assert!(!initializer.is_finished());
         initializer.abort();
-        assert!(initializer.await.unwrap_err().is_cancelled());
-        assert!(load_pair_catalog(&catalog, monotonic() + 2., ready(Err(error("invalid catalog")))).await.is_err());
-        let validated = load_pair_catalog(&catalog, monotonic() + 2., ready(Ok(json!({"pinned":true})))).await.unwrap();
+        assert!(
+            initializer
+                .await
+                .is_err_and(|failure| failure.is_cancelled())
+        );
+        assert!(
+            load_pair_catalog(
+                &catalog,
+                monotonic() + 2.,
+                ready(Err(error("invalid catalog")))
+            )
+            .await
+            .is_err()
+        );
+        let validated = load_pair_catalog(
+            &catalog,
+            monotonic() + 2.,
+            ready(VerifiedCatalog::from_definitions(json!({"pinned":true}))),
+        )
+        .await
+        .unwrap();
         let shared = load_pair_catalog(&catalog, monotonic() + 2., async {
             panic!("validated catalog must be reused");
         }).await.unwrap();

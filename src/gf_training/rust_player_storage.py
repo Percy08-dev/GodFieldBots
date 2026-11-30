@@ -178,21 +178,26 @@ class RecordingArtifacts:
     def __init__(self, budget: RecordingBudget) -> None:
         self.budget = budget
         self.chunks: dict[str, list[tuple[bytes, _RecordingReservation]]] = {}
+        self.native_candidates: dict[str, gf_native._RolloutCandidateMember] = {}
         self.closed = False
         self._cleanup_children: list[Any] = []
 
     def contains(self, name: str) -> bool:
         safe_name(name)
-        return name in self.chunks
+        return name in self.chunks or name in self.native_candidates
 
     def write(
         self, name: str, data: bytes, reservation: _RecordingReservation | None = None
     ) -> None:
-        safe_name(name)
-        if self.closed or name in self.chunks or type(data) is not bytes:
+        if self.contains(name) or self.closed or type(data) is not bytes:
             raise ValueError("artifact destination is closed, duplicate or invalid")
         lease = self.budget.reserve(len(data)) if reservation is None else reservation
         self.chunks[name] = [(data, lease)]
+
+    def write_native_candidate(self, name: str, candidate: gf_native._RolloutCandidateMember) -> None:
+        if self.contains(name) or self.closed:
+            raise ValueError("artifact destination is closed or duplicate")
+        self.native_candidates[name] = candidate
 
     def append_text(self, name: str, text: str) -> None:
         lease = self.budget.reserve(_utf8_size(text))
@@ -217,12 +222,12 @@ class RecordingArtifacts:
             raise
 
     def rename(self, old: str, new: str) -> None:
-        safe_name(new)
-        if self.closed or new in self.chunks:
+        if self.contains(new) or self.closed:
             raise ValueError("artifact rename destination unavailable")
         self.chunks[new] = self.chunks.pop(old)
 
     def members(self) -> tuple[PackMember, ...]:
+        """Return Python-backed members after compacting fragments."""
         # Join only fragmented outputs. Reserve the actual additional copy before
         # joining, then retire the old chunks after the new backing is reachable.
         for name, chunks in self.chunks.items():
@@ -250,6 +255,7 @@ class RecordingArtifacts:
         # Drop actual buffers before refunding their leases.
         leases = [lease for chunks in self.chunks.values() for _, lease in chunks]
         self.chunks.clear()
+        self.native_candidates.clear()
         for lease in leases:
             lease.close()
         self.closed = True
@@ -842,11 +848,14 @@ class CanonicalEpisodeEncoder:
         self.game = bundle.game or None
         self._rollout_packet = packet
         self.originals.append(bundle)
+        for name, candidate in packet.take_candidates():
+            self.sink.write_native_candidate(name, candidate)
         for index, (name, length) in enumerate(packet.members()):
+            member_name = self.context.episode_id + "/" + name
             lease = self.sink.budget.reserve(length)
             try:
                 member = packet.copy_member(index)
-                self.sink.write(self.context.episode_id + "/" + name, member, lease)
+                self.sink.write(member_name, member, lease)
             except BaseException as error:
                 _retain_failure(self.sink, error, clear_frames=True)
                 lease.close()
@@ -1600,8 +1609,12 @@ class RustPlayerStorage:
                 raise ValueError("canonical group exceeds Pack byte bound")
             compressed = self.budget.reserve(2 * (raw_size + MIB))
         else:
-            prepared = self._rollout.pack([(m.kind, m.name, m.data) for m in members],
-                                          self.settings.max_pack_bytes, self.deadline)
+            prepared = self._rollout.pack(
+                [(m.kind, m.name, m.data) for m in members],
+                self.settings.max_pack_bytes,
+                self.deadline,
+                candidates=list(sink.native_candidates.items()),
+            )
             raw_size = prepared.raw_bytes
             # The Rust owner retains its compressed bytes and encoded index.
             # Fund the Python copy, SQLite's transient bind, and decoded index rows.

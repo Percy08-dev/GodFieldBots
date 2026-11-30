@@ -1,13 +1,22 @@
 //! Bounded lazy current-v5 search; clocks and CPython streams are explicit owners.
 use super::{
-    Config, Input, Result, ensure, error, hash,
+    Config, Input, InputBinding, Result, ensure, error, hash,
+    history::{DeferredFrame, FramePosition, SealedFrame},
     rng::PythonRng,
     rules::{self, Analysis, Family},
 };
+use crate::{
+    budget::{Budget, Control},
+    python_formatter::PythonFormatter,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    io::{BufWriter, Write},
+    ops::{Deref, DerefMut},
+    sync::Arc,
     time::Instant,
 };
 const SAT: u64 = i64::MAX as u64;
@@ -232,6 +241,68 @@ impl Proposal {
             presence: [true, true, true, false],
             ..Self::new("exchange", "omitted", vec![slot])
         }
+    }
+    fn validate(&self, input: &Input) -> Result<()> {
+        ensure(
+            input.action_kinds.contains(&self.kind),
+            "candidate outside typed metadata",
+        )?;
+        let targeted = matches!(self.kind.as_str(), "play_sequence" | "sell" | "buy");
+        ensure(
+            if targeted {
+                matches!(self.target.as_str(), "self" | "opponent")
+            } else {
+                self.target == "omitted"
+            },
+            "candidate target presence mismatch",
+        )?;
+        let refs_ok = match self.kind.as_str() {
+            "play_sequence" | "discard" | "sacrifice" => !self.refs.is_empty(),
+            "respond" => true,
+            "sell" => self.refs.len() == 2,
+            "exchange" | "buy" | "invoke_phenomenon" => self.refs.len() == 1,
+            "pray" | "buy_decision" => self.refs.is_empty(),
+            _ => false,
+        };
+        ensure(
+            refs_ok
+                && self.refs.len() <= 18
+                && self
+                    .refs
+                    .iter()
+                    .enumerate()
+                    .all(|(i, slot)| *slot < input.cards.len() && !self.refs[..i].contains(slot)),
+            "invalid native table refs",
+        )?;
+        let presence = match self.kind.as_str() {
+            "exchange" => [true, true, true, false],
+            "buy_decision" => [false, false, false, true],
+            _ => [false; 4],
+        };
+        ensure(
+            self.presence == presence
+                && self
+                    .numerics
+                    .iter()
+                    .zip(self.presence)
+                    .all(|(n, present)| present || *n == 0),
+            "candidate numeric presence mismatch",
+        )?;
+        if self.kind == "exchange" {
+            ensure(
+                (i32::MIN as i64..=i32::MAX as i64).contains(&self.numerics[0])
+                    && (0..=u32::MAX as i64).contains(&self.numerics[1])
+                    && (0..=u32::MAX as i64).contains(&self.numerics[2]),
+                "candidate resource range",
+            )?;
+        }
+        if self.kind == "buy_decision" {
+            ensure(
+                (0..=1).contains(&self.numerics[3]),
+                "candidate acceptance range",
+            )?;
+        }
+        Ok(())
     }
 }
 #[derive(Clone, Debug)]
@@ -588,7 +659,7 @@ fn allocations(input: &Input) -> Vec<[i64; 3]> {
     }
     out
 }
-#[derive(Default, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 struct Totals {
     complete: u64,
     prefixes: u64,
@@ -690,7 +761,7 @@ fn upper(s: &Space<'_>) -> Totals {
     }
     t
 }
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct Precount {
     mode: String,
     saturated: bool,
@@ -924,6 +995,7 @@ struct Collector<'a> {
     prunes: u64,
     elements: u64,
     reasons: BTreeSet<String>,
+    validate_generated: bool,
 }
 impl<'a> Collector<'a> {
     fn tick(&mut self, mandatory: bool) -> Step<()> {
@@ -986,6 +1058,9 @@ impl<'a> Collector<'a> {
             });
         }
         let i = self.proposals.len();
+        if self.validate_generated {
+            p.validate(self.space.input)?;
+        }
         self.summaries.push(self.space.summary(&p));
         self.index.insert(p.clone(), i);
         self.proposals.push(p);
@@ -1312,21 +1387,16 @@ fn take(
     Ok(Some(true))
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Table {
-    pub frame_hash: String,
+pub struct CandidateRows {
     pub kinds: Vec<String>,
     pub targets: Vec<String>,
     pub numerics: Vec<[i64; 4]>,
     pub presence: Vec<[bool; 4]>,
     pub offsets: Vec<usize>,
     pub slots: Vec<usize>,
-    pub action_contract: Value,
-    pub purpose: String,
-    pub synthetic_capacity: bool,
-    pub table_hash: String,
 }
-impl Table {
+
+impl CandidateRows {
     pub fn proposals(&self) -> Vec<Proposal> {
         (0..self.kinds.len())
             .map(|i| Proposal {
@@ -1337,6 +1407,126 @@ impl Table {
                 presence: self.presence[i],
             })
             .collect()
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.kinds.capacity() * size_of::<String>()
+            + self.targets.capacity() * size_of::<String>()
+            + self
+                .kinds
+                .iter()
+                .chain(&self.targets)
+                .map(String::capacity)
+                .sum::<usize>()
+            + self.numerics.capacity() * size_of::<[i64; 4]>()
+            + self.presence.capacity() * size_of::<[bool; 4]>()
+            + (self.offsets.capacity() + self.slots.capacity()) * size_of::<usize>()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Table {
+    pub frame_hash: String,
+    #[serde(flatten)]
+    rows: CandidateRows,
+    pub action_contract: Value,
+    pub purpose: String,
+    pub synthetic_capacity: bool,
+    pub table_hash: String,
+}
+
+impl Deref for Table {
+    type Target = CandidateRows;
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl DerefMut for Table {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.rows
+    }
+}
+
+impl Table {
+    fn new(frame_hash: String, rows: CandidateRows, config: &Config) -> Result<Self> {
+        Self::from_parts(frame_hash, rows, &config.action_contract)
+    }
+
+    fn from_parts(
+        frame_hash: String,
+        rows: CandidateRows,
+        action_contract: &Value,
+    ) -> Result<Self> {
+        let mut table = Self {
+            frame_hash,
+            rows,
+            action_contract: action_contract.clone(),
+            purpose: "qualified_game".into(),
+            synthetic_capacity: false,
+            table_hash: String::new(),
+        };
+        table.table_hash = hash(&table.content()?)?;
+        Ok(table)
+    }
+
+    fn terminal(
+        frame_hash: &str,
+        rows: CandidateRows,
+        action_contract: &Value,
+        budget: &Arc<Budget>,
+        control: &Control,
+    ) -> Result<Self> {
+        // Canonical JSON map order, identical to hashing the persisted Table Value.
+        // Bounded buffering keeps both a duplicate JSON tree and per-field SHA writes out of the path.
+        #[derive(Serialize)]
+        struct CanonicalTable<'a> {
+            action_contract: &'a Value,
+            frame_hash: &'a str,
+            kinds: &'a [String],
+            numerics: &'a [[i64; 4]],
+            offsets: &'a [usize],
+            presence: &'a [[bool; 4]],
+            purpose: &'static str,
+            slots: &'a [usize],
+            synthetic_capacity: bool,
+            targets: &'a [String],
+        }
+        let content = CanonicalTable {
+            action_contract,
+            frame_hash,
+            kinds: &rows.kinds,
+            numerics: &rows.numerics,
+            offsets: &rows.offsets,
+            presence: &rows.presence,
+            purpose: "qualified_game",
+            slots: &rows.slots,
+            synthetic_capacity: false,
+            targets: &rows.targets,
+        };
+        control.check()?;
+        const BUFFER: usize = 8192;
+        let _lease = budget.reserve(BUFFER)?;
+        let mut sha = Sha256::new();
+        let mut output = BufWriter::with_capacity(BUFFER, &mut sha);
+        content
+            .serialize(&mut serde_json::Serializer::with_formatter(
+                &mut output,
+                PythonFormatter,
+            ))
+            .map_err(|e| error(e.to_string()))?;
+        output.flush()?;
+        drop(output);
+        control.check()?;
+        Ok(Self {
+            frame_hash: frame_hash.into(),
+            rows,
+            action_contract: action_contract.clone(),
+            purpose: "qualified_game".into(),
+            synthetic_capacity: false,
+            table_hash: format!("{:x}", sha.finalize()),
+        })
     }
     fn content(&self) -> Result<Value> {
         let mut v = serde_json::to_value(self).map_err(|e| error(e.to_string()))?;
@@ -1359,68 +1549,15 @@ impl Table {
             "invalid native table geometry",
         )?;
         ensure(
-            self.frame_hash == input.frame_hash
+            Some(self.frame_hash.as_str()) == input.persisted_frame_hash()
                 && self.action_contract == config.action_contract
                 && self.purpose == "qualified_game"
                 && !self.synthetic_capacity
                 && hash(&self.content()?)? == self.table_hash,
             "native supplied table binding mismatch",
         )?;
-        for p in self.proposals() {
-            ensure(
-                input.action_kinds.contains(&p.kind),
-                "candidate outside typed metadata",
-            )?;
-            let targeted = matches!(p.kind.as_str(), "play_sequence" | "sell" | "buy");
-            ensure(
-                if targeted {
-                    matches!(p.target.as_str(), "self" | "opponent")
-                } else {
-                    p.target == "omitted"
-                },
-                "candidate target presence mismatch",
-            )?;
-            let refs_ok = match p.kind.as_str() {
-                "play_sequence" | "discard" | "sacrifice" => !p.refs.is_empty(),
-                "respond" => true,
-                "sell" => p.refs.len() == 2,
-                "exchange" | "buy" | "invoke_phenomenon" => p.refs.len() == 1,
-                "pray" | "buy_decision" => p.refs.is_empty(),
-                _ => false,
-            };
-            ensure(
-                refs_ok
-                    && p.refs.len() <= 18
-                    && p.refs.iter().collect::<HashSet<_>>().len() == p.refs.len(),
-                "invalid native table refs",
-            )?;
-            let presence = match p.kind.as_str() {
-                "exchange" => [true, true, true, false],
-                "buy_decision" => [false, false, false, true],
-                _ => [false; 4],
-            };
-            ensure(
-                p.presence == presence
-                    && p.numerics
-                        .iter()
-                        .zip(p.presence)
-                        .all(|(n, present)| present || *n == 0),
-                "candidate numeric presence mismatch",
-            )?;
-            if p.kind == "exchange" {
-                ensure(
-                    (i32::MIN as i64..=i32::MAX as i64).contains(&p.numerics[0])
-                        && (0..=u32::MAX as i64).contains(&p.numerics[1])
-                        && (0..=u32::MAX as i64).contains(&p.numerics[2]),
-                    "candidate resource range",
-                )?;
-            }
-            if p.kind == "buy_decision" {
-                ensure(
-                    (0..=1).contains(&p.numerics[3]),
-                    "candidate acceptance range",
-                )?;
-            }
+        for proposal in self.proposals() {
+            proposal.validate(input)?;
         }
 
         Ok(())
@@ -1430,6 +1567,207 @@ impl Table {
 pub struct Generated {
     pub table: Table,
     pub report: Value,
+}
+
+/// Only generator-owned columns can carry an in-process selection identity.
+#[derive(Clone, Debug)]
+pub(super) struct TablePosition {
+    pub(super) frame: FramePosition,
+    marker: Arc<()>,
+}
+
+impl TablePosition {
+    pub(super) fn same_table(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.marker, &other.marker)
+    }
+}
+
+pub(super) struct SealedDecision {
+    pub(super) position: TablePosition,
+    pub(super) frame_hash: String,
+    pub(super) table_hash: String,
+    pub(super) prefix_hash: String,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CandidateTable<'a> {
+    Persisted(&'a Table),
+    Deferred(&'a DeferredGenerated),
+}
+
+impl<'a> From<&'a Table> for CandidateTable<'a> {
+    fn from(table: &'a Table) -> Self {
+        Self::Persisted(table)
+    }
+}
+
+impl<'a> From<&'a DeferredGenerated> for CandidateTable<'a> {
+    fn from(table: &'a DeferredGenerated) -> Self {
+        Self::Deferred(table)
+    }
+}
+
+impl std::ops::Deref for CandidateTable<'_> {
+    type Target = CandidateRows;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Persisted(table) => table,
+            Self::Deferred(generated) => &generated.rows,
+        }
+    }
+}
+
+pub(super) struct SearchRecipe {
+    config_hash: String,
+    numeric_costs_hash: String,
+    rule_signature: String,
+    action_contract: Value,
+    generator: String,
+    costs: Value,
+}
+
+impl SearchRecipe {
+    pub(super) fn new(config: &Config, rules: &Value, costs: &Costs) -> Result<Arc<Self>> {
+        let costs = serde_json::to_value(costs).expect("serializable search costs");
+        Ok(Arc::new(Self {
+            config_hash: hash(&serde_json::to_value(config).expect("serializable search config"))?,
+            numeric_costs_hash: hash(&costs)?,
+            rule_signature: config.signature(rules)?,
+            action_contract: config.action_contract.clone(),
+            generator: config.generator.clone(),
+            costs,
+        }))
+    }
+
+    pub(super) fn check_journal_header(&self, header: &Value) -> Result<()> {
+        ensure(
+            header["action_config_hash"] == self.config_hash
+                && header["action_contract"] == self.action_contract
+                && header["rule_signature"] == self.rule_signature
+                && header["generator_version"] == self.generator
+                && header["numeric_costs"] == self.costs,
+            "prepared actor search recipe differs from Journal header",
+        )
+    }
+}
+
+struct SearchEvidence {
+    precount: Precount,
+    attempts: u64,
+    prunes: u64,
+    discovered: usize,
+    mandatory: usize,
+    channels: [u64; 7],
+    complete: bool,
+    reasons: Vec<String>,
+    rng_before: PythonRng,
+    rng_after: PythonRng,
+    elapsed_ms: [f64; 3],
+}
+
+impl SearchEvidence {
+    fn report(self, recipe: &SearchRecipe, table: &Table) -> Value {
+        json!({
+            "action_contract": recipe.action_contract,
+            "generator_version": recipe.generator,
+            "config_hash": recipe.config_hash,
+            "numeric_costs_hash": recipe.numeric_costs_hash,
+            "table_hash": table.table_hash,
+            "numeric_costs": recipe.costs,
+            "precount": self.precount,
+            "attempts": self.attempts,
+            "prunes": self.prunes,
+            "discovered": self.discovered,
+            "mandatory": self.mandatory,
+            "selected": table.kinds.len(),
+            "selected_elements": table.slots.len(),
+            "channel_counts": self.channels,
+            "traversal_complete": self.complete,
+            "presentation_complete": self.complete && table.kinds.len() == self.discovered,
+            "cutoff_reasons": self.reasons,
+            "omissions": ["unlisted direct-use utility definitions"],
+            "rng_before": self.rng_before.state(),
+            "rng_after": self.rng_after.state(),
+            "count_ms": self.elapsed_ms[0],
+            "search_ms": self.elapsed_ms[1],
+            "selection_ms": self.elapsed_ms[2],
+            "rule_signature": recipe.rule_signature,
+        })
+    }
+}
+
+pub(super) struct DeferredGenerated {
+    rows: CandidateRows,
+    position: TablePosition,
+    recipe: Arc<SearchRecipe>,
+    evidence: SearchEvidence,
+}
+
+impl DeferredGenerated {
+    pub(super) fn rows(&self) -> &CandidateRows {
+        &self.rows
+    }
+
+    pub(super) fn position(&self) -> &TablePosition {
+        &self.position
+    }
+
+    pub(super) fn rng_states(&self) -> (&PythonRng, &PythonRng) {
+        (&self.evidence.rng_before, &self.evidence.rng_after)
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.rows.retained_bytes() + self.evidence.precount.mode.capacity()
+            + self.evidence.reasons.capacity() * size_of::<String>()
+            + self.evidence.reasons.iter().map(String::capacity).sum::<usize>()
+            // One small shared marker per table. The recipe belongs to the window.
+            + 2 * size_of::<usize>()
+    }
+
+    pub(super) fn check_selection(&self, frame: &DeferredFrame, index: usize) -> Result<()> {
+        ensure(
+            self.position.frame.same_frame(frame.position()) && index < self.rows.kinds.len(),
+            "deferred selection table/frame binding mismatch",
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn seal(self, frame: &SealedFrame) -> Result<(Generated, SealedDecision)> {
+        self.seal_with_budget(frame, &Budget::new(12usize << 30), &Control::new(f64::MAX)?)
+    }
+
+    pub(super) fn seal_with_budget(
+        self,
+        frame: &SealedFrame,
+        budget: &Arc<Budget>,
+        control: &Control,
+    ) -> Result<(Generated, SealedDecision)> {
+        let (position, frame_hash, prefix_hash) = frame.decision();
+        ensure(
+            self.position.frame.same_frame(position),
+            "deferred table terminal frame mismatch",
+        )?;
+        let table = Table::terminal(
+            frame_hash,
+            self.rows,
+            &self.recipe.action_contract,
+            budget,
+            control,
+        )?;
+        let report = self.evidence.report(&self.recipe, &table);
+        let decision = SealedDecision {
+            position: self.position,
+            frame_hash: frame_hash.to_owned(),
+            table_hash: table.table_hash.clone(),
+            prefix_hash: prefix_hash.to_owned(),
+        };
+        Ok((Generated { table, report }, decision))
+    }
+}
+
+enum SearchColumns {
+    Persisted(Table),
+    Deferred(CandidateRows),
 }
 impl Generated {
     pub fn value(&self) -> Value {
@@ -1454,10 +1792,56 @@ pub fn generate_typed(
     rng: &mut PythonRng,
     clock: &mut Clock,
 ) -> Result<Generated> {
+    ensure(
+        input.persisted_frame_hash().is_some(),
+        "persisted search input required",
+    )?;
+    let (columns, evidence) = generate_columns(input, config, costs, rng, clock)?;
+    let SearchColumns::Persisted(table) = columns else {
+        unreachable!("persisted search")
+    };
+    let recipe = SearchRecipe::new(config, rules, costs)?;
+    let report = evidence.report(&recipe, &table);
+    Ok(Generated { table, report })
+}
+
+pub(super) fn generate_deferred(
+    input: &Input,
+    config: &Config,
+    costs: &Costs,
+    recipe: &Arc<SearchRecipe>,
+    rng: &mut PythonRng,
+    clock: &mut Clock,
+) -> Result<DeferredGenerated> {
+    let InputBinding::Deferred(frame) = input.binding() else {
+        return Err(error("deferred search input required"));
+    };
+    let (columns, evidence) = generate_columns(input, config, costs, rng, clock)?;
+    let SearchColumns::Deferred(rows) = columns else {
+        unreachable!("deferred search")
+    };
+    Ok(DeferredGenerated {
+        rows,
+        position: TablePosition {
+            frame: frame.clone(),
+            marker: Arc::new(()),
+        },
+        recipe: recipe.clone(),
+        evidence,
+    })
+}
+
+fn generate_columns(
+    input: &Input,
+    config: &Config,
+    costs: &Costs,
+    rng: &mut PythonRng,
+    clock: &mut Clock,
+) -> Result<(SearchColumns, SearchEvidence)> {
     let count_started = clock.now()?;
     let space = Space::new(input, config)?;
     costs.estimate(0, 0, config.max_sequence_length, 0, 0, 0)?;
-    let before = rng.state();
+    let before = rng.snapshot();
     let (precount, reasons) = precount(&space, costs, clock)?;
     let search_started = clock.now()?;
     let deadline = search_started + config.search_milliseconds as f64 / 1000.;
@@ -1476,6 +1860,7 @@ pub fn generate_typed(
         prunes: 0,
         elements: 0,
         reasons,
+        validate_generated: matches!(input.binding(), InputBinding::Deferred(_)),
     };
     if config.max_sequence_length < 2
         && !input.trade[1].is_empty()
@@ -1629,8 +2014,7 @@ pub fn generate_typed(
     }
     selected.truncate(keep);
     ensure(!selected.is_empty(), "invalid compact candidate columns")?;
-    let mut table = Table {
-        frame_hash: input.frame_hash.clone(),
+    let rows = CandidateRows {
         kinds: selected
             .iter()
             .map(|p| c.proposals[*p].kind.clone())
@@ -1643,12 +2027,12 @@ pub fn generate_typed(
         presence: selected.iter().map(|p| c.proposals[*p].presence).collect(),
         offsets,
         slots,
-        action_contract: config.action_contract.clone(),
-        purpose: "qualified_game".into(),
-        synthetic_capacity: false,
-        table_hash: String::new(),
     };
-    table.table_hash = hash(&table.content()?)?;
+    let columns = if let Some(frame_hash) = input.persisted_frame_hash() {
+        SearchColumns::Persisted(Table::new(frame_hash.to_owned(), rows, config)?)
+    } else {
+        SearchColumns::Deferred(rows)
+    };
     let mut channel_counts = [0u64; 7];
     for p in &selected {
         if let Some(i) = c.assigned.get(p) {
@@ -1659,6 +2043,24 @@ pub fn generate_typed(
     if finished >= c.deadline {
         c.reasons.insert("search_time".into());
     }
-    let report = json!({"action_contract":config.action_contract,"generator_version":config.generator,"config_hash":hash(&serde_json::to_value(config).unwrap())?,"numeric_costs_hash":hash(&serde_json::to_value(costs).unwrap())?,"table_hash":table.table_hash,"numeric_costs":costs,"precount":precount,"attempts":c.attempts,"prunes":c.prunes,"discovered":c.proposals.len(),"mandatory":c.mandatory.len(),"selected":selected.len(),"selected_elements":table.slots.len(),"channel_counts":channel_counts,"traversal_complete":complete,"presentation_complete":complete&&selected.len()==c.proposals.len(),"cutoff_reasons":c.reasons,"omissions":["unlisted direct-use utility definitions"],"rng_before":before,"rng_after":rng.state(),"count_ms":(search_started-count_started)*1000.,"search_ms":(selection_started-search_started)*1000.,"selection_ms":(finished-selection_started)*1000.,"rule_signature":config.signature(rules)?});
-    Ok(Generated { table, report })
+    Ok((
+        columns,
+        SearchEvidence {
+            precount,
+            attempts: c.attempts,
+            prunes: c.prunes,
+            discovered: c.proposals.len(),
+            mandatory: c.mandatory.len(),
+            channels: channel_counts,
+            complete,
+            reasons: c.reasons.into_iter().collect(),
+            rng_before: before,
+            rng_after: rng.snapshot(),
+            elapsed_ms: [
+                (search_started - count_started) * 1000.,
+                (selection_started - search_started) * 1000.,
+                (finished - selection_started) * 1000.,
+            ],
+        },
+    ))
 }

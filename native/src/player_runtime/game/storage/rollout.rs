@@ -2,19 +2,23 @@
 
 use super::{
     Mailbox, NativeRolloutLease, Record, Reservation, StorageBundle,
-    super::{GameSpec, capture::OwnedAction},
+    super::{GameSpec, capture::{self, DeferredPending, OwnedAction, OwnedPending}},
 };
-use crate::player_runtime::{requests::wait_duration, scheduler::Cancellation};
+use crate::player_runtime::{
+    history::History, http::ActAck, requests::wait_duration,
+    scheduler::Cancellation, search::SealedDecision, training::Trajectory,
+};
 use ndarray::Array1;
 use crate::{
-    budget::{Budget, BudgetVec, Control, Lease, monotonic},
+    budget::{Budget, Control, Lease, monotonic},
     episode_pool::STACK_BYTES,
     error::{Error, Result},
     player_runtime::{
         ensure, error,
-        game::rollout_journal::{EpisodeWriter, JournalValidation, LearnerEvidence},
+        game::rollout_journal::{EpisodeWriter, JournalValidation, LearnerEvidence, Member},
     },
     python_error,
+    rollout_group_pack::{self, PackInput, VerifiedCandidate},
 };
 use pyo3::{prelude::*, types::PyBytes};
 use rayon::prelude::*;
@@ -23,6 +27,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    mem::size_of,
     sync::{Arc, Condvar, Mutex},
     thread::JoinHandle,
     time::Instant,
@@ -158,6 +163,7 @@ impl ActorJournals {
                 key,
                 deadline: bound.deadline,
                 budget: self.budget.clone(),
+                live: LiveTurns::default(),
                 _owner: ActorLease(self.owners.clone()),
             }
         }).collect())
@@ -194,8 +200,65 @@ pub(in crate::player_runtime) struct ActorJournal {
     key: GameKey,
     deadline: f64,
     budget: Arc<Budget>,
+    live: LiveTurns,
     // Drop the writer, retained originals and reservations before confirming retirement.
     _owner: ActorLease,
+}
+
+pub(in crate::player_runtime::game) struct SealedActorJournal {
+    active: Active,
+    key: GameKey,
+    _owner: ActorLease,
+}
+
+struct VerifiedActorTerminal {
+    journal: SealedActorJournal,
+    record: Arc<Record>,
+}
+
+impl VerifiedActorTerminal {
+    fn take(record: Arc<Record>, journals: &ActorJournals) -> Result<Self> {
+        ensure(record.kind == "terminal" && record.actor_terminal, "actor Journal terminal required")?;
+        let journal = record.take_terminal_journal()
+            .ok_or_else(|| error("terminal lacks the original actor Journal"))?;
+        ensure(
+            Arc::ptr_eq(&journal._owner.0, &journals.owners) && journal.key.2 == record.episode,
+            "foreign actor Journal terminal",
+        )?;
+        // Only the native mailbox producer can attach this sealed Journal,
+        // after hashing this immutable record within the same publication.
+        Ok(Self { journal, record })
+    }
+}
+
+enum TerminalInput {
+    Stock(Active, Arc<Record>),
+    Actor(VerifiedActorTerminal),
+}
+
+#[derive(Default)]
+struct LiveTurns {
+    turns: Vec<Box<AdmittedTurn>>,
+    index_reservation: Option<Reservation>,
+    game: Option<String>,
+    next_revision: Option<u64>,
+    lifecycle_ack: bool,
+    counts: [usize; 2],
+    last_by_seat: [Option<usize>; 2],
+}
+
+struct AdmittedTurn {
+    id: u64,
+    viewer: u8,
+    input: DeferredPending,
+    acknowledgement: Option<AdmittedAck>,
+    _reservation: Reservation,
+}
+
+struct AdmittedAck {
+    id: u64,
+    value: ActAck,
+    _reservation: Reservation,
 }
 
 impl ActorJournal {
@@ -207,46 +270,237 @@ impl ActorJournal {
         mailbox.require_open()
     }
 
+    pub(in crate::player_runtime::game) fn check_context(&self, spec: &GameSpec) -> Result<()> {
+        self.active.writer.check_actor_context(spec)
+    }
+
     pub(in crate::player_runtime::game) fn accept_action(
-        &mut self, mailbox: &Mailbox, cancel: &Cancellation, capture: &OwnedAction,
+        &mut self,
+        mailbox: &Mailbox,
+        cancel: &Cancellation,
+        spec: &GameSpec,
+        game: &str,
+        viewer: u8,
+        capture: DeferredPending,
     ) -> Result<()> {
         self.check_action(mailbox, cancel)?;
-        self.append_or_close(mailbox, cancel, capture)?;
+        let result = self.admit_action(mailbox, spec, game, viewer, capture);
+        Self::close_on_error(mailbox, cancel, result)?;
         self.check_action(mailbox, cancel)
     }
 
+    fn admit_action(
+        &mut self, mailbox: &Mailbox, spec: &GameSpec, game: &str, viewer: u8,
+        capture: DeferredPending,
+    ) -> Result<()> {
+        let seat = usize::from(viewer - 1);
+        let policy = &spec.policies[seat];
+        let count = self.live.counts[seat];
+        let frame = capture.frame();
+        let revision = frame["revision"].as_u64().expect("owned frame revision");
+        ensure(
+            !game.is_empty()
+                && self.live.game.as_deref().is_none_or(|previous| previous == game)
+                && self.live.turns.last().is_none_or(|turn| turn.acknowledgement.is_some())
+                && !self.live.lifecycle_ack
+                && self.live.next_revision.is_none_or(|expected| expected == revision)
+                && frame["actor"] == viewer
+                && frame["episode"] == self.key.2
+                && capture.command()["expected_revision"] == revision,
+            "original pending chronology or context differs",
+        )?;
+        if let Some(previous) = self.live.last_by_seat[seat] {
+            ensure(capture.follows_rng(&self.live.turns[previous].input),
+                "rollout participant RNG continuity differs")?;
+        }
+        match capture.scores() {
+            Some(scores) => {
+                let identity = &scores.identity;
+                ensure(policy.kind == "mlp"
+                    && identity.run == self.key.0 && identity.trial == self.key.1
+                    && identity.game == game && identity.player == viewer
+                    && identity.epoch == policy.epoch && identity.request == count as u64
+                    && identity.revision == revision && identity.deadline == self.deadline
+                    && Some(&identity.checkpoint) == policy.checkpoint.as_ref()
+                    && scores.sample == capture.selected()
+                    && scores.logprob.is_finite() && scores.value.is_finite(),
+                    "rollout learned policy score identity differs",
+                )?;
+            }
+            None => ensure(policy.kind != "mlp", "rollout learned scores absent")?,
+        }
+        let bytes = capture.retained_bytes()?;
+        self.push_turn(mailbox, game, viewer, capture, bytes)
+    }
+
+    fn push_turn(
+        &mut self, mailbox: &Mailbox, game: &str, viewer: u8, input: DeferredPending, bytes: usize,
+    ) -> Result<()> {
+        let reservation = mailbox.account.reserve_until(
+            size_of::<AdmittedTurn>() + bytes, true, Some(self.deadline),
+        )?;
+        let turns = &mut self.live.turns;
+        if turns.len() == turns.capacity() {
+            let capacity = turns.capacity().max(2) * 2;
+            let mut replacement = mailbox.account.reserve_until(
+                capacity * size_of::<Box<AdmittedTurn>>(), true, Some(self.deadline),
+            )?;
+            let mut grown = Vec::new();
+            grown.try_reserve_exact(capacity)
+                .map_err(|_| Error::resource("actor Journal decision index allocation failed"))?;
+            if grown.capacity() != capacity {
+                replacement.resize_until(grown.capacity() * size_of::<Box<AdmittedTurn>>(), self.deadline)?;
+            }
+            grown.append(turns);
+            *turns = grown;
+            self.live.index_reservation = Some(replacement);
+        }
+        self.active.control.check()?;
+        mailbox.require_open()?;
+        if self.live.game.is_none() {
+            self.live.game = Some(game.to_owned());
+        }
+        turns.push(Box::new(AdmittedTurn {
+            id: mailbox.next_id(),
+            viewer, input, acknowledgement: None, _reservation: reservation,
+        }));
+        self.live.last_by_seat[usize::from(viewer - 1)] = Some(turns.len() - 1);
+        Ok(())
+    }
+
+    pub(in crate::player_runtime::game) fn pending(&self) -> &DeferredPending {
+        let turn = self.live.turns.last().expect("accepted pending");
+        &turn.input
+    }
+
     pub(in crate::player_runtime::game) fn accept_ack(
-        &mut self, mailbox: &Mailbox, cancel: &Cancellation, capture: &OwnedAction,
+        &mut self, mailbox: &Mailbox, cancel: &Cancellation, capture: ActAck,
     ) -> Result<()> {
         // This Act response has already been consumed by the actor. Retain
         // its ACK even if an inference-only cancellation just arrived.
         self.active.control.check()?;
         mailbox.require_open()?;
-        self.append_or_close(mailbox, cancel, capture)?;
+        let result = self.admit_ack(mailbox, capture);
+        Self::close_on_error(mailbox, cancel, result)?;
         self.check_action(mailbox, cancel)
     }
 
-    fn append_or_close(
-        &mut self, mailbox: &Mailbox, cancel: &Cancellation, capture: &OwnedAction,
-    ) -> Result<()> {
-        self.append(mailbox, capture).inspect_err(|failure| {
+    fn close_on_error(mailbox: &Mailbox, cancel: &Cancellation, result: Result<()>) -> Result<()> {
+        result.inspect_err(|failure| {
             cancel.cancel();
             mailbox.close(failure.clone());
         })
     }
 
-    fn append(&mut self, mailbox: &Mailbox, capture: &OwnedAction) -> Result<()> {
-        let (kind, episode, game) = capture.routing();
-        ensure(episode == self.key.2, "actor Journal original episode differs")?;
-        let (raw, reservation) = mailbox.encode_capture(capture, self.deadline)?;
-        self.active.writer.consume_owned(
-            kind, &raw, capture, &self.budget, &self.active.control,
+    fn admit_ack(&mut self, mailbox: &Mailbox, capture: ActAck) -> Result<()> {
+        let value = capture.value();
+        let reservation = mailbox.account.reserve_until(
+            capture::json_recording_bytes(capture.retained_bytes())?, true, Some(self.deadline),
         )?;
-        ensure(self.active.writer.game_id() == Some(game), "actor Journal original game differs")?;
-        self.active.retained.resize_until(self.active.writer.retained_bytes(), self.deadline)?;
+        let turn = self.live.turns.last_mut()
+            .ok_or_else(|| error("rollout ACK lacks pending original"))?;
+        let command = turn.input.command();
+        ensure(turn.acknowledgement.is_none()
+            && value["command_id"] == command["command_id"]
+            && value["previous_revision"] == command["expected_revision"],
+            "rollout ACK command differs",
+        )?;
+        self.active.control.check()?;
+        mailbox.require_open()?;
+        self.live.next_revision = value["state_revision"].as_u64();
+        self.live.lifecycle_ack = value["status"] != "active";
+        self.live.counts[usize::from(turn.viewer - 1)] += 1;
+        turn.acknowledgement = Some(AdmittedAck {
+            id: mailbox.next_id(), value: capture, _reservation: reservation,
+        });
+        Ok(())
+    }
+
+    pub(in crate::player_runtime::game) fn seal_turns(
+        mut self, mailbox: &Mailbox, deadline: f64, spec: &GameSpec,
+        histories: Option<[&History; 2]>,
+        mut trajectory: Option<&mut Trajectory>,
+    ) -> Result<SealedActorJournal> {
+        let control = self.active.control.at_deadline(deadline)?;
+        control.check()?;
+        mailbox.require_open()?;
+        self.active.control = control.clone();
+        let Some(game) = self.live.game.take() else {
+            return Ok(SealedActorJournal { active: self.active, key: self.key, _owner: self._owner });
+        };
+        let [first, second] = histories.expect("deferred turns require their original histories");
+        let mut histories = [
+            first.terminal_sealer(&self.budget, &control)?,
+            second.terminal_sealer(&self.budget, &control)?,
+        ];
+        self.active.writer.open_actor(
+            &game, [histories[0].prefix(), histories[1].prefix()], &self.budget, &control,
+        )?;
+        let mut previous: [Option<SealedDecision>; 2] = [None, None];
+        for turn in std::mem::take(&mut self.live.turns) {
+            control.check()?;
+            let AdmittedTurn { id, viewer, input, acknowledgement, _reservation } = *turn;
+            let seat = usize::from(viewer - 1);
+            let event_bytes = input.event_bytes();
+            let (mut pending, decision, encoded_events) = input.seal(
+                &mut histories[seat], previous[seat].as_ref(),
+                (&self.key.0, &self.key.1, &self.key.2, &game, viewer, &spec.policies[seat]),
+                &self.budget, &control,
+                trajectory.is_some() && spec.learner_viewer == Some(viewer),
+            )?;
+            self.active.writer.retain_actor_encoded_events(encoded_events);
+            let prefix = histories[seat].prefix();
+            if let (Some(trajectory), Some(ack)) =
+                (trajectory.as_deref_mut(), acknowledgement.as_ref())
+                && spec.learner_viewer == Some(viewer)
+                && ack.value.value()["status"] != "aborted"
+            {
+                trajectory.bind_row(
+                    pending.scores.as_ref().expect("learner score").identity.request,
+                    &decision,
+                )?;
+            }
+            previous[seat] = Some(decision);
+            self.encode_pending(mailbox, deadline, &control, id, &mut pending, prefix, event_bytes)?;
+            self.active.retained.resize_until(self.active.writer.actor_retained_bytes(), deadline)?;
+            let command = std::mem::take(&mut pending.command);
+            drop(pending);
+            drop(_reservation);
+            if let Some(ack) = acknowledgement {
+                let record = capture::Ack {
+                    schema: "rust-player-ack-v1", game: &game, episode: &self.key.2,
+                    actor: viewer, command: &command, acknowledgement: ack.value.value(),
+                };
+                let (raw, reservation) = mailbox.encode_capture(&record, deadline)?;
+                self.active.writer.write_actor_ack(&record, &control)?;
+                let record = Self::original(ack.id, "ack", &self.key.2, &game, raw, reservation);
+                self.active.originals.push(record);
+                self.active.retained.resize_until(self.active.writer.actor_retained_bytes(), deadline)?;
+            }
+        }
+        self.live.index_reservation.take();
+        control.check()?;
+        Ok(SealedActorJournal { active: self.active, key: self.key, _owner: self._owner })
+    }
+
+    fn encode_pending(
+        &mut self, mailbox: &Mailbox, deadline: f64, control: &Control,
+        id: u64, pending: &mut OwnedPending, prefix: [u8; 32], event_bytes: usize,
+    ) -> Result<()> {
+        let (raw, reservation) = mailbox.encode_capture(pending, deadline)?;
+        self.active.writer.write_actor_pending(pending, prefix, event_bytes, &self.budget, control)?;
+        self.active.originals.push(Self::original(id, "pending", &pending.episode, &pending.game, raw, reservation));
+        Ok(())
+    }
+
+    fn original(
+        id: u64, kind: &str, episode: &str, game: &str, raw: Vec<u8>, reservation: Reservation,
+    ) -> Arc<Record> {
+        // The native terminal consumer receives the same sealed stream as the
+        // stock mailbox writer. The original globally ordered IDs were assigned live.
         let transport_sha256 = format!("{:x}", Sha256::digest(&raw));
-        self.active.originals.push(Arc::new(Record {
-            id: mailbox.next_id(),
+        Arc::new(Record {
+            id,
             kind: kind.into(),
             episode: episode.into(),
             game: game.into(),
@@ -259,8 +513,7 @@ impl ActorJournal {
             actor_terminal: false,
             terminal_journal: Mutex::new(None),
             _reservation: reservation,
-        }));
-        Ok(())
+        })
     }
 }
 
@@ -286,8 +539,32 @@ pub(crate) struct RolloutTerminal {
 }
 
 struct Output {
-    members: Vec<(String, BudgetVec<u8>)>,
+    members: Vec<Member>,
     _retained: Reservation,
+}
+
+impl Output {
+    fn take_candidates(&mut self) -> Result<Vec<(String, RolloutCandidateMember)>> {
+        self.members
+            .extract_if(.., |member| matches!(member, Member::Candidate(_)))
+            .map(|member| {
+                let Member::Candidate(candidate) = member else {
+                    unreachable!("filtered candidate members")
+                };
+                let retained = self._retained.split(candidate.capacity_bytes())?;
+                Ok((
+                    candidate.name().to_owned(),
+                    RolloutCandidateMember { candidate, retained },
+                ))
+            })
+            .collect()
+    }
+}
+
+#[pyclass(frozen, name = "_RolloutCandidateMember", module = "gf_native")]
+pub(crate) struct RolloutCandidateMember {
+    candidate: VerifiedCandidate,
+    retained: Reservation,
 }
 
 struct EvidenceOutput {
@@ -326,17 +603,38 @@ impl RolloutTerminal {
         Ok(output
             .members
             .iter()
-            .map(|(name, data)| (name.clone(), data.len()))
+            .map(|member| match member {
+                Member::Bytes(name, data) => (name.clone(), data.len()),
+                Member::Candidate(candidate) => (
+                    candidate
+                        .name()
+                        .rsplit('/')
+                        .next()
+                        .expect("candidate name")
+                        .to_owned(),
+                    candidate.data().len(),
+                ),
+            })
             .collect())
     }
 
     fn copy_member<'py>(&self, py: Python<'py>, index: usize) -> PyResult<Bound<'py, PyBytes>> {
         let output = self.output.lock().unwrap();
-        let (_, bytes) = output
+        let member = output
             .as_ref()
             .and_then(|o| o.members.get(index))
             .ok_or_else(|| python_error(error("unknown completed member")))?;
+        let bytes = match member {
+            Member::Bytes(_, bytes) => &**bytes,
+            Member::Candidate(candidate) => candidate.data(),
+        };
         Ok(PyBytes::new(py, bytes))
+    }
+
+    fn take_candidates(&self) -> PyResult<Vec<(String, RolloutCandidateMember)>> {
+        let mut output = self.output.lock().unwrap();
+        let output = output.as_mut().ok_or_else(|| python_error(Error::Closed))?;
+        output.take_candidates().map_err(python_error)
     }
 
     fn has_evidence(&self) -> bool {
@@ -401,7 +699,8 @@ impl RolloutTerminal {
         self.proof.lock().unwrap().take();
     }
 
-    // Bytes are copied only after the existing sink has admitted the new allocation.
+    // Transferred candidates have their own lease. Other members are copied
+    // only after the sink has admitted the new allocation.
     fn release_members(&self) {
         self.output.lock().unwrap().take();
     }
@@ -589,6 +888,10 @@ impl RolloutWriter {
             format!("{:x}", Sha256::digest(raw)) == record.transport_sha256,
             "rollout original transport SHA differs",
         )?;
+        self.consume_original(active, record, raw)
+    }
+
+    fn consume_original(&self, active: &mut Active, record: &Record, raw: &[u8]) -> Result<()> {
         if let Some(owned) = record.take_action_capture().and_then(|weak| weak.upgrade()) {
             active.writer.consume_owned(
                 &record.kind,
@@ -737,32 +1040,45 @@ impl RolloutWriter {
             }
 
             if let Some(journals) = &self.actor_journals {
-                let journal = record.take_terminal_journal()
-                    .ok_or_else(|| error("terminal lacks the original actor Journal"))?;
-                ensure(
-                    Arc::ptr_eq(&journal._owner.0, &journals.owners)
-                        && journal.key.2 == record.episode,
-                    "foreign actor Journal terminal",
-                )?;
-                receipts.extend(journal.active.originals.iter().map(|record| Self::receipt(record)));
-                return self.complete_terminal(journal.active, record, receipts, &mut stages);
+                let terminal = VerifiedActorTerminal::take(record, journals)?;
+                receipts.extend(terminal.journal.active.originals.iter().map(|record| Self::receipt(record)));
+                return self.complete_terminal(TerminalInput::Actor(terminal), receipts, &mut stages);
             }
             ensure(!record.actor_terminal, "stock rollout cannot consume an actor Journal terminal")?;
             let active = contexts.remove(&record.episode)
                 .ok_or_else(|| error("rollout terminal lacks bound episode"))?;
-            return self.complete_terminal(active, record, receipts, &mut stages);
+            return self.complete_terminal(TerminalInput::Stock(active, record), receipts, &mut stages);
         }
     }
 
     fn complete_terminal(
         &self,
-        mut active: Active,
-        record: Arc<Record>,
+        input: TerminalInput,
         receipts: Vec<Receipt>,
         stages: &mut Stages,
     ) -> Result<RolloutTerminal> {
         let began = Instant::now();
-        self.prepare(&mut active, &record)?;
+        match input {
+            TerminalInput::Stock(mut active, record) => {
+                self.prepare(&mut active, &record)?;
+                self.finish_terminal(active, record, receipts, stages, began)
+            }
+            TerminalInput::Actor(VerifiedActorTerminal { mut journal, record }) => {
+                let raw = record.array.as_slice().expect("own contiguous original");
+                self.consume_original(&mut journal.active, &record, raw)?;
+                self.finish_terminal(journal.active, record, receipts, stages, began)
+            }
+        }
+    }
+
+    fn finish_terminal(
+        &self,
+        mut active: Active,
+        record: Arc<Record>,
+        receipts: Vec<Receipt>,
+        stages: &mut Stages,
+        began: Instant,
+    ) -> Result<RolloutTerminal> {
         let report = active
             .writer
             .terminal()
@@ -785,7 +1101,7 @@ impl RolloutWriter {
         // the same reservation into their independently retired owners.
         let member_bytes: usize = members
             .iter()
-            .map(|(_, bytes)| bytes.capacity_bytes())
+            .map(Member::capacity_bytes)
             .sum();
         let evidence_bytes = evidence.as_ref().map_or(0, LearnerEvidence::retained_bytes);
         let total = member_bytes
@@ -990,20 +1306,34 @@ impl RolloutWriter {
         py.detach(|| self.abort_actor_journals(deadline)).map_err(python_error)
     }
 
+    #[pyo3(signature = (members, raw_limit, deadline, candidates = None))]
     fn pack<'py>(
         &self,
         py: Python<'py>,
         members: Vec<(String, String, Bound<'py, PyBytes>)>,
         raw_limit: usize,
         deadline: f64,
+        candidates: Option<Vec<(String, Py<RolloutCandidateMember>)>>,
     ) -> PyResult<RolloutPack> {
-        let bytes = members
-            .iter()
-            .map(|(kind, name, data)| (kind.as_str(), name.as_str(), data.as_bytes()))
-            .collect::<Vec<_>>();
+        let candidates = candidates.unwrap_or_default();
+        let mut inputs = Vec::with_capacity(members.len() + candidates.len());
+        inputs.extend(
+            members
+                .iter()
+                .map(|(kind, name, data)| PackInput::Bytes(kind, name, data.as_bytes())),
+        );
+        for (name, candidate) in &candidates {
+            let candidate = candidate.get();
+            ensure(
+                Arc::ptr_eq(&self.mailbox.account, &candidate.retained.account),
+                "Rollout Pack candidate belongs to another recording account",
+            )
+            .map_err(python_error)?;
+            inputs.push(PackInput::Candidate(name, &candidate.candidate));
+        }
         let control = Control::new(deadline).map_err(python_error)?;
         let encoded = py
-            .detach(|| crate::rollout_group_pack::encode(&bytes, raw_limit, &self.budget, &control))
+            .detach(|| rollout_group_pack::encode(&inputs, raw_limit, &self.budget, &control))
             .map_err(python_error)?;
         Ok(RolloutPack { encoded })
     }
@@ -1012,12 +1342,52 @@ impl RolloutWriter {
 #[cfg(test)]
 pub(in crate::player_runtime::game) fn fixed_actor_actions(
     writer: EpisodeWriter,
-    pending: &OwnedAction,
-    ack: &OwnedAction,
+    fixture: &Value,
+    pending: OwnedAction,
+    ack: Option<OwnedAction>,
 ) -> (EpisodeWriter, Vec<Vec<u8>>) {
+    use crate::player_runtime::{Config, rng::PythonRng, search};
+    use serde_json::json;
+
     let mailbox = Mailbox::new(8 << 20, 1).unwrap();
     let budget = Budget::new(64 << 20);
-    let (_, episode, _) = pending.routing();
+    let OwnedAction::Pending(pending) = pending else { unreachable!() };
+    let episode = pending.episode.clone();
+    let game = pending.game.clone();
+    let viewer = pending.actor;
+    let spec: GameSpec = serde_json::from_value(json!({
+        "run":pending.run,"trial":pending.trial,"episode":episode,
+        "deadline":f64::MAX,"cleanup_deadline":f64::MAX,"server":{},
+        "actions":fixture["actions"],"rules":fixture["rules"],"numeric_costs":fixture["numeric_costs"],
+        "policies":[pending.policy,pending.policy],"max_decisions":2,"learner_viewer":viewer,
+    })).unwrap();
+    let control = Control::new(f64::MAX).unwrap();
+    let config = Config::parse(&spec.actions, &spec.rules).unwrap();
+    let costs = search::Costs::parse(&spec.numeric_costs).unwrap();
+    let recipe = search::SearchRecipe::new(&config, &spec.rules, &costs).unwrap();
+    let event_recipe = Arc::new(crate::structured_tokens::Recipe::corrected(16, &budget, &control).unwrap());
+    let mut history = History::new_deferred(viewer, episode.clone(), writer.profile(), event_recipe.clone());
+    let other_history = History::new_deferred(3 - viewer, episode.clone(), writer.profile(), event_recipe);
+    let original = &fixture["decisions"][0];
+    let payload = &original["frame"]["payload"];
+    let events = original["delta"]["events"].as_array().unwrap().clone();
+    let event_bytes = serde_json::to_vec(&events).unwrap().len();
+    history.append(events, payload["history_end"].as_str().map(str::to_owned), 10000, 128).unwrap();
+    let mut options = payload["action_options"].clone();
+    options.as_object_mut().unwrap().remove("viewer_player_id");
+    let frame = history.deferred_frame(payload["observation"].clone(), options, &payload["catalog"]).unwrap();
+    let input = history.deferred_input(&frame, &config).unwrap();
+    let frame_bytes = serde_json::to_vec(frame.value()).unwrap().len();
+    let clock = json!(original["clock_trace"].as_array().unwrap().iter()
+        .map(|tick| &tick["seconds"]).collect::<Vec<_>>());
+    let mut clock = search::Clock::parse(&clock).unwrap();
+    let mut rng = PythonRng::from_state(&pending.search_rng_before).unwrap();
+    let generated = search::generate_deferred(&input, &config, &costs, &recipe, &mut rng, &mut clock).unwrap();
+    let deferred = DeferredPending::new(frame, generated, pending.selected, pending.scores,
+        pending.command["command_id"].as_str().unwrap().into(),
+        capture::PolicySnapshot::Inference, capture::PolicySnapshot::Inference, frame_bytes, event_bytes,
+    ).unwrap();
+
     let owners = Arc::new(ActorOwners::default());
     *owners.live.lock().unwrap() = 1;
     let mut actor = ActorJournal {
@@ -1027,19 +1397,35 @@ pub(in crate::player_runtime::game) fn fixed_actor_actions(
             retained: mailbox.account.reserve(0, true).unwrap(),
             control: Control::new(f64::MAX).unwrap(),
         },
-        key: ("run".into(), "trial".into(), episode.into()),
+        key: ("run".into(), "trial".into(), episode),
         deadline: f64::MAX,
         budget,
+        live: LiveTurns::default(),
         _owner: ActorLease(owners),
     };
     let cancel = Cancellation::default();
-    actor.accept_action(&mailbox, &cancel, pending).unwrap();
-    actor.accept_ack(&mailbox, &cancel, ack).unwrap();
+    actor.accept_action(&mailbox, &cancel, &spec, &game, viewer, deferred).unwrap();
+    assert_eq!(actor.pending().command(), &pending.command);
+    assert!(actor.pending().frame().get("frame_hash").is_none());
+    assert!(actor.pending().frame()["boundary"].get("prefix_hash").is_none());
+    assert_eq!(mailbox.next_id(), 1, "global original ID was assigned before Act");
+    if let Some(OwnedAction::Ack(ack)) = ack {
+        let ack_bytes = serde_json::to_vec(&ack.acknowledgement).unwrap().len();
+        let ack = ActAck::checked_fixture(
+            ack.acknowledgement, viewer, &ack.command, actor.active.writer.profile(), ack_bytes,
+        ).unwrap();
+        actor.accept_ack(&mailbox, &cancel, ack).unwrap();
+        assert_eq!(mailbox.next_id(), 3, "global original ID was assigned at ACK ingress");
+    }
     assert!(mailbox.measurement_quiet());
+    assert!(actor.active.originals.is_empty(), "originals stay typed until terminal");
+    assert!(actor.active.writer.game_id().is_none(), "Journal emission waits for terminal");
+    let histories = if viewer == 1 { [&history, &other_history] } else { [&other_history, &history] };
+    let actor = actor.seal_turns(&mailbox, f64::MAX, &spec, Some(histories), None).unwrap();
     let mut originals = vec![];
     for (id, record) in actor.active.originals.iter().enumerate() {
         let raw = record.array.as_slice().unwrap();
-        assert_eq!(record.id, id as u64);
+        assert_eq!(record.id, (id * 2) as u64);
         assert_eq!(record.transport_sha256, format!("{:x}", Sha256::digest(raw)));
         originals.push(raw.to_vec());
     }
@@ -1049,6 +1435,43 @@ pub(in crate::player_runtime::game) fn fixed_actor_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::budget::BudgetVec;
+
+    #[test]
+    fn candidate_transfer_keeps_the_existing_charge_until_drop() {
+        let mailbox = Mailbox::new(80, 1).unwrap();
+        let workspace = Budget::new(80);
+        let control = Control::new(f64::MAX).unwrap();
+        let mut columns = BudgetVec::with_capacity(&workspace, 64).unwrap();
+        columns.extend_from_slice(b"columns").unwrap();
+        let backing = columns.as_ptr();
+        let name = "e1/player-2-decision-0000000000.columns";
+        let candidate = VerifiedCandidate::new(name.into(), columns, &control).unwrap();
+        let mut output = Output {
+            members: vec![
+                Member::Bytes(
+                    "player-2.jsonl".into(),
+                    BudgetVec::with_capacity(&workspace, 16).unwrap(),
+                ),
+                Member::Candidate(candidate),
+            ],
+            _retained: mailbox.account.reserve(80, true).unwrap(),
+        };
+
+        let transferred = output.take_candidates().unwrap();
+        assert_eq!(transferred.len(), 1);
+        assert_eq!(transferred[0].0, name);
+        assert_eq!(transferred[0].1.candidate.data().as_ptr(), backing);
+        assert!(output.take_candidates().unwrap().is_empty());
+        assert_eq!(mailbox.used(), 80);
+        assert_eq!(workspace.used(), 80);
+        drop(output);
+        assert_eq!(mailbox.used(), 64);
+        assert_eq!(workspace.used(), 64);
+        drop(transferred);
+        assert_eq!(mailbox.used(), 0);
+        assert_eq!(workspace.used(), 0);
+    }
 
     fn registered_actor(limit: usize) -> (Arc<Mailbox>, Arc<ActorJournals>, GameSpec) {
         let (writer, episode) = crate::player_runtime::game::rollout_journal::tests::writer_fixture();
@@ -1108,6 +1531,7 @@ mod tests {
         journals.finish_registration().unwrap();
         let journal = journals.claim(std::slice::from_ref(&game)).unwrap().pop().unwrap();
         let deadline = monotonic() + 2.;
+        let journal = journal.seal_turns(&mailbox, deadline, &game, None, None).unwrap();
         let producer = mailbox.clone();
         let sender = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(
@@ -1127,13 +1551,13 @@ mod tests {
         assert!(matches!(mailbox.next_generic(deadline), Err(Error::Contract(_))));
         let record = mailbox.next(deadline).unwrap();
         assert!(record.actor_terminal);
-        let journal = record.take_terminal_journal().unwrap();
-        assert!(record.take_terminal_journal().is_none());
+        let terminal = VerifiedActorTerminal::take(record.clone(), &journals).unwrap();
+        assert!(VerifiedActorTerminal::take(record.clone(), &journals).is_err());
         mailbox.ack(&record, Some("injected writer failure".into())).unwrap();
         assert!(sender.join().unwrap().is_err());
         journals.close_registration();
         assert!(matches!(journals.wait_retired(monotonic()), Err(Error::Deadline)));
-        drop(journal);
+        drop(terminal);
         journals.wait_retired(monotonic() + 1.).unwrap();
         drop(record);
         assert_eq!(mailbox.used(), 0);
@@ -1144,16 +1568,18 @@ mod tests {
         let (mailbox, journals, game) = registered_actor(64);
         journals.finish_registration().unwrap();
         let mut journal = journals.claim(std::slice::from_ref(&game)).unwrap().pop().unwrap();
-        let capture = OwnedAction::Ack(crate::player_runtime::game::capture::OwnedAck {
-            schema: "rust-player-ack-v1",
-            game: "original".into(),
-            episode: game.episode,
-            actor: 1,
-            command: Value::Null,
-            acknowledgement: Value::String("oversized".repeat(20)),
-        });
+        let command = serde_json::json!({"command_id":"9d5cd67b-5999-4b0d-9b30-c7274346dd63",
+            "expected_revision":1,"action":{"type":"pray"}});
+        let ack = serde_json::json!({"public_event_schema_version":"2","rule_set_version":"gf-card-instance-v2",
+            "card_ref_scheme":"aes256-card-ref-v1","command_id":command["command_id"],
+            "previous_revision":1,"state_revision":2,"status":"active","events":[],
+            "result":null,"next_observation":null,"action_options":null});
+        let profile = journal.active.writer.profile();
+        let mut ack = ack;
+        ack["rule_set_version"] = serde_json::json!(profile.rule_set());
+        let capture = ActAck::checked_fixture(ack, 1, &command, profile, 65).unwrap();
         let cancel = Cancellation::default();
-        assert!(matches!(journal.accept_ack(&mailbox, &cancel, &capture), Err(Error::ResourceLimit(_))));
+        assert!(matches!(journal.accept_ack(&mailbox, &cancel, capture), Err(Error::ResourceLimit(_))));
         assert!(cancel.is_cancelled());
         assert!(mailbox.next(monotonic() + 1.).is_err());
         assert!(journal.active.originals.is_empty());
@@ -1166,18 +1592,10 @@ mod tests {
     fn inference_only_cancel_leaves_terminal_mailbox_open() {
         let (mailbox, journals, game) = registered_actor(8 << 20);
         journals.finish_registration().unwrap();
-        let mut journal = journals.claim(std::slice::from_ref(&game)).unwrap().pop().unwrap();
-        let capture = OwnedAction::Ack(crate::player_runtime::game::capture::OwnedAck {
-            schema: "rust-player-ack-v1",
-            game: "original".into(),
-            episode: game.episode,
-            actor: 1,
-            command: Value::Null,
-            acknowledgement: Value::Null,
-        });
+        let journal = journals.claim(std::slice::from_ref(&game)).unwrap().pop().unwrap();
         let cancel = Cancellation::default();
         cancel.cancel();
-        assert!(matches!(journal.accept_action(&mailbox, &cancel, &capture), Err(Error::Cancelled)));
+        assert!(matches!(journal.check_action(&mailbox, &cancel), Err(Error::Cancelled)));
         assert!(mailbox.require_open().is_ok());
         assert!(journal.active.originals.is_empty());
         assert_eq!(mailbox.used(), 0);

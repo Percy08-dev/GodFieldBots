@@ -1090,6 +1090,29 @@ pub(crate) fn event_for_profile(
     profile: WireProfile,
     viewer: Option<i128>,
 ) -> Result<()> {
+    event_with_copy_budget(value, recipe, Some(budget), control, profile, viewer)
+}
+
+/// Ingress already owns the HTTP event. Validate its borrowed shape and
+/// namespace without constructing a second JSON graph to wrap a single row.
+pub(crate) fn owned_event_for_profile(
+    value: &Value,
+    recipe: &crate::structured_tokens::Recipe,
+    control: &Control,
+    profile: WireProfile,
+    viewer: Option<i128>,
+) -> Result<()> {
+    event_with_copy_budget(value, recipe, None, control, profile, viewer)
+}
+
+fn event_with_copy_budget(
+    value: &Value,
+    recipe: &crate::structured_tokens::Recipe,
+    copy_budget: Option<&Arc<Budget>>,
+    control: &Control,
+    profile: WireProfile,
+    viewer: Option<i128>,
+) -> Result<()> {
     control.check()?;
     require(
         recipe.is_corrected(),
@@ -1131,13 +1154,15 @@ pub(crate) fn event_for_profile(
     if tag == "safe" {
         value.closed(&["type", "player"], &[])?;
         validation::player(value.require("player")?)?;
-    } else {
+    } else if let Some(budget) = copy_budget {
         let bytes = json::canonical(value, budget, control)?;
         let _copy = json::admit(bytes.len() + 65536, budget)?;
         validation::validate_events_controlled(
             &json::array([json::copy(value, control)?]),
             control,
         )?;
+    } else {
+        validation::validate_event_controlled(value, control)?;
     }
     if tag == "status_changed" {
         require(
@@ -3230,6 +3255,23 @@ pub(crate) fn reconcile_replay_for_profile<'a>(
     c: &Control,
     profile: WireProfile,
 ) -> Result<Option<&'a Value>> {
+    reconcile_replay_for_profile_with_recipe(
+        value, game, viewer, accepted, outcome, b, c, profile, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconcile_replay_for_profile_with_recipe<'a>(
+    value: &'a Value,
+    game: &str,
+    viewer: i128,
+    accepted: &[&Value],
+    outcome: &Value,
+    b: &Arc<Budget>,
+    c: &Control,
+    profile: WireProfile,
+    prepared: Option<&crate::structured_tokens::Recipe>,
+) -> Result<Option<&'a Value>> {
     c.check()?;
     value.closed(
         &[
@@ -3293,7 +3335,13 @@ pub(crate) fn reconcile_replay_for_profile<'a>(
             _ => return Err(Error::contract("Replay2 closure type unsupported")),
         }
     }
-    let recipe = crate::structured_tokens::Recipe::corrected(128, b, c)?;
+    let local_recipe;
+    let recipe = if let Some(recipe) = prepared {
+        recipe
+    } else {
+        local_recipe = crate::structured_tokens::Recipe::corrected(128, b, c)?;
+        &local_recipe
+    };
     let mut index = 0usize;
     for turn in value.require("turns")?.array()? {
         c.check()?;
@@ -3356,7 +3404,11 @@ pub(crate) fn reconcile_replay_for_profile<'a>(
                 }
             }
             for e in d.require("visible_events")?.array()? {
-                event_for_profile(e, &recipe, b, c, profile, Some(viewer))?;
+                if prepared.is_some() {
+                    owned_event_for_profile(e, recipe, c, profile, Some(viewer))?;
+                } else {
+                    event_for_profile(e, recipe, b, c, profile, Some(viewer))?;
+                }
             }
             if actor == viewer {
                 if aborted {

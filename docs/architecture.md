@@ -270,6 +270,17 @@ terminal, Replay and learner evidence verification. Writer retirement waits for
 the actor and mailbox ownership to end before releasing the workspace.
 [Design](design/actor-owned-rollout-journal.md) · [Verification](verification/actor-owned-rollout-journal.md)
 
+[ADR0096](adr/0096-actor-journal-terminal-encoding.md) moves encoding for this
+actor-owned path to the end of each game. During play the actor owns an
+append-only event bank per seat and binds the candidate table, selection,
+Refresh state and learner operands to the original frame owner and revision.
+It admits each typed pending action before Act and checks the simulator's
+response before acknowledging the turn. The actor materializes the event
+prefixes, frames, candidate columns and original receipts on its game worker
+before publishing the terminal. A verified candidate buffer carries its
+digest, member name and recording reservation through pair commit.
+[Verification](verification/actor-journal-terminal-encoding.md)
+
 [ADR0073](adr/0073-rust-live-journal-frame-validation.md) uses the original
 native pending bundle to verify shared CardInstance frames on the existing
 writer thread. Journal and the persisted raw frame data use the same

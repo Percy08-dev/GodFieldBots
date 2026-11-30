@@ -81,7 +81,7 @@ impl Recipe {
     pub(crate) fn definition_ids(&self) -> Result<&[Value]> {
         self.list("card_categories")?[0].array()
     }
-    fn list(&self, field: &str) -> Result<&[Value]> {
+    pub(crate) fn list(&self, field: &str) -> Result<&[Value]> {
         self.document.root.require(field)?.array()
     }
     fn category(&self, value: Option<&Value>, vocabulary: &Value) -> Result<i64> {
@@ -217,7 +217,14 @@ pub(crate) fn frame_tokens_for_profile(
     control: &Control,
     profile: WireProfile,
 ) -> Result<OwnedTokens> {
-    frame_tokens_context(frame, events, recipe, budget, control, Some(profile))
+    frame_tokens_context(
+        frame,
+        events,
+        recipe,
+        budget,
+        control,
+        FrameTokenSource::External(profile),
+    )
 }
 /// Rust-only live History owns validation of every appended event exactly once.
 /// The token/aggregation kernel below is identical to the validated DTO path.
@@ -227,16 +234,29 @@ pub(crate) fn frame_tokens_owned(
     recipe: &Recipe,
     budget: &Arc<Budget>,
     control: &Control,
+    deferred: bool,
 ) -> Result<OwnedTokens> {
-    frame_tokens_context(frame, events, recipe, budget, control, None)
+    let source = if deferred {
+        FrameTokenSource::OwnDeferred
+    } else {
+        FrameTokenSource::OwnPersisted
+    };
+    frame_tokens_context(frame, events, recipe, budget, control, source)
 }
+
+enum FrameTokenSource {
+    External(WireProfile),
+    OwnPersisted,
+    OwnDeferred,
+}
+
 fn frame_tokens_context(
     frame: &Value,
     events: &[Value],
     recipe: &Recipe,
     budget: &Arc<Budget>,
     control: &Control,
-    profile: Option<WireProfile>,
+    source: FrameTokenSource,
 ) -> Result<OwnedTokens> {
     control.check()?;
     let actor = frame.require("actor")?.integer(1, 2)?;
@@ -251,7 +271,9 @@ fn frame_tokens_context(
         return Err(Error::contract("structured interval token capacity"));
     }
     let corrected = recipe.is_corrected();
-    if let Some(profile) = profile.filter(|_| corrected) {
+    if let FrameTokenSource::External(profile) = source
+        && corrected
+    {
         // Validate only this participant's original prefix. A later tail is
         // never read to construct an earlier frame's tokens.
         for value in &events[..end] {
@@ -596,11 +618,7 @@ fn frame_tokens_context(
     }
     history[window_index] = count as i64;
     history[window_index + 1] = i64::from(truncated);
-    let value = json::object([
-        (
-            "frame_hash",
-            json::copy(frame.require("frame_hash")?, control)?,
-        ),
+    let mut value = json::object([
         ("recipe_signature", json::text(&recipe.signature)),
         ("aggregate_window", json::integer(recipe.window as i128)),
         ("actor", json::integer(actor)),
@@ -622,6 +640,9 @@ fn frame_tokens_context(
         ("interval_categories", json::array(interval_cats)),
         ("history", ints(history)),
     ]);
+    if !matches!(source, FrameTokenSource::OwnDeferred) {
+        value["frame_hash"] = json::copy(frame.require("frame_hash")?, control)?;
+    }
     control.check()?;
     Ok(OwnedTokens {
         value,

@@ -16,6 +16,8 @@ mailbox を経由して原本を受理する。[ADR0090](0090-single-shared-test
 
 ## 決定
 
+試合タスクへの所有権割当を引き継ぐ [ADR0096](0096-actor-journal-terminal-encoding.md) で、原本と候補列の符号化時点を試合終端に移した。
+
 HPO6 の Model5 W8、Bots Tokio、固定版 `2e8435e` の単一共有 TestServer を選択済みで、
 既存 Native Journal の耐久保存と一括投入の条件を満たす収集に適用する。
 収集担当が保存済み run の設定と実際の収集計画から選択し、Native ライター作成時に

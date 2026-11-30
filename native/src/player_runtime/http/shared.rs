@@ -215,8 +215,14 @@ impl Http {
             self.facts.transport_errors += 1;
             Error::Io("shared TestServer management response body unavailable".into())
         })?;
-        let value = serde_json::from_slice(&bytes)
-            .map_err(|_| error("invalid shared TestServer management response JSON"))?;
+        let value = if status.is_success()
+            && let Some(control) = self.eligible_response_control()?
+        {
+            super::decode_response_body(&bytes, Some(&control))?
+        } else {
+            serde_json::from_slice(&bytes)
+                .map_err(|_| error("invalid shared TestServer management response JSON"))?
+        };
         Ok((status, value))
     }
 

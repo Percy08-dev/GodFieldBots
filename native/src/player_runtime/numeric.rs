@@ -1,5 +1,11 @@
 //! Final-dtype serving operands. Native token kernels; no Python tokenizer or JSON transport.
-use super::{Config, Input, ensure, error, game::storage::Account, search::Table, training::RowOperands};
+use super::{
+    Config, Input, ensure, error,
+    game::storage::Account,
+    history::DeferredFrame,
+    search::{CandidateTable, DeferredGenerated, Table},
+    training::RowOperands,
+};
 use crate::{
     budget::{Budget, Control},
     error::Result,
@@ -9,7 +15,11 @@ use crate::{
 use ndarray::{ArrayD, IxDyn};
 use numpy::IntoPyArray;
 use pyo3::{prelude::*, types::PyDict};
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Instant,
+};
 
 pub enum Buffer {
     Float(Vec<f32>, Vec<usize>),
@@ -56,6 +66,44 @@ pub struct ServingRow {
     pub event_end: usize,
     pub candidate_offsets: Vec<i64>,
     pub assembly_seconds: f64,
+}
+
+pub(super) struct ServingRecipe {
+    tokens: Recipe,
+    event_widths: [usize; 2],
+    order: usize,
+    categories: [HashMap<String, i64>; 2],
+}
+
+impl ServingRecipe {
+    pub(super) fn new(window: usize, budget: &Arc<Budget>, control: &Control) -> Result<Self> {
+        let tokens = Recipe::corrected(window, budget, control)?;
+        let event_widths = [
+            tokens.list("event_numeric")?.len(),
+            tokens.list("event_categories")?.len(),
+        ];
+        let order = tokens
+            .list("card_numeric")?
+            .iter()
+            .position(|v| v == "possession_position")
+            .ok_or_else(|| error("corrected possession order field absent"))?;
+        let category_vocabulary = tokens.list("candidate_categories")?;
+        let category = |i: usize| -> Result<HashMap<String, i64>> {
+            category_vocabulary[i]
+                .array()?
+                .iter()
+                .enumerate()
+                .map(|(offset, v)| Ok((v.string()?.to_owned(), offset as i64 + 2)))
+                .collect()
+        };
+        let categories = [category(0)?, category(1)?];
+        Ok(Self {
+            tokens,
+            event_widths,
+            order,
+            categories,
+        })
+    }
 }
 fn shape(v: &Value) -> Vec<usize> {
     match v.as_array() {
@@ -116,12 +164,13 @@ impl ServingRow {
             events,
             input,
             config,
-            table,
+            table.into(),
             window,
             max_positions,
             budget,
             control,
             false,
+            None,
             None,
         ).map(|(serving, _)| serving)
     }
@@ -142,12 +191,13 @@ impl ServingRow {
             events,
             input,
             config,
-            table,
+            table.into(),
             window,
             max_positions,
             budget,
             control,
             true,
+            None,
             None,
         ).map(|(serving, _)| serving)
     }
@@ -163,21 +213,69 @@ impl ServingRow {
         control: &Control,
         account: &Arc<Account>,
     ) -> Result<(Self, RowOperands)> {
-        let (serving, training) = Self::build_context(frame, events, input, config, table,
-            window, max_positions, budget, control, true, Some(account))?;
+        let (serving, training) = Self::build_context(
+            frame,
+            events,
+            input,
+            config,
+            table.into(),
+            window,
+            max_positions,
+            budget,
+            control,
+            true,
+            None,
+            Some(account),
+        )?;
         Ok((serving, training.expect("explicit learner row")))
+    }
+    pub(super) fn build_deferred(
+        frame: &DeferredFrame,
+        events: &[Value],
+        input: &Input,
+        config: &Config,
+        generated: &DeferredGenerated,
+        recipe: &ServingRecipe,
+        max_positions: usize,
+        budget: &Arc<Budget>,
+        control: &Control,
+        training: Option<&Arc<Account>>,
+    ) -> Result<(Self, Option<RowOperands>)> {
+        let super::InputBinding::Deferred(position) = input.binding() else {
+            return Err(error("deferred serving input required"));
+        };
+        ensure(
+            position.same_frame(frame.position())
+                && position.same_frame(&generated.position().frame),
+            "deferred serving table/frame binding mismatch",
+        )?;
+        Self::build_context(
+            frame.value(),
+            events,
+            input,
+            config,
+            generated.into(),
+            recipe.tokens.window,
+            max_positions,
+            budget,
+            control,
+            true,
+            Some(recipe),
+            training,
+        )
     }
     fn build_context(
         frame: &Value,
         events: &[Value],
         input: &Input,
         config: &Config,
-        table: &Table,
+        table: CandidateTable<'_>,
         window: usize,
         max_positions: usize,
         budget: &Arc<Budget>,
         control: &Control,
         owned: bool,
+        prepared: Option<&ServingRecipe>,
         training: Option<&Arc<Account>>,
     ) -> Result<(Self, Option<RowOperands>)> {
         let at = Instant::now();
@@ -185,23 +283,41 @@ impl ServingRow {
             (1..=65536).contains(&window) && (1..=128).contains(&max_positions),
             "serving model geometry outside corrected capacity",
         )?;
-        ensure(
-            table.frame_hash == input.frame_hash
-                && frame["frame_hash"].as_str() == Some(input.frame_hash.as_str())
-                && table.action_contract == config.action_contract,
-            "serving table own binding mismatch",
-        )?;
-        let recipe = Recipe::corrected(window, budget, control)?;
+        if let CandidateTable::Persisted(table) = table {
+            ensure(
+                Some(table.frame_hash.as_str()) == input.persisted_frame_hash()
+                    && frame["frame_hash"].as_str() == input.persisted_frame_hash()
+                    && table.action_contract == config.action_contract,
+                "serving table own binding mismatch",
+            )?;
+        }
+        let local_recipe;
+        let recipe = if let Some(prepared) = prepared {
+            prepared
+        } else {
+            local_recipe = ServingRecipe::new(window, budget, control)?;
+            &local_recipe
+        };
         let tokens = if owned {
-            structured_tokens::frame_tokens_owned(frame, events, &recipe, budget, control)?
+            structured_tokens::frame_tokens_owned(
+                frame,
+                events,
+                &recipe.tokens,
+                budget,
+                control,
+                matches!(table, CandidateTable::Deferred(_)),
+            )?
         } else {
             structured_tokens::frame_tokens_for_profile(
-                frame, events, &recipe, budget, control, config.wire_profile(),
+                frame,
+                events,
+                &recipe.tokens,
+                budget,
+                control,
+                config.wire_profile(),
             )?
         };
         let t = &tokens.value;
-        let layout: Value =
-            serde_json::from_slice(crate::structured_controls::CARD_INSTANCE_RECIPE).unwrap();
         let mut fields = BTreeMap::new();
         let count = t.require("interval_numerics")?.array()?.len();
         ensure(
@@ -234,13 +350,7 @@ impl ServingRow {
                 )?;
                 Some(vec![
                     count,
-                    layout[if name == "interval_categories" {
-                        "event_categories"
-                    } else {
-                        "event_numeric"
-                    }]
-                    .array()?
-                    .len(),
+                    recipe.event_widths[usize::from(name == "interval_categories")],
                 ])
             } else {
                 None
@@ -275,11 +385,7 @@ impl ServingRow {
                 vec![18, cats[0].array()?.len() - 2],
             ),
         );
-        let order = layout["card_numeric"]
-            .array()?
-            .iter()
-            .position(|v| v == "possession_position")
-            .ok_or_else(|| error("corrected possession order field absent"))?;
+        let order = recipe.order;
         fields.insert(
             "card_order".into(),
             Buffer::Float(
@@ -296,32 +402,24 @@ impl ServingRow {
             n > 0 && table.offsets.len() == n + 1,
             "empty or malformed generated table",
         )?;
-        let category = |field: &[String], vocab: &Value| -> Result<Vec<i64>> {
+        let category = |field: &[String], vocab: &HashMap<String, i64>| -> Result<Vec<i64>> {
             field
                 .iter()
                 .map(|s| {
                     vocab
-                        .array()?
-                        .iter()
-                        .position(|v| v.as_str() == Some(s))
-                        .map(|p| p as i64 + 2)
+                        .get(s)
+                        .copied()
                         .ok_or_else(|| error("unknown serving candidate category"))
                 })
                 .collect()
         };
         fields.insert(
             "kinds".into(),
-            Buffer::Long(
-                category(&table.kinds, &layout["candidate_categories"][0])?,
-                vec![n],
-            ),
+            Buffer::Long(category(&table.kinds, &recipe.categories[0])?, vec![n]),
         );
         fields.insert(
             "targets".into(),
-            Buffer::Long(
-                category(&table.targets, &layout["candidate_categories"][1])?,
-                vec![n],
-            ),
+            Buffer::Long(category(&table.targets, &recipe.categories[1])?, vec![n]),
         );
         fields.insert(
             "numerics".into(),

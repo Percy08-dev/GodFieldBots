@@ -3,7 +3,7 @@
 use super::{Result, ensure};
 use serde_json::{Value, json};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PythonRng {
     words: [u32; 624],
     index: usize,
@@ -89,6 +89,9 @@ impl PythonRng {
         let mut words: Vec<Value> = self.words.iter().map(|w| json!(w)).collect();
         words.push(json!(self.index));
         json!([3, words, self.gaussian])
+    }
+    pub(super) fn snapshot(&self) -> Self {
+        self.clone()
     }
     fn word(&mut self) -> u32 {
         if self.index >= 624 {

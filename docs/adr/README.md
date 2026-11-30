@@ -14,6 +14,8 @@
 
 ## 一覧
 
+[0096](0096-actor-journal-terminal-encoding.md) — 試合中に型付き記録を保持し、各試合の終端でJournalと候補列を符号化する。
+
 [0095](0095-native-rollout-metadata.md) — Native PPO の判断値を PT に集約し、復元用配列キーを位置から導出する。
 
 [0094](0094-neural-pt-persistence.md) — ニューラル保存を PT に統一し、Native 収集の耐久公開を簡素化する。

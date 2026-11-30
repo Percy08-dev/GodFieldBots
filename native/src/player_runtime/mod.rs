@@ -26,6 +26,15 @@ use rules::{Card, Incoming};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::{Arc, LazyLock};
+
+pub(super) struct PreparedActorInputs {
+    config: Arc<Config>,
+    costs: [Arc<search::Costs>; 2],
+    search: [Arc<search::SearchRecipe>; 2],
+    search_seeds: [u64; 2],
+    event_recipe: Arc<crate::structured_tokens::Recipe>,
+    serving: [Option<Arc<numeric::ServingRecipe>>; 2],
+}
 pub(crate) fn error(s: impl Into<String>) -> Error {
     Error::contract(s)
 }
@@ -256,14 +265,21 @@ pub enum VisibleEvent {
     Other,
 }
 #[derive(Clone, Debug)]
+enum InputBinding {
+    Persisted {
+        frame_hash: String,
+        hashes: Arc<Vec<[u8; 32]>>,
+    },
+    Deferred(history::FramePosition),
+}
+#[derive(Clone, Debug)]
 pub struct Input {
     pub actor: u8,
     pub episode: String,
     pub revision: u64,
-    pub frame_hash: String,
+    binding: InputBinding,
     pub interval_start: usize,
     pub boundary: usize,
-    pub hashes: Arc<Vec<[u8; 32]>>,
     pub turn: u64,
     pub choice: String,
     pub action_kinds: Vec<String>,
@@ -339,21 +355,30 @@ impl Input {
             frame,
             events,
             config,
-            Arc::new(hashes),
+            InputBinding::Persisted {
+                frame_hash: frame["frame_hash"].as_str().unwrap().into(),
+                hashes: Arc::new(hashes),
+            },
             Arc::new(typed_events),
         )
     }
-    pub(crate) fn prefix_hash(&self, index: usize) -> String {
-        crate::structured_journal::event_prefix_text(&self.hashes[index])
+    fn binding(&self) -> &InputBinding {
+        &self.binding
+    }
+    pub(super) fn persisted_frame_hash(&self) -> Option<&str> {
+        match &self.binding {
+            InputBinding::Persisted { frame_hash, .. } => Some(frame_hash),
+            InputBinding::Deferred(_) => None,
+        }
     }
     /// Rust-only live actor boundary. History has already validated each new
     /// event and incrementally bound this exact own frame/prefix. No public DTO
     /// or historical reader may call this in place of its untrusted validation.
-    pub(crate) fn from_owned_projection(
+    fn from_owned_projection(
         frame: &Value,
         events: &[Value],
         config: &Config,
-        hashes: Arc<Vec<[u8; 32]>>,
+        binding: InputBinding,
         typed_events: Arc<Vec<VisibleEvent>>,
     ) -> Result<Self> {
         let raw = &frame["payload"];
@@ -447,10 +472,9 @@ impl Input {
             actor,
             episode,
             revision: frame["revision"].as_u64().unwrap(),
-            frame_hash: frame["frame_hash"].as_str().unwrap().into(),
+            binding,
             interval_start: start,
             boundary,
-            hashes,
             turn: obs["turn"].as_u64().unwrap(),
             choice: obs["required_choice"].as_str().unwrap().into(),
             action_kinds: raw["typed_metadata"]

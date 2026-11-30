@@ -1,12 +1,14 @@
 //! Own-participant event bank and corrected-layout decision continuity.
-use super::{Config, Input, VisibleEvent, ensure, hash};
+use super::{Config, Input, VisibleEvent, ensure};
 use crate::{
-    budget::{Budget, Control},
+    budget::{Budget, BudgetVec, Control},
     error::Result,
     json::{Value, ValueExt},
     structured_journal::{self, card_instance::{self, WireProfile}},
+    structured_tokens::Recipe,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub struct History {
@@ -14,14 +16,188 @@ pub struct History {
     pub episode: String,
     pub events: Vec<Value>,
     pub cursor: Option<String>,
-    prefixes: Arc<Vec<[u8; 32]>>,
-    chain: [u8; 32],
+    binding: HistoryBinding,
     typed: Arc<Vec<VisibleEvent>>,
     last: usize,
     revision: Option<u64>,
     budget: Arc<Budget>,
     profile: WireProfile,
-    recipe: crate::structured_tokens::Recipe,
+    recipe: Arc<Recipe>,
+}
+
+enum HistoryBinding {
+    Persisted(Arc<Vec<[u8; 32]>>),
+    Deferred(Arc<()>),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct FramePosition {
+    owner: Arc<()>,
+    pub(super) revision: u64,
+    start: usize,
+    end: usize,
+}
+
+impl FramePosition {
+    pub(super) fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner)
+    }
+
+    pub(super) fn same_frame(&self, other: &Self) -> bool {
+        self.same_owner(other) && self.revision == other.revision
+    }
+}
+
+pub(super) struct DeferredFrame {
+    position: FramePosition,
+    frame: Value,
+}
+
+impl DeferredFrame {
+    pub(super) fn value(&self) -> &Value {
+        &self.frame
+    }
+
+    pub(super) fn position(&self) -> &FramePosition {
+        &self.position
+    }
+}
+
+pub(super) struct SealedFrame {
+    frame: DeferredFrame,
+    delta: Value,
+    encoded_events: Option<Vec<BudgetVec<u8>>>,
+}
+
+impl SealedFrame {
+    pub(super) fn into_values(self) -> (Value, Value) {
+        (self.frame.frame, self.delta)
+    }
+
+    pub(super) fn decision(&self) -> (&FramePosition, &str, &str) {
+        (
+            &self.frame.position,
+            self.frame.frame["frame_hash"].as_str().unwrap(),
+            self.frame.frame["boundary"]["prefix_hash"]
+                .as_str()
+                .unwrap(),
+        )
+    }
+
+    pub(super) fn take_encoded_events(&mut self) -> Option<Vec<BudgetVec<u8>>> {
+        self.encoded_events.take()
+    }
+}
+
+/// Only the terminal consumer advances this historical SHA-256 chain, once per seat.
+pub(super) struct DeferredHistorySeal<'a> {
+    source: &'a History,
+    owner: &'a Arc<()>,
+    chain: [u8; 32],
+    end: usize,
+    revision: Option<u64>,
+    budget: Arc<Budget>,
+    control: Control,
+}
+
+impl DeferredHistorySeal<'_> {
+    pub(super) fn prefix(&self) -> [u8; 32] {
+        self.chain
+    }
+
+    pub(super) fn seal_with_events(
+        &mut self,
+        mut deferred: DeferredFrame,
+        retain_canonical_events: bool,
+    ) -> Result<SealedFrame> {
+        let position = &deferred.position;
+        ensure(
+            Arc::ptr_eq(self.owner, &position.owner)
+                && position.start == self.end
+                && self
+                    .revision
+                    .is_none_or(|revision| revision < position.revision),
+            "deferred history terminal frontier mismatch",
+        )?;
+        let previous = structured_journal::event_prefix_text(&self.chain);
+        let events = self
+            .source
+            .events
+            .get(position.start..position.end)
+            .ok_or_else(|| super::error("deferred history terminal range exceeds bank"))?;
+        let mut encoded_events = retain_canonical_events.then(|| Vec::with_capacity(events.len()));
+        for event in events {
+            if let Some(encoded_events) = &mut encoded_events {
+                let bytes = crate::json::canonical(event, &self.budget, &self.control)?;
+                let mut hash = Sha256::new();
+                hash.update(self.chain);
+                hash.update(&*bytes);
+                self.chain = hash.finalize().into();
+                encoded_events.push(bytes);
+            } else {
+                self.chain = structured_journal::event_prefix_next(
+                    &self.chain,
+                    event,
+                    &self.budget,
+                    &self.control,
+                )?;
+            }
+        }
+        let mut delta = event_delta(
+            self.source.actor,
+            &self.source.episode,
+            position.start,
+            events.to_vec(),
+        );
+        bind_frame(
+            &mut deferred.frame,
+            &mut delta,
+            previous,
+            &self.chain,
+            self.source.profile,
+            &self.budget,
+            &self.control,
+        )?;
+        self.end = position.end;
+        self.revision = Some(position.revision);
+        Ok(SealedFrame {
+            frame: deferred,
+            delta,
+            encoded_events,
+        })
+    }
+}
+
+fn event_delta(actor: u8, episode: &str, start: usize, events: Vec<Value>) -> Value {
+    let mut delta = json!({"actor":actor,"episode":episode,"start":start});
+    delta["events"] = Value::Array(events);
+    delta
+}
+
+fn bind_frame(
+    frame: &mut Value,
+    delta: &mut Value,
+    previous: String,
+    chain: &[u8; 32],
+    profile: WireProfile,
+    budget: &Arc<Budget>,
+    control: &Control,
+) -> Result<()> {
+    frame["boundary"]["prefix_hash"] = json!(structured_journal::event_prefix_text(chain));
+    frame["interval_start_hash"] = json!(previous);
+    delta["previous_hash"] = json!(previous);
+    let contract = profile.frame_contract();
+    for key in ["input_recipe", "policy_input_version"] {
+        frame[key] = contract[key].clone();
+    }
+    frame["action_contract"] = contract.clone();
+    let digest = crate::structured_controls::digest(frame, budget, control)?;
+    let fields = frame.as_object_mut().unwrap();
+    for key in ["input_recipe", "policy_input_version", "action_contract"] {
+        fields.remove(key);
+    }
+    fields.insert("frame_hash".into(), json!(digest));
+    Ok(())
 }
 impl History {
     pub fn new(actor: u8, episode: String) -> Result<Self> {
@@ -38,21 +214,80 @@ impl History {
             &budget,
             &c,
         )?;
-        let recipe = crate::structured_tokens::Recipe::corrected(16, &budget, &c)?;
-        Ok(Self {
+        let recipe = Arc::new(Recipe::corrected(16, &budget, &c)?);
+        Ok(Self::with_binding(
+            actor,
+            episode,
+            profile,
+            recipe,
+            budget,
+            HistoryBinding::Persisted(Arc::new(vec![initial])),
+        ))
+    }
+
+    pub(super) fn new_deferred(
+        actor: u8,
+        episode: String,
+        profile: WireProfile,
+        recipe: Arc<Recipe>,
+    ) -> Self {
+        Self::with_binding(
+            actor,
+            episode,
+            profile,
+            recipe,
+            Budget::new(12usize << 30),
+            HistoryBinding::Deferred(Arc::new(())),
+        )
+    }
+
+    pub(super) fn terminal_sealer(
+        &self,
+        budget: &Arc<Budget>,
+        control: &Control,
+    ) -> Result<DeferredHistorySeal<'_>> {
+        let HistoryBinding::Deferred(owner) = &self.binding else {
+            return Err(super::error("deferred history binding required"));
+        };
+        let chain = structured_journal::event_prefix_initial(
+            self.actor as i128,
+            &json!(self.episode),
+            Some(self.profile.frame_contract()),
+            budget,
+            control,
+        )?;
+        Ok(DeferredHistorySeal {
+            source: self,
+            owner,
+            chain,
+            end: 0,
+            revision: None,
+            budget: budget.clone(),
+            control: control.clone(),
+        })
+    }
+
+    fn with_binding(
+        actor: u8,
+        episode: String,
+        profile: WireProfile,
+        recipe: Arc<Recipe>,
+        budget: Arc<Budget>,
+        binding: HistoryBinding,
+    ) -> Self {
+        Self {
             actor,
             episode,
             events: vec![],
             cursor: None,
-            prefixes: Arc::new(vec![initial]),
-            chain: initial,
+            binding,
             typed: Arc::new(vec![]),
             last: 0,
             revision: None,
             budget,
             profile,
             recipe,
-        })
+        }
     }
     pub(super) fn event_recipe(&self) -> &crate::structured_tokens::Recipe {
         &self.recipe
@@ -74,16 +309,46 @@ impl History {
             "model interval event capacity exceeded",
         )?;
         let c = Control::new(f64::MAX)?;
+        let deferred = matches!(self.binding, HistoryBinding::Deferred(_));
         for e in &events {
-            card_instance::event_for_profile(e, &self.recipe, &self.budget, &c, self.profile, Some(self.actor as i128))?;
+            if deferred {
+                card_instance::owned_event_for_profile(
+                    e,
+                    &self.recipe,
+                    &c,
+                    self.profile,
+                    Some(self.actor as i128),
+                )?;
+            } else {
+                card_instance::event_for_profile(
+                    e,
+                    &self.recipe,
+                    &self.budget,
+                    &c,
+                    self.profile,
+                    Some(self.actor as i128),
+                )?;
+            }
         }
-        let prefixes = Arc::get_mut(&mut self.prefixes)
-            .ok_or_else(|| super::error("own prefix still borrowed by a live decision"))?;
+        let mut prefixes = match &mut self.binding {
+            HistoryBinding::Persisted(prefixes) => Some(
+                Arc::get_mut(prefixes)
+                    .ok_or_else(|| super::error("own prefix still borrowed by a live decision"))?,
+            ),
+            HistoryBinding::Deferred(_) => None,
+        };
         let typed = Arc::get_mut(&mut self.typed)
             .ok_or_else(|| super::error("own typed events still borrowed by a live decision"))?;
         for e in events {
-            self.chain = structured_journal::event_prefix_next(&self.chain, &e, &self.budget, &c)?;
-            prefixes.push(self.chain);
+            if let Some(prefixes) = &mut prefixes {
+                let chain = structured_journal::event_prefix_next(
+                    prefixes.last().unwrap(),
+                    &e,
+                    &self.budget,
+                    &c,
+                )?;
+                prefixes.push(chain);
+            }
             typed.push(match e["type"].as_str().unwrap() {
                 "turn_started" => VisibleEvent::Turn(e["turn"].as_u64().unwrap()),
                 "damage_applied" => VisibleEvent::Damage {
@@ -99,20 +364,97 @@ impl History {
     }
     pub fn input(&self, frame: &Value, config: &Config) -> Result<Input> {
         ensure(self.profile == config.wire_profile(), "history policy profile mismatch")?;
+        let HistoryBinding::Persisted(prefixes) = &self.binding else {
+            return Err(super::error("persisted history binding required"));
+        };
         Input::from_owned_projection(
             frame,
             &self.events,
             config,
-            self.prefixes.clone(),
+            super::InputBinding::Persisted {
+                frame_hash: frame["frame_hash"].as_str().unwrap().into(),
+                hashes: prefixes.clone(),
+            },
+            self.typed.clone(),
+        )
+    }
+    pub(super) fn deferred_input(&self, frame: &DeferredFrame, config: &Config) -> Result<Input> {
+        let HistoryBinding::Deferred(owner) = &self.binding else {
+            return Err(super::error("deferred history binding required"));
+        };
+        ensure(
+            self.profile == config.wire_profile()
+                && Arc::ptr_eq(owner, &frame.position.owner)
+                && self.revision == Some(frame.position.revision)
+                && self.events.len() == frame.position.end,
+            "deferred input history binding mismatch",
+        )?;
+        Input::from_owned_projection(
+            frame.value(),
+            &self.events,
+            config,
+            super::InputBinding::Deferred(frame.position.clone()),
             self.typed.clone(),
         )
     }
     pub fn frame(
         &mut self,
         observation: Value,
-        mut options: Value,
+        options: Value,
         definitions: &Value,
     ) -> Result<(Value, Value)> {
+        let HistoryBinding::Persisted(prefixes) = &self.binding else {
+            return Err(super::error("persisted history binding required"));
+        };
+        let chain = *prefixes.last().unwrap();
+        let start = self.last;
+        let previous = structured_journal::event_prefix_text(&prefixes[start]);
+        let mut frame = self.project_frame(observation, options, definitions)?;
+        let mut delta = event_delta(
+            self.actor,
+            &self.episode,
+            start,
+            self.events[start..].to_vec(),
+        );
+        bind_frame(
+            &mut frame,
+            &mut delta,
+            previous,
+            &chain,
+            self.profile,
+            &self.budget,
+            &Control::new(f64::MAX)?,
+        )?;
+        Ok((frame, delta))
+    }
+
+    pub(super) fn deferred_frame(
+        &mut self,
+        observation: Value,
+        options: Value,
+        definitions: &Value,
+    ) -> Result<DeferredFrame> {
+        let HistoryBinding::Deferred(owner) = &self.binding else {
+            return Err(super::error("deferred history binding required"));
+        };
+        let owner = owner.clone();
+        let start = self.last;
+        let frame = self.project_frame(observation, options, definitions)?;
+        let position = FramePosition {
+            owner,
+            revision: self.revision.unwrap(),
+            start,
+            end: self.last,
+        };
+        Ok(DeferredFrame { position, frame })
+    }
+
+    fn project_frame(
+        &mut self,
+        observation: Value,
+        mut options: Value,
+        definitions: &Value,
+    ) -> Result<Value> {
         let c = Control::new(f64::MAX)?;
         // Http::observe already validated this exact participant observation.
         ensure(
@@ -146,22 +488,22 @@ impl History {
                     && (card["kind"] == "miracle") == (definition["kind"] == "miracles"),
                 "perceived kind/class mismatch",
             )?;
-            catalog.insert(id.into(), definition.clone());
+            catalog
+                .entry(id.to_owned())
+                .or_insert_with(|| definition.clone());
         }
-        let boundary = json!({"end":self.events.len(),"prefix_hash":structured_journal::event_prefix_text(self.prefixes.last().unwrap())});
-        let delta = json!({"actor":self.actor,"episode":self.episode,"start":self.last,"previous_hash":structured_journal::event_prefix_text(&self.prefixes[self.last]),"events":self.events[self.last..]});
-        let mut frame = json!({"actor":self.actor,"episode":self.episode,"revision":revision,"interval_start":self.last,"interval_start_hash":structured_journal::event_prefix_text(&self.prefixes[self.last]),"boundary":boundary,"payload":{"typed_metadata":observation["typed_action_schema"],"observation":observation,"catalog":catalog,"action_options":options,"history_end":self.cursor}});
-        let mut binding = frame.clone();
-        let contract = self.profile.frame_contract();
-        for key in ["input_recipe", "policy_input_version"] {
-            binding[key] = contract[key].clone();
-        }
-        binding["action_contract"] = contract.clone();
-        frame["frame_hash"] = json!(hash(&binding)?);
+        let boundary = json!({"end":self.events.len()});
+        let mut payload =
+            json!({"typed_metadata":observation["typed_action_schema"], "history_end":self.cursor});
+        payload["observation"] = observation;
+        payload["catalog"] = Value::Object(catalog);
+        payload["action_options"] = options;
+        let mut frame = json!({"actor":self.actor,"episode":self.episode,"revision":revision,"interval_start":self.last,"boundary":boundary});
+        frame["payload"] = payload;
         // Frame is generated here from validated HTTP and pinned own definitions.
         self.last = self.events.len();
         self.revision = Some(revision);
-        Ok((frame, delta))
+        Ok(frame)
     }
 }
 
@@ -169,9 +511,278 @@ impl History {
 mod tests {
     use super::*;
 
+    fn prefixes(history: &History) -> &Arc<Vec<[u8; 32]>> {
+        let HistoryBinding::Persisted(prefixes) = &history.binding else {
+            panic!("expected persisted test history");
+        };
+        prefixes
+    }
+
+    fn input_hashes(input: &Input) -> &Arc<Vec<[u8; 32]>> {
+        let super::super::InputBinding::Persisted { hashes, .. } = input.binding() else {
+            panic!("expected persisted test input");
+        };
+        hashes
+    }
+
+    #[test]
+    fn deferred_owner_restores_saved_frames_and_fixed_clock_search() {
+        use super::super::{
+            baselines::RefreshState,
+            game::storage::Mailbox,
+            numeric::{ServingRecipe, ServingRow},
+            rng::PythonRng,
+            search::{self, Costs, SearchRecipe, Table},
+            training::Trajectory,
+        };
+        let fixture: Value = serde_json::from_slice(include_bytes!(
+            "../../../tests/fixtures/rust_player_v5/originals.json"
+        ))
+        .unwrap();
+        let budget = Budget::new(256 << 20);
+        let control = Control::new(f64::MAX).unwrap();
+        let events = Arc::new(Recipe::corrected(16, &budget, &control).unwrap());
+        let serving = ServingRecipe::new(128, &budget, &control).unwrap();
+        for index in [3, 6, 8] {
+            // Empty, large, and multi-turn Refresh.
+            let episode = &fixture["episodes"][index];
+            let first = &episode["decisions"][0]["frame"];
+            let actor = first["actor"].as_u64().unwrap() as u8;
+            let name = first["episode"].as_str().unwrap();
+            let config = Config::parse(&episode["actions"], &episode["rules"]).unwrap();
+            let costs = Costs::parse(&episode["numeric_costs"]).unwrap();
+            let recipe = SearchRecipe::new(&config, &episode["rules"], &costs).unwrap();
+            let mut history =
+                History::new_deferred(actor, name.into(), config.wire_profile(), events.clone());
+            let mut live_refresh = RefreshState::default();
+            let mut reference_refresh = RefreshState::default();
+            let mailbox = Mailbox::new(64 * 1024 * 1024, 1).unwrap();
+            let mut trajectory = Trajectory::new(mailbox.account().account);
+            let mut captured = vec![];
+            for (decision_index, decision) in
+                episode["decisions"].as_array().unwrap().iter().enumerate()
+            {
+                let frame = &decision["frame"];
+                let payload = &frame["payload"];
+                history
+                    .append(
+                        decision["delta"]["events"].as_array().unwrap().clone(),
+                        payload["history_end"].as_str().map(str::to_owned),
+                        262144,
+                        65536,
+                    )
+                    .unwrap();
+                let mut options = payload["action_options"].clone();
+                options.as_object_mut().unwrap().remove("viewer_player_id");
+                let owned = history
+                    .deferred_frame(payload["observation"].clone(), options, &payload["catalog"])
+                    .unwrap();
+                assert!(owned.value().get("frame_hash").is_none());
+                assert!(owned.value()["boundary"].get("prefix_hash").is_none());
+                let input = history.deferred_input(&owned, &config).unwrap();
+                let persisted =
+                    Input::parse(frame, &json!(history.events), &config, &budget, &control)
+                        .unwrap();
+                let clock_values = json!(
+                    decision["clock_trace"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|tick| &tick["seconds"])
+                        .collect::<Vec<_>>()
+                );
+                let mut clock = search::Clock::parse(&clock_values).unwrap();
+                let mut rng = PythonRng::from_state(&decision["search_rng_before"]).unwrap();
+                let generated = search::generate_deferred(
+                    &input, &config, &costs, &recipe, &mut rng, &mut clock,
+                )
+                .unwrap();
+                assert!(
+                    generated
+                        .check_selection(&owned, generated.rows().kinds.len())
+                        .is_err()
+                );
+                let expected_table: Table =
+                    serde_json::from_value(decision["generated"]["table"].clone()).unwrap();
+                expected_table.validate(&persisted, &config).unwrap();
+
+                let before = live_refresh.snapshot();
+                let expected_before = json!(reference_refresh);
+                let selected = live_refresh
+                    .select_owned(&input, &config, (&generated).into(), 12)
+                    .unwrap();
+                assert_eq!(
+                    selected,
+                    reference_refresh
+                        .select(&persisted, &config, &expected_table, 12)
+                        .unwrap()
+                );
+                assert_eq!(
+                    selected,
+                    live_refresh
+                        .select_owned(&input, &config, (&generated).into(), 12)
+                        .unwrap()
+                );
+                generated.check_selection(&owned, selected).unwrap();
+
+                if index == 8 && decision_index == 0 {
+                    assert_ne!(expected_table.kinds[selected], "pray");
+                    let mut malformed = input.clone();
+                    malformed.action_kinds.retain(|kind| kind != "pray");
+                    let mut scratch_clock = search::Clock::parse(&clock_values).unwrap();
+                    let mut scratch_rng =
+                        PythonRng::from_state(&decision["search_rng_before"]).unwrap();
+                    assert!(
+                        search::generate_deferred(
+                            &malformed,
+                            &config,
+                            &costs,
+                            &recipe,
+                            &mut scratch_rng,
+                            &mut scratch_clock
+                        )
+                        .is_err()
+                    );
+
+                    let mut other_owner = History::new_deferred(
+                        actor,
+                        name.into(),
+                        config.wire_profile(),
+                        events.clone(),
+                    );
+                    other_owner
+                        .append(history.events.clone(), None, 128, 128)
+                        .unwrap();
+                    let mut options = payload["action_options"].clone();
+                    options.as_object_mut().unwrap().remove("viewer_player_id");
+                    let other = other_owner
+                        .deferred_frame(
+                            payload["observation"].clone(),
+                            options,
+                            &payload["catalog"],
+                        )
+                        .unwrap();
+                    assert!(history.deferred_input(&other, &config).is_err());
+                    assert!(generated.check_selection(&other, selected).is_err());
+                }
+
+                trajectory.reserve_next().unwrap();
+                let (live_serving, row) = ServingRow::build_deferred(
+                    &owned,
+                    &history.events,
+                    &input,
+                    &config,
+                    &generated,
+                    &serving,
+                    18,
+                    &budget,
+                    &control,
+                    Some(trajectory.account()),
+                )
+                .unwrap();
+                let reference_serving = ServingRow::build(
+                    frame,
+                    &history.events,
+                    &persisted,
+                    &config,
+                    &expected_table,
+                    128,
+                    18,
+                    &budget,
+                    &control,
+                )
+                .unwrap();
+                assert_buffers(&live_serving, &reference_serving);
+
+                trajectory.accept(row.unwrap(), decision_index as u64, selected, 0., 0.);
+                assert_eq!(
+                    clock.calls(),
+                    decision["clock_trace"].as_array().unwrap().len()
+                );
+                captured.push((
+                    owned,
+                    generated,
+                    before,
+                    live_refresh.snapshot(),
+                    expected_before,
+                    json!(reference_refresh),
+                    decision,
+                ));
+            }
+            let marker = json!({"type":"safe", "player":actor});
+            history
+                .append(vec![marker.clone()], None, 262144, 65536)
+                .unwrap();
+            let mut sealer = history.terminal_sealer(&budget, &control).unwrap();
+            let mut previous = None;
+            for (
+                decision_index,
+                (owned, generated, before, after, expected_before, expected_after, decision),
+            ) in captured.into_iter().enumerate()
+            {
+                assert_eq!(before.value(previous.as_ref()).unwrap(), expected_before);
+                let mut sealed_frame = sealer.seal_with_events(owned, true).unwrap();
+                let encoded = sealed_frame.take_encoded_events().unwrap();
+                for (bytes, event) in encoded
+                    .iter()
+                    .zip(decision["delta"]["events"].as_array().unwrap())
+                {
+                    assert_eq!(
+                        &**bytes,
+                        &*crate::json::canonical(event, &budget, &control).unwrap()
+                    );
+                }
+                let (sealed, resolved) = generated.seal(&sealed_frame).unwrap();
+                let (sealed_frame, delta) = sealed_frame.into_values();
+                assert_eq!(sealed_frame, decision["frame"]);
+                assert_eq!(delta, decision["delta"]);
+                assert_eq!(sealed.value(), decision["generated"]);
+                assert_eq!(after.value(Some(&resolved)).unwrap(), expected_after);
+                if let Some(previous) = &previous {
+                    assert!(
+                        trajectory
+                            .bind_row(decision_index as u64, previous)
+                            .is_err()
+                    );
+                }
+                trajectory
+                    .bind_row(decision_index as u64, &resolved)
+                    .unwrap();
+                previous = Some(resolved);
+            }
+            // A frame can fail admission after capture of more HTTP events. The
+            // original Bank still owns this tail while the Journal prefix excludes it.
+            assert_eq!(history.events.last(), Some(&marker));
+            assert_eq!(sealer.end + 1, history.events.len());
+        }
+    }
+
     fn defense_v3_fixture() -> Value {
         serde_json::from_slice(include_bytes!("../../tests/fixtures/defense_v3_live_own_view.json"))
             .unwrap()
+    }
+
+    #[test]
+    fn owned_event_validation_needs_no_copy_and_keeps_closed_schema() {
+        let control = Control::new(f64::MAX).unwrap();
+        let recipe = Recipe::corrected(16, &Budget::new(8 << 20), &control).unwrap();
+        let check = |event: &Value| {
+            card_instance::owned_event_for_profile(
+                event,
+                &recipe,
+                &control,
+                WireProfile::DefenseV3,
+                Some(1),
+            )
+        };
+        let valid = json!({"type":"damage_applied", "player":1, "amount":3, "remaining_hp":12});
+        check(&valid).unwrap();
+        let mut bad = valid;
+        bad["hidden"] = json!("not admitted");
+        assert!(check(&bad).is_err());
+        bad.as_object_mut().unwrap().remove("hidden");
+        bad["amount"] = json!(i64::MAX);
+        assert!(check(&bad).is_err());
     }
 
     #[test]
@@ -427,7 +1038,7 @@ mod tests {
                 let config = Config::parse(&episode["actions"], &episode["rules"]).unwrap();
                 let control = Control::new(f64::MAX).unwrap();
                 let trusted = history.input(&actual, &config).unwrap();
-                assert!(Arc::ptr_eq(&trusted.hashes, &history.prefixes));
+                assert!(Arc::ptr_eq(input_hashes(&trusted), prefixes(&history)));
                 assert!(Arc::ptr_eq(&trusted.events, &history.typed));
                 let checked = Input::parse(
                     &actual,
@@ -437,7 +1048,7 @@ mod tests {
                     &control,
                 )
                 .unwrap();
-                assert_eq!(trusted.hashes, checked.hashes);
+                assert_eq!(input_hashes(&trusted), input_hashes(&checked));
                 let costs = super::super::search::Costs::parse(&episode["numeric_costs"]).unwrap();
                 let make = |input: &Input| {
                     let mut rng =
@@ -490,7 +1101,7 @@ mod tests {
                 assert_buffers(&a, &b);
                 drop(trusted);
                 drop(checked);
-                assert_eq!(Arc::strong_count(&history.prefixes), 1);
+                assert_eq!(Arc::strong_count(prefixes(&history)), 1);
                 assert_eq!(Arc::strong_count(&history.typed), 1);
             }
         }
@@ -529,13 +1140,13 @@ mod tests {
         let frame = &e["decisions"][0]["frame"];
         let config = Config::parse(&e["actions"], &e["rules"]).unwrap();
         let mut history = History::new(1, frame["episode"].as_str().unwrap().into()).unwrap();
-        let before = history.prefixes.clone();
+        let before = prefixes(&history).clone();
         assert!(
             history
                 .append(vec![json!({"type":"private_unknown"})], None, 128, 8)
                 .is_err()
         );
-        assert!(history.events.is_empty() && Arc::ptr_eq(&before, &history.prefixes));
+        assert!(history.events.is_empty() && Arc::ptr_eq(&before, prefixes(&history)));
         drop(before);
         let input = history.input(frame, &config).unwrap();
         assert!(history.append(vec![], None, 128, 8).is_err());
@@ -553,7 +1164,7 @@ mod tests {
         })();
         assert!(failed.is_err());
         history.append(vec![], None, 128, 8).unwrap();
-        assert_eq!(Arc::strong_count(&history.prefixes), 1);
+        assert_eq!(Arc::strong_count(prefixes(&history)), 1);
         assert_eq!(Arc::strong_count(&history.typed), 1);
     }
     #[test]
@@ -583,7 +1194,7 @@ mod tests {
             let at = Instant::now();
             for _ in 0..100 {
                 let input = history.input(&frame, &config).unwrap();
-                assert!(Arc::ptr_eq(&input.hashes, &history.prefixes));
+                assert!(Arc::ptr_eq(input_hashes(&input), prefixes(&history)));
                 std::hint::black_box(input);
             }
             let typed = at.elapsed();

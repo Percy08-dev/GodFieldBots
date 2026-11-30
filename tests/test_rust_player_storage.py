@@ -149,6 +149,32 @@ def test_native_pack_index_is_inserted_without_decompression(tmp_path, monkeypat
         runtime.join()
 
 
+def test_native_pack_candidate_custody_cannot_be_constructed_from_python():
+    import gf_native
+
+    from gf_simulator_client.rust_player import RustPlayerRuntime
+    from tests.test_rust_player_runtime import runtime_config
+
+    name = "e1/player-1-decision-0000000000.columns"
+    with pytest.raises(TypeError):
+        gf_native._RolloutCandidateMember()
+
+    runtime = RustPlayerRuntime(runtime_config())
+    writer = runtime._native._rollout_writer(8 * MIB)
+    try:
+        deadline = time.monotonic() + 10
+        with pytest.raises(TypeError):
+            writer.pack([], MIB, deadline, candidates=[(name, b"external")])
+
+        external = (PackMember("candidates", name, b"external"),)
+        pack = writer.pack([("candidates", name, b"external")], MIB, deadline)
+        assert unpack_raw(pack.sqlite_parts()[0]) == unpack_raw(encode_pack(external))
+    finally:
+        writer.finish()
+        runtime.cancel("pack custody test complete")
+        runtime.join()
+
+
 def test_database_transitional_readonly_survives_failed_original_close(tmp_path, monkeypatch):
     from gf_training import group_pack_worker as module
 

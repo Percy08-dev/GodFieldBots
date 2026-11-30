@@ -1,5 +1,6 @@
 //! A common actor on either Tokio W threads or deterministic fixed W runtimes.
 use super::{
+    Config, PreparedActorInputs,
     batch::{Dispatcher, PlayerInferenceDispatcher},
     ensure, error,
     game::{
@@ -7,11 +8,15 @@ use super::{
         storage::{Mailbox, RecordingAccount, StorageBundle, rollout::ActorJournal},
     },
     http,
+    numeric::ServingRecipe,
     requests::wait_duration,
+    rng::search_seed,
+    search::{Costs, SearchRecipe},
 };
 use crate::{
-    budget::monotonic,
+    budget::{Budget, Control, monotonic},
     error::{Error, Result},
+    structured_tokens::Recipe,
 };
 use pyo3::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -202,6 +207,82 @@ fn attach_shared_catalog(games: &mut [GameSpec]) -> bool {
     true
 }
 
+fn prepare_actor_inputs(games: &mut [GameSpec]) -> Result<()> {
+    let budget = Budget::new(12usize << 30);
+    let control = Control::new(f64::MAX)?;
+    let event_recipe = Arc::new(Recipe::corrected(16, &budget, &control)?);
+    let mut configs = Vec::new();
+    let mut searches = Vec::new();
+    let mut serving_recipes = HashMap::<usize, Arc<ServingRecipe>>::new();
+    let mut seeds = HashMap::new();
+    for game in games {
+        let config_id = if let Some(index) = configs
+            .iter()
+            .position(|(actions, rules, _)| *actions == game.actions && *rules == game.rules)
+        {
+            index
+        } else {
+            let config = Arc::new(Config::parse(&game.actions, &game.rules)?);
+            configs.push((game.actions.clone(), game.rules.clone(), config));
+            configs.len() - 1
+        };
+        let config = configs[config_id].2.clone();
+        let mut prepare_seat = |seat: usize| -> Result<_> {
+            let policy = &game.policies[seat];
+            let raw_costs = policy.numeric_costs.as_ref().unwrap_or(&game.numeric_costs);
+            let (costs, recipe) = if let Some((_, _, costs, recipe)) = searches
+                .iter()
+                .find(|(owner, raw, _, _)| *owner == config_id && *raw == *raw_costs)
+            {
+                (Arc::clone(costs), Arc::clone(recipe))
+            } else {
+                let costs = Arc::new(Costs::parse(raw_costs)?);
+                let recipe = SearchRecipe::new(&config, &game.rules, &costs)?;
+                searches.push((config_id, raw_costs.clone(), costs.clone(), recipe.clone()));
+                (costs, recipe)
+            };
+            let seed = match seeds.entry(policy.seed) {
+                std::collections::hash_map::Entry::Occupied(value) => *value.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    *entry.insert(search_seed(policy.seed)?)
+                }
+            };
+            let serving = policy
+                .limits
+                .as_ref()
+                .filter(|_| matches!(policy.kind.as_str(), "mlp" | "gru" | "transformer"))
+                .map(|limits| -> Result<_> {
+                    match serving_recipes.entry(limits.aggregate_window) {
+                        std::collections::hash_map::Entry::Occupied(value) => {
+                            Ok(Arc::clone(value.get()))
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let recipe = Arc::new(ServingRecipe::new(
+                                limits.aggregate_window,
+                                &budget,
+                                &control,
+                            )?);
+                            Ok(Arc::clone(entry.insert(recipe)))
+                        }
+                    }
+                })
+                .transpose()?;
+            Ok((costs, recipe, seed, serving))
+        };
+        let (cost_a, search_a, seed_a, serving_a) = prepare_seat(0)?;
+        let (cost_b, search_b, seed_b, serving_b) = prepare_seat(1)?;
+        game.prepared = Some(Arc::new(PreparedActorInputs {
+            config,
+            costs: [cost_a, cost_b],
+            search: [search_a, search_b],
+            search_seeds: [seed_a, seed_b],
+            event_recipe: event_recipe.clone(),
+            serving: [serving_a, serving_b],
+        }));
+    }
+    Ok(())
+}
+
 impl PlayerRuntime {
     fn submit_inner(&self, mut games: Vec<GameSpec>) -> Result<()> {
         // Validate the entire accepted wave before any native game admission.
@@ -244,7 +325,23 @@ impl PlayerRuntime {
             incoming.iter().all(|k| !life.episodes.contains(k)),
             "planned episode already submitted",
         )?;
-        let mut journals = self.storage.claim_actor_journals(&games)?.map(Vec::into_iter);
+        let actor_journal = self.storage.actor_rollout_active();
+        let shared_catalog = !credentials.is_empty() && attach_shared_catalog(&mut games);
+        if actor_journal {
+            ensure(
+                shared_catalog,
+                "actor Journal cohort requires one verified shared catalog",
+            )?;
+            prepare_actor_inputs(&mut games)?;
+        }
+        let mut journals = self
+            .storage
+            .claim_actor_journals(&games)?
+            .map(Vec::into_iter);
+        ensure(
+            journals.is_some() == actor_journal,
+            "actor Journal ownership changed during submission",
+        )?;
         if !life.started {
             if let Err(e) = self.launch(&mut life) {
                 self.cancel.cancel();
@@ -254,9 +351,7 @@ impl PlayerRuntime {
             }
             life.started = true;
         }
-        if (credentials.is_empty() || !attach_shared_catalog(&mut games))
-            && self.storage.native_rollout_active()
-        {
+        if !shared_catalog && self.storage.native_rollout_active() {
             attach_pair_catalogs(&mut games);
         }
         for game in games {

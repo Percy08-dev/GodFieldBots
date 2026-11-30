@@ -10,7 +10,7 @@ use super::{
     },
     numeric::{Buffer, ServingRow},
     requests::wait_duration,
-    search::Table,
+    search::{CandidateTable, SealedDecision, TablePosition},
 };
 use crate::{
     error::{Error, Result},
@@ -192,15 +192,43 @@ pub(super) struct RowOperands {
     event_widths: [usize; 3],
     card_order_index: usize,
     count: usize,
-    frame_hash: [u8; 64],
-    table_hash: [u8; 64],
+    identity: RowIdentity,
     revision: u64,
     lease: Reservation,
 }
+
+enum RowIdentity {
+    Sealed {
+        frame_hash: [u8; 64],
+        table_hash: [u8; 64],
+    },
+    Deferred(TablePosition),
+}
+
+impl RowIdentity {
+    fn sealed(frame_hash: &str, table_hash: &str) -> Result<Self> {
+        Ok(Self::Sealed {
+            frame_hash: frame_hash
+                .as_bytes()
+                .try_into()
+                .map_err(|_| error("PPO frame digest width"))?,
+            table_hash: table_hash
+                .as_bytes()
+                .try_into()
+                .map_err(|_| error("PPO table digest width"))?,
+        })
+    }
+
+    fn matches(&self, expected_frame: &str, expected_table: &str) -> bool {
+        matches!(self, Self::Sealed { frame_hash, table_hash }
+            if frame_hash == expected_frame.as_bytes() && table_hash == expected_table.as_bytes())
+    }
+}
+
 impl RowOperands {
     pub(super) fn build(
         tokens: &Value,
-        table: &Table,
+        table: CandidateTable<'_>,
         serving: &ServingRow,
         card_order_index: usize,
         account: &Arc<Account>,
@@ -247,6 +275,12 @@ impl RowOperands {
             &[table.slots.len()],
             table.slots.iter().map(|&v| v as i64),
         )?);
+        let identity = match table {
+            CandidateTable::Persisted(table) => {
+                RowIdentity::sealed(&table.frame_hash, &table.table_hash)?
+            }
+            CandidateTable::Deferred(table) => RowIdentity::Deferred(table.position().clone()),
+        };
         Ok(Self {
             frame,
             candidates,
@@ -254,16 +288,7 @@ impl RowOperands {
             event_widths: std::array::from_fn(|i| frame_dims[EVENT_START + i][1]),
             card_order_index,
             count: n,
-            frame_hash: table
-                .frame_hash
-                .as_bytes()
-                .try_into()
-                .map_err(|_| error("PPO frame digest width"))?,
-            table_hash: table
-                .table_hash
-                .as_bytes()
-                .try_into()
-                .map_err(|_| error("PPO table digest width"))?,
+            identity,
             revision: serving.revision,
             lease,
         })
@@ -312,6 +337,22 @@ impl Trajectory {
         self.old_logprob.data.push(logprob as f32);
         self.old_value.data.push(value as f32);
     }
+
+    pub(super) fn bind_row(&mut self, decision: u64, sealed: &SealedDecision) -> Result<()> {
+        let row = self
+            .rows
+            .data
+            .get_mut(decision as usize)
+            .ok_or_else(|| error("missing accepted deferred PPO row"))?;
+        ensure(
+            matches!(&row.identity, RowIdentity::Deferred(position) if position.same_table(&sealed.position))
+                && row.revision == sealed.position.frame.revision,
+            "deferred PPO decision/table binding mismatch",
+        )?;
+        row.identity = RowIdentity::sealed(&sealed.frame_hash, &sealed.table_hash)?;
+        Ok(())
+    }
+
     pub(super) fn finish(
         self,
         spec: &GameSpec,
@@ -319,6 +360,13 @@ impl Trajectory {
         outcome: &Value,
     ) -> Result<Arc<Episode>> {
         wait_duration(spec.deadline)?;
+        ensure(
+            self.rows
+                .data
+                .iter()
+                .all(|row| matches!(row.identity, RowIdentity::Sealed { .. })),
+            "native learner trajectory has an unbound deferred row",
+        )?;
         let viewer = spec.learner_viewer.expect("explicit learner trajectory");
         let policy = &spec.policies[usize::from(viewer - 1)];
         let checkpoint = policy.checkpoint.as_ref().expect("learner MLP checkpoint");
@@ -448,8 +496,7 @@ impl Episode {
             .ok_or_else(|| error("native learner/Journal decision missing"))?;
         ensure(
             row.revision == revision
-                && row.frame_hash == frame_hash.as_bytes()
-                && row.table_hash == table_hash.as_bytes()
+                && row.identity.matches(frame_hash, table_hash)
                 && row.count == candidates
                 && self.selected[decision] == selected
                 && f64::from(self.old_logprob[decision]).to_bits() == old_logprob.to_bits()

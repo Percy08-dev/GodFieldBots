@@ -1,13 +1,20 @@
 //! Borrowed, closed native capture facts; no legacy journal/Source authority.
 use super::{GameReport, Participant, PolicySpec};
 use crate::{
+    budget::{Budget, BudgetVec, Control},
     json::Value,
     player_runtime::{
+        baselines::RefreshSnapshot,
+        history::{DeferredFrame, DeferredHistorySeal},
         requests::Identity,
-        search::{Generated, Table},
+        rng::PythonRng,
+        search::{DeferredGenerated, Generated, SealedDecision, Table},
     },
 };
 use serde::Serialize;
+use serde_json::json;
+use std::mem::size_of;
+use std::sync::Arc;
 
 #[derive(Serialize)]
 pub struct Scores {
@@ -132,6 +139,200 @@ pub(super) struct OwnedAck {
     pub acknowledgement: Value,
 }
 
+pub(super) enum PolicySnapshot {
+    Inference,
+    Baseline {
+        rng: Box<PythonRng>,
+        refresh: RefreshSnapshot,
+    },
+}
+
+impl PolicySnapshot {
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Inference => 0,
+            Self::Baseline { refresh, .. } => size_of::<PythonRng>() + refresh.retained_bytes(),
+        }
+    }
+
+    fn value(&self, sealed: Option<&SealedDecision>) -> crate::error::Result<Value> {
+        Ok(match self {
+            Self::Inference => Value::Null,
+            Self::Baseline { rng, refresh } => {
+                json!({"rng":rng.state(),"refresh":refresh.value(sealed)?})
+            }
+        })
+    }
+}
+
+/// Only this capture owns the matched, immutable result of a live frame,
+/// candidate search, selection, and command construction.
+pub(super) struct DeferredPending {
+    frame: DeferredFrame,
+    generated: DeferredGenerated,
+    selected: usize,
+    scores: Option<Scores>,
+    command: Value,
+    policy_before: PolicySnapshot,
+    policy_after: PolicySnapshot,
+    frame_bytes: usize,
+    event_bytes: usize,
+}
+
+impl DeferredPending {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        frame: DeferredFrame,
+        generated: DeferredGenerated,
+        selected: usize,
+        scores: Option<Scores>,
+        command_id: String,
+        policy_before: PolicySnapshot,
+        policy_after: PolicySnapshot,
+        frame_bytes: usize,
+        event_bytes: usize,
+    ) -> crate::error::Result<Self> {
+        generated.check_selection(&frame, selected)?;
+        let revision = &frame.value()["revision"];
+        let action = super::action(frame.value(), (&generated).into(), selected)?;
+        let command = json!({"command_id":command_id,"expected_revision":revision,"action":action});
+        Ok(Self {
+            frame,
+            generated,
+            selected,
+            scores,
+            command,
+            policy_before,
+            policy_after,
+            frame_bytes,
+            event_bytes,
+        })
+    }
+
+    pub(super) fn frame(&self) -> &Value {
+        self.frame.value()
+    }
+    pub(super) fn command(&self) -> &Value {
+        &self.command
+    }
+    pub(super) fn selected(&self) -> usize {
+        self.selected
+    }
+    pub(super) fn scores(&self) -> Option<&Scores> {
+        self.scores.as_ref()
+    }
+    pub(super) fn event_bytes(&self) -> usize {
+        self.event_bytes
+    }
+
+    pub(super) fn follows_rng(&self, prior: &Self) -> bool {
+        let (before, _) = self.generated.rng_states();
+        let (_, previous) = prior.generated.rng_states();
+        let policy = match (&self.policy_before, &prior.policy_after) {
+            (PolicySnapshot::Inference, PolicySnapshot::Inference) => true,
+            (
+                PolicySnapshot::Baseline { rng: before, .. },
+                PolicySnapshot::Baseline { rng: prior, .. },
+            ) => before == prior,
+            _ => false,
+        };
+        before == previous && policy
+    }
+
+    pub(super) fn retained_bytes(&self) -> crate::error::Result<usize> {
+        // Frame and ACK graph estimates use the admitted input lengths.
+        // The synthesized command carries only the UUID, selected typed
+        // action, and that row's visible references from the frame.
+        let command = self.command["action"]
+            .as_object()
+            .expect("constructed own command");
+        let command_bytes = self.command["command_id"]
+            .as_str()
+            .expect("generated ID")
+            .len()
+            + command
+                .iter()
+                .map(|(key, value)| {
+                    key.len()
+                        + size_of::<Value>()
+                        + match value {
+                            Value::Array(values) => {
+                                values.capacity() * size_of::<Value>()
+                                    + values
+                                        .iter()
+                                        .map(|reference| reference.as_str().unwrap().len())
+                                        .sum::<usize>()
+                            }
+                            Value::String(text) => text.capacity(),
+                            _ => 0,
+                        }
+                })
+                .sum::<usize>();
+        Ok(json_recording_bytes(self.frame_bytes + command_bytes)?
+            + self.generated.retained_bytes()
+            + self.policy_before.retained_bytes()
+            + self.policy_after.retained_bytes()
+            + self.scores.as_ref().map_or(0, |score| {
+                let identity = &score.identity;
+                identity.run.capacity()
+                    + identity.trial.capacity()
+                    + identity.game.capacity()
+                    + identity.checkpoint.capacity()
+            }))
+    }
+
+    pub(super) fn seal(
+        self,
+        history: &mut DeferredHistorySeal,
+        previous: Option<&SealedDecision>,
+        context: (&str, &str, &str, &str, u8, &PolicySpec),
+        budget: &Arc<Budget>,
+        control: &Control,
+        retain_canonical_events: bool,
+    ) -> crate::error::Result<(OwnedPending, SealedDecision, Option<Vec<BudgetVec<u8>>>)> {
+        let mut sealed_frame = history.seal_with_events(self.frame, retain_canonical_events)?;
+        let (generated, decision) =
+            self.generated
+                .seal_with_budget(&sealed_frame, budget, control)?;
+        let encoded_events = sealed_frame.take_encoded_events();
+        let (frame, delta) = sealed_frame.into_values();
+        let (run, trial, episode, game, actor, policy) = context;
+        Ok((
+            OwnedPending {
+                schema: "rust-player-pending-v1",
+                run: run.into(),
+                trial: trial.into(),
+                game: game.into(),
+                episode: episode.into(),
+                actor,
+                frame,
+                delta,
+                search_rng_before: generated.report["rng_before"].clone(),
+                search_rng_after: generated.report["rng_after"].clone(),
+                generated,
+                selected: self.selected,
+                scores: self.scores,
+                command: self.command,
+                policy_state_before: self.policy_before.value(previous)?,
+                policy_state_after: self.policy_after.value(Some(&decision))?,
+                sampling_seed: policy.seed,
+                policy: policy.clone(),
+            },
+            decision,
+            encoded_events,
+        ))
+    }
+}
+
+/// Apply the native JSON admission envelope only to the retained JSON input
+/// subtrees. Typed candidate columns and RNG state charge their own capacities.
+pub(super) fn json_recording_bytes(entered_bytes: usize) -> crate::error::Result<usize> {
+    entered_bytes
+        .checked_mul(32)
+        .and_then(|bytes| bytes.checked_add(65536))
+        .ok_or_else(|| crate::error::Error::resource("actor Journal JSON estimate overflow"))
+}
+
 impl OwnedAction {
     pub(super) fn routing(&self) -> (&'static str, &str, &str) {
         match self {
@@ -144,27 +345,7 @@ impl OwnedAction {
 impl Serialize for OwnedAction {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Pending(pending) => Pending {
-                schema: pending.schema,
-                run: &pending.run,
-                trial: &pending.trial,
-                game: &pending.game,
-                episode: &pending.episode,
-                actor: pending.actor,
-                frame: &pending.frame,
-                delta: &pending.delta,
-                generated: (&pending.generated).into(),
-                selected: pending.selected,
-                scores: pending.scores.as_ref(),
-                command: &pending.command,
-                search_rng_before: &pending.search_rng_before,
-                search_rng_after: &pending.search_rng_after,
-                policy_state_before: &pending.policy_state_before,
-                policy_state_after: &pending.policy_state_after,
-                sampling_seed: pending.sampling_seed,
-                policy: &pending.policy,
-            }
-            .serialize(serializer),
+            Self::Pending(pending) => pending.serialize(serializer),
             Self::Ack(ack) => Ack {
                 schema: ack.schema,
                 game: &ack.game,
@@ -175,6 +356,32 @@ impl Serialize for OwnedAction {
             }
             .serialize(serializer),
         }
+    }
+}
+
+impl Serialize for OwnedPending {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Pending {
+            schema: self.schema,
+            run: &self.run,
+            trial: &self.trial,
+            game: &self.game,
+            episode: &self.episode,
+            actor: self.actor,
+            frame: &self.frame,
+            delta: &self.delta,
+            generated: (&self.generated).into(),
+            selected: self.selected,
+            scores: self.scores.as_ref(),
+            command: &self.command,
+            search_rng_before: &self.search_rng_before,
+            search_rng_after: &self.search_rng_after,
+            policy_state_before: &self.policy_state_before,
+            policy_state_after: &self.policy_state_after,
+            sampling_seed: self.sampling_seed,
+            policy: &self.policy,
+        }
+        .serialize(serializer)
     }
 }
 
