@@ -39,4 +39,5 @@ Journal 6、候補 codec 2、GroupPack 1、HPO Source 13 とポリシー情報�
 ## 検証
 
 通常 wheel の選択境界、固定版共有 TestServer の応答消失と writer 失敗、
-小規模な連続更新と同一 producer での再開、512試合の従来 wheel 対照を確認する。
+小規模な連続更新と同一 producer での再開、512試合の従来 wheel 対照が通過した。
+[採用検証](../verification/actor-owned-rollout-journal.md)
