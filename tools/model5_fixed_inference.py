@@ -17,6 +17,12 @@ from typing import Any
 import numpy as np
 
 from gf_cli.hpo_config import load_hpo_config
+from gf_common.domain import ContractError
+from gf_common.rust_ppo_source import (
+    NATIVE_HPO_ROLLOUT_SCHEMA,
+    NATIVE_ROLLOUT_SCHEMA,
+    native_rollout_schema,
+)
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
 from gf_models.pt import read_pt, unpack_rollout
 from gf_models.rust_player import _sample_prepared_cpu, sampling_runtime_identity
@@ -41,14 +47,23 @@ def replay_rows(directory: Path, network: Any) -> tuple[str, list[list[dict[str,
     path = directory / "rollout.json"
     raw = path.read_bytes()
     manifest = json.loads(raw)
+    schema = manifest.get("schema_version")
+    native = "ppo_source" in manifest or schema in (7, 8, NATIVE_ROLLOUT_SCHEMA, NATIVE_HPO_ROLLOUT_SCHEMA)
+    if native:
+        schema = native_rollout_schema(manifest, hpo="selection" in manifest)
+    compact = schema in (NATIVE_ROLLOUT_SCHEMA, NATIVE_HPO_ROLLOUT_SCHEMA)
     arrays = unpack_rollout(read_pt(directory, "rollout", manifest["data"], verify_hashes=True))
     derived = {"opponent_mask", "card_category_suffix", "card_order"}
     episodes = []
-    for episode in manifest["episodes"]:
+    for owner, episode in enumerate(manifest["episodes"]):
         rows = []
         for index, frame in enumerate(episode["frames"]):
-            token = frame["token_prefix"]
-            events = frame["event_token_prefix"]
+            if compact:
+                token, events = f"e.{owner}.f.{index}", f"e.{owner}.event-tokens.{index}"
+            else:
+                token, events = frame["token_prefix"], frame["event_token_prefix"]
+            if native and not compact and (token, events) != (f"e.{owner}.f.{index}", f"e.{owner}.event-tokens.{index}"):
+                raise ContractError("frame/token ownership path mismatch")
             saved = SimpleNamespace(**{
                 name: arrays[f"{events if name.startswith('interval_') else token}.{name}"]
                 for name in FRAME_FIELDS if name not in derived

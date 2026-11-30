@@ -13,7 +13,7 @@ import numpy as np
 from gf_common.artifacts import json_bound
 from gf_common.domain import ContractError, Json, digest, integer
 from gf_common.hpo import optimizer_delta, selected_locations
-from gf_common.rust_ppo_source import source_mode
+from gf_common.rust_ppo_source import NATIVE_HPO_ROLLOUT_SCHEMA, NATIVE_ROLLOUT_SCHEMA, source_mode
 from gf_models.arrays import sha256
 from gf_models.pt import pack_rollout, payload_files, rollout_pack_bytes, save_pt
 from gf_models.sharded_arrays import (
@@ -116,12 +116,11 @@ class _RustTrainingRollout:
                 owned += len(raw)
                 self._charge.resize(owned)
                 self._arrays[key] = np.frombuffer(raw, dtype=np.uint8)
-                raw_blocks.append({'start': start, 'end': end, 'key': key})
-            frames, candidates, entries, selections = [], [], [], []
+                raw_blocks.append({'start': start, 'end': end})
+            frames, candidates, entries = [], [], []
             for position, row in enumerate(episode.rows):
                 self._check()
                 frame = row.frame
-                decision = asdict(row.selection)
                 labels.add(row.selection.policy_version)
                 frame_prefix = f'{prefix}.f.{position}'
                 event_prefix = f'{prefix}.event-tokens.{position}'
@@ -140,9 +139,7 @@ class _RustTrainingRollout:
                 entries.append({**classification, 'actor': frame.actor, 'episode': frame.episode,
                     'revision': frame.revision, 'interval_start': frame.interval_start,
                     'boundary': asdict(frame.boundary), 'interval_start_hash': frame.interval_start_hash,
-                    'frame_hash': frame.frame_hash, 'table_hash': row.selection.table_hash,
-                    'payload_key': payload_key, 'token_prefix': frame_prefix, 'event_token_prefix': event_prefix})
-                selections.append(decision)
+                    'frame_hash': frame.frame_hash, 'table_hash': row.selection.table_hash})
             episode_scalars = self._native.episode_arrays(index)
             has_targets = bool(episode.rows)
             names = ('selected', 'old_logprob', 'old_value') + (('advantage', 'target') if has_targets else ())
@@ -152,11 +149,12 @@ class _RustTrainingRollout:
             metadata.append({**classification, 'actor': episode.facts['viewer'],
                 'episode': episode.facts['episode_id'], 'boundary': asdict(episode.boundary),
                 'end_kind': 'natural', 'outcome': episode.outcome, 'reason': None, 'raw_blocks': raw_blocks,
-                'frames': entries, 'selections': selections, 'has_targets': has_targets})
+                'frames': entries, 'has_targets': has_targets})
         if len(labels) != 1:
             raise ContractError('one frozen learner policy required across native trajectories')
         self._episodes, self._scalars = tuple(token_episodes), tuple(scalars)
-        self._metadata = {'schema_version': 7 if selection is None else 8, 'kind': 'structured-rollout',
+        self._metadata = {'schema_version': NATIVE_ROLLOUT_SCHEMA if selection is None else NATIVE_HPO_ROLLOUT_SCHEMA,
+            'kind': 'structured-rollout',
             **classification, 'architecture_identity': recorded_architecture_identity(self.model, layout=layout),
             'action_config_hash': self.action_config_hash, 'policy_version': labels.pop(),
             'decision_count': self.used_decisions, 'episodes': metadata, 'ppo_source': mode}

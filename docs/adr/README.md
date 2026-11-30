@@ -14,6 +14,8 @@
 
 ## 一覧
 
+[0095](0095-native-rollout-metadata.md) — Native PPO の判断値を PT に集約し、復元用配列キーを位置から導出する。
+
 [0094](0094-neural-pt-persistence.md) — ニューラル保存を PT に統一し、Native 収集の耐久公開を簡素化する。
 
 [0093](0093-actor-owned-rollout-journal.md) — 対象の HPO6 収集で試合タスク所有の Journal を使う。

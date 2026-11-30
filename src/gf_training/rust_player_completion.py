@@ -9,7 +9,7 @@ from typing import Any
 from gf_common import hpo_update_bytes
 from gf_common.domain import ContractError, Json, canonical, digest, integer
 from gf_common.rust_player import LEARNED_POLICY_KINDS, deadline_seconds
-from gf_common.rust_ppo_source import source_encoder, source_mode
+from gf_common.rust_ppo_source import native_rollout_schema, source_encoder, source_mode
 from gf_models.config import PPOUpdateConfig, ordinary_ppo_update
 from gf_models.pt import payload_files
 from gf_models.structured_sealed import checksum as sealed_checksum
@@ -765,9 +765,9 @@ def _audit_sealed_update(ownership: Any, pool: PackedArtifactPool, loaded: Any, 
     if ownership.directory / update['numeric'] != numeric.parent or update['numeric_files'].get('rollout.json') != update['numeric_sha256']:
         raise ContractError('sealed PPO numeric manifest path or checksum differs')
     header, _ = _read(numeric, pool.budget, deadline, update['numeric_sha256'], loans=control_loans)
+    native_rollout_schema(header, hpo=hpo, expected_source=proof['ppo_source'])
     shard_files = payload_files(header['data'], 'rollout')
-    if (header['schema_version'] != (8 if hpo else 7) or header.get('ppo_source') != proof['ppo_source']
-            or shard_files != {name: sha for name, sha in update['numeric_files'].items() if name != 'rollout.json'}):
+    if shard_files != {name: sha for name, sha in update['numeric_files'].items() if name != 'rollout.json'}:
         raise ContractError('sealed PPO numeric manifest differs from the committed recipe or file inventory')
     verify_numeric_files(numeric.parent, header['data'], deadline=deadline, budget=pool.budget, verify_hash=verify_numeric_hash)
     del header, shard_files

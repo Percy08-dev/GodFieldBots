@@ -203,3 +203,39 @@ PPO の学習対象は256試合で2,625判断、512試合で5,381判断。表の
   [GRU の修正後再検査](/mnt/gf_data/model5-pt-persistence-matched-20261201/checks/gfb-neural-pt-gru-final-delta.log)
 - `MYPYPATH=native mypy src` の残りは `card_instance_source.py` の `_inspect_component_collection` 呼び出しの型エラー1件。
   基準版にも同じエラーがあり、基準版のほか3件は今回変更した共有起動コードの箇所にあった。
+
+## Native rollout の重複保存削減
+
+[ADR0095](../adr/0095-native-rollout-metadata.md) は Native の判断値を PT に集約する。
+新規の通常 PPO は schema 9、HPO は schema 10 を書き出す。旧 PT schema 7・8 の監査と診断にも対応する。
+
+Bot は `0a20798` に ADR0095 の差分を適用した作業ツリーを使用した。Model5 W8 の CUDA 実機で、
+Simulator `2e8435ee912bd0bf0587c33e16fb1172ce4737a7`、Gameplay v3、Journal 6、候補 codec 2、
+GroupPack 1、HPO Source 13 を使用した。
+8試合はすべて自然終了し、77判断を使用して schema 10 を保存した。
+`--verify-hashes --full-source-audit` で、Journal、Replay、PPO 入力の照合が通過した。
+旧 schema 8 の実機 run も、3世代24試合の完全 Source 監査が通過した。
+[schema 10 の実機監査](/mnt/gf_data/model5-rollout-compact-w8-20261201-b1e37/verify.json) ·
+[旧 schema 8 の再監査](/mnt/gf_data/model5-rollout-compact-w8-20261201-b1e37/legacy-schema8-audit.json)
+
+8試合の実機出力は、前回の schema 8 の139,826バイトから schema 10 の108,095バイトに減った。
+両試行の PT は2,135,641バイト。配列名、dtype、形状が一致し、トークン・索引配列1,471件が完全一致した。
+旧 log-prob は一致し、旧 value、advantage、target の最大絶対差は `4.18e-7` 未満だった。
+各試行の生 payload と event block の対応は、各 Source の完全監査で検査した。
+
+次表は保存済みのW8対照計測1組目の候補版 JSON から重複項目を除き、同じ正規化規則で
+再符号化したバイト数。新旧のファイルサイズを同じ入力で比較する。
+[元の256・512試合データ](/mnt/gf_data/model5-pt-persistence-matched-20261201/paired-summary.json)
+
+| 試合 | schema 8 の JSON | schema 10 相当 | 削減 |
+| ---: | ---: | ---: | ---: |
+| 256 | 4,610,468 B | 3,518,063 B | 23.7% |
+| 512 | 9,441,109 B | 7,197,541 B | 23.8% |
+
+今回の新旧比較は保存容量を対象とした。256・512試合の保存時間は前節の計測版に対する実測値。
+
+既存の Native wheel を使った CPU の回帰確認は283件成功、26件スキップ。
+`test_native_rollout_metadata.py`、`test_rust_ppo_live_source.py`、`test_rust_player_verify_operation.py`、
+`test_card_instance_learning.py`、`test_hpo_source.py`、`test_structured_contract_metadata.py` を実行した。
+新旧の配列と Source の照合、旧診断経路、部分選択、空の試合、符号付きゼロを検査した。
+学習子プロセスと Unix ソケットで通信する `test_hpo_owned_restore.py` も26件すべて成功した。

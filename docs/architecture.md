@@ -12,6 +12,11 @@ producer-owned compressed Pack through SQLite and durable publication.
 Physical Pack and semantic Source audits retain their respective entry points.
 [Verification](verification/neural-pt-persistence.md)
 
+[ADR0095](adr/0095-native-rollout-metadata.md) stores Native PPO selection values
+in the existing PT tensors. The audit reconstructs each selection and derives
+array names from the persisted episode, frame and event-block order. It reads
+the earlier PT rollout schemas as well.
+
 [ADR0090](adr/0090-single-shared-testserver.md) adds explicitly selected
 single-process Simulator collection for native PPO and HPO with revision
 `2e8435e`. The collection owns one seed plan and one process.

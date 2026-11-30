@@ -1,4 +1,4 @@
-"""Compare PPO updates on one sealed Numeric8 archive using Python packing."""
+"""Compare PPO updates on one sealed Native rollout using Python packing."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from gf_cli.hpo_config import normalized_rust_player_hpo
 from gf_common.card_instance_rules import card_instance_rules
 from gf_common.domain import ContractError, Json, canonical, digest
 from gf_common.hpo import checked_selection, optimizer_delta, selection_context
-from gf_common.rust_ppo_source import source_mode
+from gf_common.rust_ppo_source import native_rollout_schema, source_mode
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
 from gf_models.hpo_config import validate_model_v5
 from gf_models.learner_cuda import native_hpo_update_logical_bytes
@@ -135,16 +135,18 @@ def read_source(run: ArchivedRun, number: int) -> tuple[Json, dict[str, Any], Js
         raise ContractError("fixed PPO archive requires a committed Model4 PPO update")
     directory = run.path / numeric
     manifest = read_json(directory / "rollout.json", expected_digest=update["numeric_sha256"])
+    mode = source_mode(run.state["effective_config"])
+    native_rollout_schema(manifest, hpo=True, expected_source=mode)
     context = _RolloutContext(run.config.actions, card_instance_rules())
     classification = context.classification()
     expected = {
         **classification, **_hpo_semantics(run.model, context),
-        "schema_version": 8, "kind": "structured-rollout",
+        "kind": "structured-rollout",
         "origin": "producer-owned-v1", "encoder": "canonical-rust",
         "action_config_hash": digest(asdict(run.config.actions)),
         "architecture_identity": recorded_architecture_identity(run.model, layout=LAYOUT),
         "snapshot_identity": previous["snapshot_identity"],
-        "training_recipe": asdict(run.training), "ppo_source": source_mode(run.state["effective_config"]),
+        "training_recipe": asdict(run.training), "ppo_source": mode,
     }
     if any(manifest[key] != value for key, value in expected.items()):
         raise ContractError("rollout architecture/action/token/snapshot binding differs")
@@ -578,7 +580,8 @@ def main() -> None:
         "kind": "model5-fixed-source-python-ppo-diagnostic", "source": archive, "source_seconds": source_seconds,
         "device": args.device, "runtime": {**runtime_metadata(), "platform": platform.platform()}, "numerics": NUMERICS,
         "seed": source.state["seed"], "training_recipe": asdict(source.training), "result": result,
-        "packing": "archived read-only Numeric8; existing Python tensor packing and PPO learner", "mode": args.mode,
+        "packing": f"archived read-only Native rollout schema {manifest['schema_version']}; Python tensor packing and PPO learner",
+        "mode": args.mode,
     }
     with args.output.open("x") as handle:
         json.dump(report, handle, indent=2, sort_keys=True, allow_nan=False)

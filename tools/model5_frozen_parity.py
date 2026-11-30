@@ -13,8 +13,13 @@ from typing import Any
 
 from gf_cli.hpo_config import normalized_rust_player_hpo
 from gf_common.card_instance_rules import card_instance_rules
-from gf_common.domain import digest
+from gf_common.domain import ContractError, digest
 from gf_common.hpo import selected_locations
+from gf_common.rust_ppo_source import (
+    NATIVE_HPO_ROLLOUT_SCHEMA,
+    NATIVE_ROLLOUT_SCHEMA,
+    native_rollout_schema,
+)
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
 from gf_models.pt import read_pt, unpack_rollout
 from gf_models.sharded_arrays import read_json
@@ -29,14 +34,23 @@ from gf_training.hpo_update_storage import read_hpo_update
 
 
 def saved_operands(manifest: dict[str, Any], arrays: dict[str, Any], window: int) -> Any:
+    schema = manifest.get("schema_version")
+    native = "ppo_source" in manifest or schema in (7, 8, NATIVE_ROLLOUT_SCHEMA, NATIVE_HPO_ROLLOUT_SCHEMA)
+    if native:
+        schema = native_rollout_schema(manifest, hpo=True)
+    compact = schema == NATIVE_HPO_ROLLOUT_SCHEMA
     episodes = []
     derived = {"opponent_mask", "card_category_suffix", "card_order"}
-    for row in manifest["episodes"]:
+    for episode, row in enumerate(manifest["episodes"]):
         frames = []
         tables = []
-        for frame in row["frames"]:
-            token = frame["token_prefix"]
-            events = frame["event_token_prefix"]
+        for position, frame in enumerate(row["frames"]):
+            if compact:
+                token, events = f"e.{episode}.f.{position}", f"e.{episode}.event-tokens.{position}"
+            else:
+                token, events = frame["token_prefix"], frame["event_token_prefix"]
+            if native and not compact and (token, events) != (f"e.{episode}.f.{position}", f"e.{episode}.event-tokens.{position}"):
+                raise ContractError("frame/token ownership path mismatch")
             frames.append(SimpleNamespace(actor=frame["actor"], episode=frame["episode"], **{
                 name: arrays[f"{events if name.startswith('interval_') else token}.{name}"]
                 for name in FRAME_FIELDS if name not in derived

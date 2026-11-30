@@ -935,12 +935,18 @@ def _read_rollout(directory: Path, expected_digest: str, model: Any, *,
                  or {path.name for path in directory.iterdir()} != set(_expected_files))):
         raise ContractError('rollout PT file inventory differs from committed Source')
     rust_training = _ppo_source is not None
+    compact = False
     schema_version = 6 if _hpo is not None and _hpo.get('origin') == 'producer-owned-v1' else 5 if _hpo is not None else 3 if _context is None else 4
     if rust_training:
-        from gf_common.rust_ppo_source import validate_source_mode
-        if _context is None or validate_source_mode(manifest.get('ppo_source')) != validate_source_mode(_ppo_source):
+        from gf_common.rust_ppo_source import (
+            NATIVE_HPO_ROLLOUT_SCHEMA,
+            NATIVE_ROLLOUT_SCHEMA,
+            native_rollout_schema,
+        )
+        if _context is None:
             raise ContractError('rollout source recipe differs from saved operation')
-        schema_version = 8 if _hpo is not None else 7
+        schema_version = native_rollout_schema(manifest, hpo=_hpo is not None, expected_source=_ppo_source)
+        compact = schema_version in (NATIVE_ROLLOUT_SCHEMA, NATIVE_HPO_ROLLOUT_SCHEMA)
     closed(manifest, {"schema_version", "kind", "architecture_identity", "action_config_hash", "policy_version",
                       "decision_count", "episodes", "data"} | set(classification) | set(expected_semantics)
         | (set(_hpo) if _hpo is not None else set()) | ({'ppo_source'} if rust_training else set()))
@@ -967,18 +973,26 @@ def _read_rollout(directory: Path, expected_digest: str, model: Any, *,
             raise ContractError('numeric episode count differs from ORIGINAL Source digest order')
     if expected_records is not None and len(manifest['episodes']) != len(expected_records):
         raise ContractError('numeric/original Source episode count differs')
+    episode_fields = {"actor", "episode", "boundary", "raw_blocks", "frames", "end_kind", "outcome", "reason", "has_targets"} | set(classification)
+    frame_fields = {"actor", "episode", "revision", "interval_start", "boundary", "interval_start_hash",
+                    "frame_hash", "table_hash"} | set(classification)
+    block_fields = {"start", "end"}
+    if not compact:
+        episode_fields.add("selections")
+        frame_fields.update(("payload_key", "token_prefix", "event_token_prefix"))
+        block_fields.add("key")
     for episode in manifest["episodes"]:
         poll()
-        closed(episode, {"actor", "episode", "boundary", "raw_blocks", "frames", "end_kind", "outcome", "reason", "selections", "has_targets"} | set(classification))
+        closed(episode, episode_fields)
         binding_check({key: episode[key] for key in classification}, action_contract=action_contract,
                             purpose=purpose, synthetic_capacity=synthetic_capacity)
-        if not isinstance(episode["frames"], list) or not isinstance(episode["selections"], list) or len(episode["frames"]) != len(episode["selections"]):
+        if (not isinstance(episode["frames"], list) or not compact
+                and (not isinstance(episode["selections"], list) or len(episode["frames"]) != len(episode["selections"]))):
             raise ContractError("episode frame/selection metadata shape mismatch")
         integer(len(episode["frames"]), 0, model.temporal.max_decisions)
         for frame_meta in episode["frames"]:
             poll()
-            closed(frame_meta, {"actor", "episode", "revision", "interval_start", "boundary", "interval_start_hash",
-                               "frame_hash", "payload_key", "token_prefix", "event_token_prefix", "table_hash"} | set(classification))
+            closed(frame_meta, frame_fields)
             binding_check({key: frame_meta[key] for key in classification}, action_contract=action_contract,
                                 purpose=purpose, synthetic_capacity=synthetic_capacity)
         boundary_meta = closed(episode["boundary"], {"end", "prefix_hash"})
@@ -1009,17 +1023,18 @@ def _read_rollout(directory: Path, expected_digest: str, model: Any, *,
         raise ContractError("episode records required")
     for episode_index, metadata in enumerate(manifest["episodes"]):
         poll()
-        closed(metadata, {"actor", "episode", "boundary", "raw_blocks", "frames", "end_kind", "outcome", "reason", "selections", "has_targets"} | set(classification))
+        closed(metadata, episode_fields)
         boundary = EventBoundary(**closed(metadata["boundary"], {"end", "prefix_hash"}))
         bank = EventBank(metadata["actor"], metadata["episode"], max_events=max(1, boundary.end), layout=layout,
                          action_contract=action_contract)
         prefix = f"e.{episode_index}"
         for block in metadata["raw_blocks"]:
             poll()
-            closed(block, {"start", "end", "key"})
-            if block["key"] != prefix + f".raw-events.{block['start']}" or block["start"] != bank.boundary.end:
+            closed(block, block_fields)
+            key = prefix + f".raw-events.{block['start']}"
+            if block["start"] != bank.boundary.end or (not compact and block["key"] != key):
                 raise ContractError("event bank block continuity mismatch")
-            raw = get(block["key"], np.uint8)
+            raw = get(key, np.uint8)
             if raw.ndim != 1:
                 raise ContractError("raw event bytes must be a vector")
             events = json.loads(raw.tobytes())
@@ -1032,15 +1047,15 @@ def _read_rollout(directory: Path, expected_digest: str, model: Any, *,
         frames, tables = [], []
         for position, frame_meta in enumerate(metadata["frames"]):
             poll()
-            closed(frame_meta, {"actor", "episode", "revision", "interval_start", "boundary", "interval_start_hash",
-                               "frame_hash", "payload_key", "token_prefix", "event_token_prefix", "table_hash"} | set(classification))
+            closed(frame_meta, frame_fields)
             binding_check({key: frame_meta[key] for key in classification}, action_contract=action_contract,
                                 purpose=purpose, synthetic_capacity=synthetic_capacity)
             frame_prefix, event_prefix = prefix + f".f.{position}", prefix + f".event-tokens.{position}"
-            if (frame_meta["payload_key"] != frame_prefix + ".payload" or frame_meta["token_prefix"] != frame_prefix
-                    or frame_meta["event_token_prefix"] != event_prefix):
+            payload_key = frame_prefix + ".payload"
+            if not compact and (frame_meta["payload_key"] != payload_key or frame_meta["token_prefix"] != frame_prefix
+                                or frame_meta["event_token_prefix"] != event_prefix):
                 raise ContractError("frame/token ownership path mismatch")
-            payload = get(frame_meta["payload_key"], np.uint8)
+            payload = get(payload_key, np.uint8)
             if payload.ndim != 1:
                 raise ContractError("frame payload must be byte vector")
             frame = _new_frame(frame_meta["actor"], frame_meta["episode"], frame_meta["revision"],
@@ -1065,7 +1080,18 @@ def _read_rollout(directory: Path, expected_digest: str, model: Any, *,
             frames.append(frame)
             tables.append(table)
             stored_tokens.append((frame_meta, frame_arrays, event_arrays, candidate_arrays))
-        selections = tuple(Selection(**value) for value in metadata["selections"])
+        count = len(frames)
+        scalar = {}
+        for name in ("selected", "old_logprob", "old_value"):
+            value = get(prefix + "." + name, np.int64 if name == "selected" else np.float32)
+            if value.shape != (count,):
+                raise ContractError("rollout scalar shape mismatch")
+            scalar[name] = value
+        if compact:
+            selections = tuple(Selection(table.table_hash, int(index), manifest["policy_version"], float(logprob), float(value))
+                for table, index, logprob, value in zip(tables, scalar["selected"], scalar["old_logprob"], scalar["old_value"], strict=True))
+        else:
+            selections = tuple(Selection(**value) for value in metadata["selections"])
         record = EpisodeRecords(bank.view(), tuple(frames), tuple(tables), selections, metadata["end_kind"], metadata["outcome"], metadata["reason"],
                                 action_contract=action_contract, purpose=purpose, synthetic_capacity=synthetic_capacity, _context=_context)
         if expected_digests is not None and _episode_correspondence_digest(record) != expected_digests[episode_index]:
@@ -1077,13 +1103,6 @@ def _read_rollout(directory: Path, expected_digest: str, model: Any, *,
                 raise ContractError('numeric raw record differs from ORIGINAL participant Source')
             record = original  # retain no second complete raw Source copy.
         records.append(record)
-        count = len(frames)
-        scalar = {}
-        for name in ("selected", "old_logprob", "old_value"):
-            value = get(prefix + "." + name, np.int64 if name == "selected" else np.float32)
-            if value.shape != (count,):
-                raise ContractError("rollout scalar shape mismatch")
-            scalar[name] = value
         if type(metadata["has_targets"]) is not bool:
             raise ContractError("target presence must be boolean")
         for name in ("advantage", "target") if metadata["has_targets"] else ():
@@ -1112,11 +1131,12 @@ def _read_rollout(directory: Path, expected_digest: str, model: Any, *,
         raise ContractError("rollout endpoint/policy identity mismatch")
     for episode, scalars in zip(rollout.episodes, train_vectors, strict=True):
         poll()
-        for name, source in (("selected", [s.index for s in episode.records.selections]),
-                             ("old_logprob", [s.logprob for s in episode.records.selections]),
-                             ("old_value", [s.value for s in episode.records.selections])):
-            if not np.array_equal(scalars[name], np.asarray(source, dtype=scalars[name].dtype)):
-                raise ContractError("selection/scalar binding mismatch")
+        if not compact:
+            for name, source in (("selected", [s.index for s in episode.records.selections]),
+                                 ("old_logprob", [s.logprob for s in episode.records.selections]),
+                                 ("old_value", [s.value for s in episode.records.selections])):
+                if not np.array_equal(scalars[name], np.asarray(source, dtype=scalars[name].dtype)):
+                    raise ContractError("selection/scalar binding mismatch")
         has_targets = episode.advantage is not None and (_hpo is None or bool(episode.frames))
         if has_targets != ("advantage" in scalars):
             raise ContractError("natural/interrupted target presence mismatch")
