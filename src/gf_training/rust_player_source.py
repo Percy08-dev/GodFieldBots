@@ -11,9 +11,10 @@ import json
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from gf_common.artifacts import json_bound
 from gf_common.domain import ContractError, Json, canonical, digest
@@ -26,6 +27,9 @@ from gf_training.group_pack_source import OriginalFile, PackedSource
 from gf_training.rust_player_storage import RustPendingDescriptor
 from gf_training.structured_rollout import _RolloutContext
 from gf_training.structured_source import _json
+
+if TYPE_CHECKING:
+    from gf_training.rust_ppo_rollout import _RolloutControlReceipt
 
 _SOURCE_ISSUER = object()
 
@@ -385,7 +389,7 @@ class RustPlayerSource:
 
     collection: Any
     registry: Any
-    plan: Any
+    _plan: Any
     parent: Any
     state: str
     _rollout: Any
@@ -395,13 +399,14 @@ class RustPlayerSource:
     _parent_lease: Any
     _pool_hold: Any
     originals: RustPlayerOriginals | None
-    manifest: Any
-    accepted_decisions: int
-    closure_counts: Json
-    missing_replays: list[str]
+    _manifest: Any
+    _accepted_decisions: int
+    _closure_counts: Json
+    _missing_replays: list[str]
+    _numeric_files: dict[str, str]
     _numeric: Any
     _inspection: RustEmptyCollection
-    selection: Json
+    _selection: Json
 
     def __init__(self, issuer: object = None) -> None:
         if issuer is not _SOURCE_ISSUER:
@@ -410,6 +415,34 @@ class RustPlayerSource:
     def __reduce__(self) -> Any:
         raise TypeError('actual same-host Source authority cannot be serialized')
 
+    @property
+    def plan(self) -> Any:
+        return self._plan
+
+    @property
+    def manifest(self) -> Json:
+        return deepcopy(self._manifest)
+
+    @property
+    def selection(self) -> Json:
+        return deepcopy(self._selection)
+
+    @property
+    def numeric_files(self) -> dict[str, str]:
+        return dict(self._numeric_files)
+
+    @property
+    def accepted_decisions(self) -> int:
+        return self._accepted_decisions
+
+    @property
+    def closure_counts(self) -> Json:
+        return dict(self._closure_counts)
+
+    @property
+    def missing_replays(self) -> list[str]:
+        return list(self._missing_replays)
+
     @classmethod
     def project(cls, collection: Any) -> RustPlayerSource | RustEmptyCollection:
         inspection = RustEmptyCollection._inspect(collection)
@@ -417,15 +450,15 @@ class RustPlayerSource:
             return inspection
         result = cls(_SOURCE_ISSUER)
         result._inspection = inspection
-        result.collection, result.registry, result.plan = inspection.collection, inspection.registry, inspection.plan
+        result.collection, result.registry, result._plan = inspection.collection, inspection.registry, inspection.plan
         result.parent, result.originals = inspection.parent, inspection.originals
-        result.manifest, result._records = inspection.manifest, inspection._records
-        result.accepted_decisions = inspection.accepted_decisions
-        result.closure_counts, result.missing_replays = inspection.closure_counts, inspection.missing_replays
+        result._manifest, result._records = inspection._manifest, inspection._records
+        result._accepted_decisions = inspection._accepted_decisions
+        result._closure_counts, result._missing_replays = inspection._closure_counts, inspection._missing_replays
         result.state, result._rollout, result._numeric = 'SEALED', None, None
         result._charges, result._numeric_originals = [], {}
         if inspection.registry.hpo:
-            result.selection = inspection.selection
+            result._selection = inspection._selection
         result.registry.pending = result
         return result
 
@@ -482,7 +515,7 @@ class RustPlayerSource:
                 max_owned_bytes=local.learner.model.resources.max_owned_bytes,
                 reserve=lambda size: planning.resize(max(0, size - self._rollout.resident_bytes)))
             self.numeric_directory = directory
-            self.numeric_files = {'rollout.json': sha256(directory / 'rollout.json'), **payload_files(metadata['data'], 'rollout')}
+            self._numeric_files = {'rollout.json': sha256(directory / 'rollout.json'), **payload_files(metadata['data'], 'rollout')}
             self._hold_numeric_files(directory, metadata, identities)
             self._numeric_metadata = canonical(metadata)
             self._charges.append(budget.reserve(32 * len(self._numeric_metadata.encode()) + 65536))
@@ -501,7 +534,7 @@ class RustPlayerSource:
     @property
     def decision_count(self) -> int:
         if self.registry.hpo:
-            return self.selection['used_decisions']
+            return self._selection['used_decisions']
         return self.collected_decisions
 
     @property
@@ -516,11 +549,11 @@ class RustPlayerSource:
             self._numeric = _RustTrainingRollout(self)
             if not self.registry.hpo:
                 self._rollout = self._numeric
-            metadata, self.numeric_files = self._numeric.persist(directory)
+            metadata, self._numeric_files = self._numeric.persist(directory)
             self.numeric_directory = directory
-            self._hold_numeric_files(directory, metadata, self._numeric.file_identities)
-            self._numeric_metadata = canonical(metadata)
-            self._charges.append(self.registry.budget.reserve(32 * len(self._numeric_metadata.encode()) + 65536))
+            self._hold_numeric_files(directory, metadata, self._numeric._file_identities,
+                control=self._numeric._control_receipt)
+            self._optimizer_step_delta = self._numeric.expected_optimizer_step_delta
             self._episode_digests = self._digests()
             self._proof_json = self._build_proof()
             self.state = 'PERSISTED'
@@ -534,13 +567,14 @@ class RustPlayerSource:
         from gf_common.hpo import selected_locations
         from gf_training.hpo_owned_rollout import encode_rust_batch
         try:
-            self._numeric = encode_rust_batch(self, selected_locations=selected_locations(self.selection),
-                selection=self.selection, numeric_budget_bytes=self.registry.config.hpo_spec['operating']['numeric_budget_bytes'])
+            self._numeric = encode_rust_batch(self, selected_locations=selected_locations(self._selection),
+                selection=self._selection, numeric_budget_bytes=self.registry.config.hpo_spec['operating']['numeric_budget_bytes'])
             written = self._numeric._persist_within_source_quota(directory,
                 source_remaining_bytes=self.registry.budget.limit - self.registry.budget.used)
             metadata = written['manifest']
-            self.numeric_directory, self.numeric_files = directory, written['files']
+            self.numeric_directory, self._numeric_files = directory, written['files']
             self._hold_numeric_files(directory, metadata, self._numeric.file_identities)
+            self._optimizer_step_delta = metadata['expected_optimizer_step_delta']
             self._numeric_metadata = canonical(metadata)
             self._charges.append(self.registry.budget.reserve(32 * len(self._numeric_metadata.encode()) + 65536))
             self._episode_digests = self._digests()
@@ -553,9 +587,10 @@ class RustPlayerSource:
             raise
 
     def _hold_numeric_files(self, directory: Path, metadata: Json,
-                            identities: dict[str, tuple[int, ...]]) -> None:
+                            identities: dict[str, tuple[int, ...]], *,
+                            control: _RolloutControlReceipt | None = None) -> None:
         descriptor = metadata['data']
-        for name, expected in self.numeric_files.items():
+        for name, expected in self._numeric_files.items():
             if name == descriptor['file']:
                 original = OriginalFile(directory / name, self.plan.execution_deadline,
                     expected_sha256=expected, max_bytes=descriptor['size'])
@@ -563,6 +598,13 @@ class RustPlayerSource:
                 if (original.identity.st_size != descriptor['size']
                         or file_identity(original.identity) != identities[name] or descriptor['sha256'] != expected):
                     raise ContractError('persisted numeric PT differs from the actual writer')
+            elif control is not None:
+                original = OriginalFile(directory / name, self.plan.execution_deadline,
+                    expected_sha256=control.sha256, max_bytes=control.size)
+                self._numeric_originals[name] = original
+                if (original.identity.st_size != control.size or file_identity(original.identity) != control.identity
+                        or control.sha256 != expected):
+                    raise ContractError('persisted numeric control differs from the actual writer')
             else:
                 original = OriginalFile(directory / name, self.plan.execution_deadline)
                 self._numeric_originals[name] = original
@@ -572,7 +614,7 @@ class RustPlayerSource:
     def _digests(self) -> tuple[str, ...]:
         from gf_training.structured_rollout import _episode_correspondence_digest
         if self.collection.pack_verification is not None:
-            return tuple(episode.facts['episode_digest'] for episode in self.collection.training)
+            return tuple(episode.facts['episode_digest'] for episode in self.collection._training)
         return tuple(_episode_correspondence_digest(record) for record in self._records)
 
     def _build_proof(self) -> str:
@@ -580,8 +622,9 @@ class RustPlayerSource:
         from gf_models.structured_binding import input_binding_game_v3
         from gf_training.rust_player_lineage import validate_record_shape
         owner, collection, registry = self.originals, self.collection, self.registry
-        actual = registry.admission.observation
-        mode = source_mode(registry.state['effective_config'])
+        manifest = self._manifest
+        batch_id = manifest['linkage']['batch_id']
+        mode = source_mode(manifest['config'])
         if mode is not None:
             storage = collection.pack_verification
             assert storage is not None
@@ -593,19 +636,19 @@ class RustPlayerSource:
             files = owner.files
         correspondence = {'recipe': 'rust-player-source-numeric-v1',
             'manifest_sha256': collection.manifest_sha256, 'episode_digests': self._episode_digests,
-            'snapshot_identity': self.parent.identity, 'numeric_files': self.numeric_files}
+            'snapshot_identity': self.parent.identity, 'numeric_files': self._numeric_files}
         proof = {'schema_version': 4, 'kind': 'rust-player-source-proof-v1',
             **input_binding_game_v3(registry.config.actions.action_contract, registry.local.learner._context.rules),
             'qualified': False, 'parent_qualification': 'not_performed', 'run_id': registry.state['run_id'],
-            'generation': registry.state['updates'], 'batch_id': self.plan.linkage['batch_id'],
+            'generation': registry.state['updates'], 'batch_id': batch_id,
             'manifest_sha256': collection.manifest_sha256, 'source_set_sha256': digest(files),
-            'files': files, 'games': len(self.manifest['episodes']),
-            'accepted_decisions': self.accepted_decisions, 'closure_counts': self.closure_counts,
-            'missing_replays': self.missing_replays, 'runtime_binding_sha256': registry.state['runtime_binding_sha256'],
-            'player_producer': actual['producer'], 'capture_authority_sha256': collection.capture_sha256,
+            'files': files, 'games': len(manifest['episodes']),
+            'accepted_decisions': self._accepted_decisions, 'closure_counts': self._closure_counts,
+            'missing_replays': self._missing_replays, 'runtime_binding_sha256': manifest['runtime_binding_sha256'],
+            'player_producer': manifest['player_producer'], 'capture_authority_sha256': collection.capture_sha256,
             'collection_retirement_sha256': collection.retirement_sha256,
             'writer_retirement': {'schema_version': 1, 'kind': 'rust-player-writer-retirement-v1',
-                'run_id': registry.state['run_id'], 'batch_id': self.plan.linkage['batch_id'],
+                'run_id': registry.state['run_id'], 'batch_id': batch_id,
                 'descriptor_sha256': collection.pending.descriptor_sha256,
                 'writer_thread_identity': collection.writer.thread_identity, 'writer_joined': True,
                 'cleanup_errors': list(collection.writer.cleanup_errors)},
@@ -614,20 +657,20 @@ class RustPlayerSource:
                 'database_sha256': storage['database_sha256'], 'seal_id': storage['seal_id'],
                 'logical_sha256': storage['logical_sha256']},
             'snapshot_identity': self.parent.identity, 'episode_digests': self._episode_digests,
-            'source_correspondence': digest(correspondence), 'service_usage': self.manifest['service_usage']}
+            'source_correspondence': digest(correspondence), 'service_usage': manifest['service_usage']}
         if registry.hpo:
             from gf_common.hpo import selected_locations
             training = registry.local.learner.training
-            locations = selected_locations(self.selection)
+            locations = selected_locations(self._selection)
             proof.update(schema_version=7, kind='rust-player-hpo-source-proof-v1',
-                origin='producer-owned-v1', encoder=source_encoder(registry.state['effective_config']), selection=self.selection,
-                selection_sha256=digest(self.selection), replay_reconciled=True,
-                expected_optimizer_step_delta=self._numeric.metadata['expected_optimizer_step_delta'],
+                origin='producer-owned-v1', encoder=source_encoder(manifest['config']), selection=self._selection,
+                selection_sha256=digest(self._selection), replay_reconciled=True,
+                expected_optimizer_step_delta=self._optimizer_step_delta,
                 context_costs={'context_decisions': training.epochs * sum(position + 1 for _, position in locations),
                     'suffix_decisions': training.epochs * sum(min(position + 1, training.tbptt_length) for _, position in locations)})
         if mode is not None:
             proof.update(schema_version=8 if registry.hpo else 5, ppo_source=mode,
-                pack_verification=collection.pack_verification, training_episodes=self.manifest['training_episodes'])
+                pack_verification=storage, training_episodes=manifest['training_episodes'])
         validate_record_shape(proof, 'proof', hpo=registry.hpo)
         self._charges.append(registry.budget.reserve(32 * json_bound(proof) + 65536))
         return canonical(proof)
@@ -662,20 +705,26 @@ class RustPlayerSource:
                 or self._digests() != self._episode_digests
                 or output != registry.directory / 'artifacts' / f'{registry.state["updates"] + 1:06}'):
             raise ContractError('actual unchanged single-use persisted Source/local generation required')
-        for original in self._numeric_originals.values():
-            original.recheck()
-        if canonical(json.loads(self._numeric_originals['rollout.json'].read(
-                registry.config.preprocessing.max_source_file_mib * 1024**2))) != self._numeric_metadata:
-            raise ContractError('actual persisted numeric metadata changed')
-        if self.collection.pack_verification is not None:
+        native = self.collection.pack_verification is not None
+        limit = registry.config.preprocessing.max_source_file_mib * 1024**2
+        for name, original in self._numeric_originals.items():
+            if native and name == 'rollout.json':
+                if original.identity.st_size > limit:
+                    raise ValueError('original file exceeds admission')
+                original.verify_contents()
+            else:
+                original.recheck()
+        if native:
             self.require()  # Recheck the same held Pack after the numeric read interval.
+        elif canonical(json.loads(self._numeric_originals['rollout.json'].read(limit))) != self._numeric_metadata:
+            raise ContractError('actual persisted numeric metadata changed')
         before = local.learner.steps
         self.state = 'UPDATING'  # Failures are terminal; no retry resets Adam/RNG.
         try:
             metrics = local.update_owned(self._numeric) if registry.hpo else local._update_from_source(self)
             from gf_training.group_pack_resources import remaining
             remaining(self.plan.execution_deadline)
-            delta = (self._numeric.metadata['expected_optimizer_step_delta'] if registry.hpo
+            delta = (self._optimizer_step_delta if registry.hpo
                 else ordinary_ppo_update(registry.config.training).optimizer_step_delta(self.decision_count))
             if local.learner.steps != before + delta:
                 raise ContractError('actual local optimizer delta differs from frozen PPO recipe')
@@ -705,15 +754,15 @@ class RustPlayerSource:
                 or update['parent_snapshot_identity'] != self.parent.identity
                 or update['result_snapshot_identity'] != policy.identity
                 or update['accepted_decisions'] != self.decision_count
-                or canonical(update['numeric_files']) != canonical(self.numeric_files)
-                or update['numeric_sha256'] != self.numeric_files['rollout.json']
+                or canonical(update['numeric_files']) != canonical(self._numeric_files)
+                or update['numeric_sha256'] != self._numeric_files['rollout.json']
                 or update['collection_manifest_sha256'] != self.collection.manifest_sha256
                 or canonical(update['source_proof']) != self._proof_json
                 or canonical(update['metrics']) != self.metrics
                 or update['runtime_binding_sha256'] != registry.state['runtime_binding_sha256']
-                or canonical(update['policy_bindings']) != canonical(self.manifest['policy_bindings'])
-                or canonical(update['learner_seats']) != canonical(self.plan.linkage['learner_seats'])
-                or update['batch_id'] != self.plan.linkage['batch_id']
+                or canonical(update['policy_bindings']) != canonical(self._manifest['policy_bindings'])
+                or canonical(update['learner_seats']) != canonical(self._manifest['linkage']['learner_seats'])
+                or update['batch_id'] != self._manifest['linkage']['batch_id']
                 or update['actual_games'] != games
                 or update['planned_games'] != games
                 or update['collection_retirement_sha256'] != self.collection.retirement_sha256):
@@ -737,7 +786,7 @@ class RustPlayerSource:
             # Keep this SAME actual Source grant and owner until positive device
             # retirement; poison alone does not fund retained CPU graphs.
             raise BufferError('actual failed operation still owns Source aliases/funding')
-        self._rollout, self._records, self.manifest = None, (), None
+        self._rollout, self._records, self._manifest = None, (), None
         if self._numeric is not None:
             self._numeric.close()
             self._numeric.require_retired()
@@ -760,7 +809,7 @@ class RustEmptyCollection:
     """Actual all-natural zero-selection DATA owner; no numeric/update authority."""
     collection: Any
     registry: Any
-    plan: Any
+    _plan: Any
     parent: Any
     state: str
     _cleanup_children: list[Any]
@@ -768,17 +817,41 @@ class RustEmptyCollection:
     _pool_hold: Any
     _records: Any
     originals: RustPlayerOriginals | None
-    manifest: Any
-    accepted_decisions: int
-    closure_counts: Json
-    missing_replays: list[str]
-    selection: Json
+    _manifest: Any
+    _accepted_decisions: int
+    _closure_counts: Json
+    _missing_replays: list[str]
+    _selection: Json
     _training_files: Json
     _files_charge: Any = None
 
     def __init__(self, issuer: object) -> None:
         if issuer is not _SOURCE_ISSUER:
             raise ContractError('actual inspected all-natural collection required')
+
+    @property
+    def plan(self) -> Any:
+        return self._plan
+
+    @property
+    def manifest(self) -> Json:
+        return deepcopy(self._manifest)
+
+    @property
+    def selection(self) -> Json:
+        return deepcopy(self._selection)
+
+    @property
+    def accepted_decisions(self) -> int:
+        return self._accepted_decisions
+
+    @property
+    def closure_counts(self) -> Json:
+        return dict(self._closure_counts)
+
+    @property
+    def missing_replays(self) -> list[str]:
+        return list(self._missing_replays)
 
     @classmethod
     def _inspect(cls, collection: Any) -> Any:
@@ -794,13 +867,13 @@ class RustEmptyCollection:
         if registry.pending is not None:
             raise ContractError('actual unused Source transaction required')
         result = cls(_SOURCE_ISSUER)
-        result.collection, result.registry, result.plan = collection, registry, plan
+        result.collection, result.registry, result._plan = collection, registry, plan
         result.parent = registry.current
         result.state = 'INSPECTING'
         registry.pending = result  # Retain actual partially acquired owner on error.
         result._cleanup_children = []
         result._parent_lease = result._pool_hold = None
-        result._records, result.manifest = (), None
+        result._records, result._manifest = (), None
         result.originals = None
         try:
             result._parent_lease = result.parent.retain(result)
@@ -812,7 +885,7 @@ class RustEmptyCollection:
             owner = collection.open()
             result.originals = owner
             with owner._ordinary_inspection(result) if not registry.hpo else nullcontext():
-                manifest = collection.manifest
+                manifest = collection._checked_manifest()
                 actual = registry.admission.observation
                 if (digest(manifest) != collection.manifest_sha256
                         or manifest['runtime_binding_sha256'] != registry.state['runtime_binding_sha256']
@@ -829,12 +902,12 @@ class RustEmptyCollection:
                 seats = plan.linkage['learner_seats']
                 games = role.games if registry.hpo else ordinary_ppo_update(registry.config.training).collection_games
                 records = learner_records(outputs, seats, closure, missing, games=games)
-            result.manifest, result._records = manifest, records
-            result.accepted_decisions = accepted
-            result.closure_counts, result.missing_replays = closure, missing
+            result._manifest, result._records = manifest, records
+            result._accepted_decisions = accepted
+            result._closure_counts, result._missing_replays = closure, missing
             if registry.hpo:
                 from gf_training.hpo_collection import selection_for_counts
-                result.selection = selection_for_counts(tuple(len(record.frames) for record in records),
+                result._selection = selection_for_counts(tuple(len(record.frames) for record in records),
                     learning_seed=registry.state['seed'], batch=registry.state['updates'],
                     decision_budget=registry.config.hpo_spec['decision_budget'], used_before=registry.state['used_decisions'])
             result.state = 'SEALED'
@@ -849,22 +922,19 @@ class RustEmptyCollection:
         from gf_training.hpo_collection import selection_for_counts
 
         collection, registry, plan = self.collection, self.registry, self.plan
-        manifest = collection.manifest
+        manifest = collection._checked_manifest()
         actual = registry.admission.observation
         if (source_mode(registry.state['effective_config']) is None
-                or digest(manifest) != collection.manifest_sha256
                 or manifest['runtime_binding_sha256'] != registry.state['runtime_binding_sha256']
                 or manifest['player_producer'] != actual['producer']
-                or digest(manifest['capture_authority']) != collection.capture_sha256
-                or digest(manifest['logical_retirement']) != collection.retirement_sha256
                 or manifest['status'] != 'complete'):
             raise ContractError('actual native training collection identity/runtime/capture differs')
         _check_collection_parent(manifest, registry.state, plan)
-        self.manifest = manifest
-        self.accepted_decisions = sum(episode['decisions'] for episode in manifest['episodes'])
-        self.closure_counts, self.missing_replays = {'natural': len(collection.training)}, []
+        self._manifest = manifest
+        self._accepted_decisions = sum(episode['decisions'] for episode in manifest['episodes'])
+        self._closure_counts, self._missing_replays = {'natural': len(collection._training)}, []
         if registry.hpo:
-            self.selection = selection_for_counts(tuple(len(episode.rows) for episode in collection.training),
+            self._selection = selection_for_counts(tuple(len(episode.rows) for episode in collection._training),
                 learning_seed=registry.state['seed'], batch=registry.state['updates'],
                 decision_budget=registry.config.hpo_spec['decision_budget'], used_before=registry.state['used_decisions'])
         with collection.pending.view() as view:
@@ -892,7 +962,7 @@ class RustEmptyCollection:
     @property
     def collected_decisions(self) -> int:
         if self.collection.pack_verification is not None:
-            return sum(len(episode.rows) for episode in self.collection.training)
+            return sum(len(episode.rows) for episode in self.collection._training)
         return sum(len(record.frames) for record in self._records)
 
     @property
@@ -909,27 +979,27 @@ class RustEmptyCollection:
 
     def empty_marker(self) -> Json:
         self.require()
-        if not self.registry.hpo or self.collected_decisions or self.selection['used_decisions']:
+        if not self.registry.hpo or self.collected_decisions or self._selection['used_decisions']:
             raise ContractError('actual zero learner collection required')
         pending = self.collection.pending
         pending.recheck()
-        result = {'batch_id': self.plan.linkage['batch_id'],
+        result = {'batch_id': self._manifest['linkage']['batch_id'],
             'collection_generation': self.parent.generation,
             'manifest_path': str(pending.directory / 'manifest.json'),
             'manifest_sha256': self.collection.manifest_sha256,
             'descriptor_path': str(pending.path), 'descriptor_sha256': pending.descriptor_sha256,
             'learner_decisions': 0}
         if self.collection.pack_verification is not None:
-            result.update(ppo_source=source_mode(self.registry.state['effective_config']),
+            result.update(ppo_source=source_mode(self._manifest['config']),
                 pack_verification=self.collection.pack_verification, snapshot_identity=self.parent.identity,
-                training_episodes=self.manifest['training_episodes'], policy_bindings=self.manifest['policy_bindings'],
-                schedule=self.manifest['schedule'], service_usage=self.manifest['service_usage'])
-        return result
+                training_episodes=self._manifest['training_episodes'], policy_bindings=self._manifest['policy_bindings'],
+                schedule=self._manifest['schedule'], service_usage=self._manifest['service_usage'])
+        return deepcopy(result)
 
     def close(self) -> None:
         if self.state == 'CLOSED':
             return
-        self._records, self.manifest = (), None
+        self._records, self._manifest = (), None
         if self._files_charge is not None:
             self._training_files = {}
             self._files_charge.close()

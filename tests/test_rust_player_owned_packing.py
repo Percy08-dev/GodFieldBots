@@ -39,7 +39,7 @@ def source_data():
     source = RustPlayerSource.__new__(RustPlayerSource)
     events = []
     source._records, source.state = records(), 'SEALED'
-    source.plan = SimpleNamespace(execution_deadline=time.monotonic()+30,
+    source._plan = SimpleNamespace(execution_deadline=time.monotonic()+30,
         linkage={'collection_generation': 0})
     source.parent = SimpleNamespace(generation=0, require=lambda: events.append('parent'))
     learner = SimpleNamespace(model=model3(), _context=SimpleNamespace(rules=RULES))

@@ -8,6 +8,7 @@ search DTO dependency, rejection probing, future draw or hidden-state inference.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -76,6 +77,12 @@ def parse_card_instance_rules(raw: Json) -> CardInstanceRules:
 def rule_signature(contract: CardInstanceContract, rules: CardInstanceRules) -> str:
     if type(contract) is not CardInstanceContract or type(rules) is not CardInstanceRules:
         raise ContractError("explicit closed card-instance contract and rules required")
+    return _rule_signature(contract, rules)
+
+
+@lru_cache(maxsize=16)
+def _rule_signature(contract: CardInstanceContract, rules: CardInstanceRules) -> str:
+    # One immutable rules tuple is authorized for each closed release profile.
     parse_card_instance_contract(asdict(contract))
     parse_card_instance_rules(asdict(rules))
     return digest(

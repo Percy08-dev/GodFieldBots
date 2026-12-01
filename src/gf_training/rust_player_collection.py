@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import os
 import shutil
 import tempfile
 import traceback
+from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -57,16 +57,48 @@ class RustCollectedBatch:
                  manifest: Json | None = None, report: Json | None = None, metadata_lease: Any = None) -> None:
         if issuer is not _ISSUER:
             raise ContractError("actual native/writer collection owner required")
-        self.collector, self.registry, self.plan = collector, collector.registry, plan
-        self.writer, self.pending = writer, pending
-        self.directory, self.manifest_sha256 = plan.output, manifest_sha256
-        self.capture_sha256, self.retirement_sha256 = capture_sha256, retirement_sha256
+        self.collector, self.registry, self._plan = collector, collector.registry, plan
+        self._writer, self._pending = writer, pending
+        self._directory, self._manifest_sha256 = plan.output, manifest_sha256
+        self._capture_sha256, self._retirement_sha256 = capture_sha256, retirement_sha256
         self.originals: RustPlayerOriginals | None = None
-        self.training = training
-        self.pack_verification = pack_verification
+        self._training = training
+        self._pack_verification = pack_verification
         self._manifest, self._report, self._metadata_lease = manifest, report, metadata_lease
         self._closed = False
         self._cleanup_children: list[Any] = []
+
+    @property
+    def directory(self) -> Path:
+        return self._directory
+
+    @property
+    def plan(self) -> Any:
+        return self._plan
+
+    @property
+    def writer(self) -> RustPlayerStorage:
+        return self._writer
+
+    @property
+    def pending(self) -> Any:
+        return self._pending
+
+    @property
+    def manifest_sha256(self) -> str:
+        return self._manifest_sha256
+
+    @property
+    def capture_sha256(self) -> str:
+        return self._capture_sha256
+
+    @property
+    def retirement_sha256(self) -> str:
+        return self._retirement_sha256
+
+    @property
+    def pack_verification(self) -> Json | None:
+        return None if self._pack_verification is None else dict(self._pack_verification)
 
     def require(self, registry: RustRunRegistry, plan: Any) -> None:
         registry.require()
@@ -79,7 +111,7 @@ class RustCollectedBatch:
 
     def open(self) -> RustPlayerOriginals:
         self.require(self.registry, self.plan)
-        if self.pack_verification is not None:
+        if self._pack_verification is not None:
             raise ContractError("live native training collection has no decoded Pack owner")
         if self.originals is None:
             try:
@@ -91,31 +123,49 @@ class RustCollectedBatch:
                 raise
         return self.originals
 
-    @property
-    def manifest(self) -> Json:
-        if self.pack_verification is not None:
+    def _checked_manifest(self) -> Json:
+        if self._pack_verification is not None:
             self.require(self.registry, self.plan)
             assert self._manifest is not None
             return self._manifest
-        return self.open().object(self.open().root / "manifest.json")
+        owner = self.open()
+        return owner.object(owner.root / "manifest.json")
 
-    @property
-    def report(self) -> Json:
-        if self.pack_verification is not None:
+    def _checked_report(self) -> Json:
+        if self._pack_verification is not None:
             self.require(self.registry, self.plan)
             assert self._report is not None
             return self._report
-        return self.open().object(self.open().root / "report.json")
+        owner = self.open()
+        return owner.object(owner.root / "report.json")
+
+    @property
+    def manifest(self) -> Json:
+        manifest = self._checked_manifest()
+        return deepcopy(manifest) if self._pack_verification is not None else manifest
+
+    @property
+    def report(self) -> Json:
+        report = self._checked_report()
+        return deepcopy(report) if self._pack_verification is not None else report
+
+    @property
+    def comparison_valid(self) -> bool:
+        return self._checked_report().get('comparison_valid') is True
+
+    def schedule_and_bindings(self) -> Json:
+        manifest = self._checked_manifest()
+        return deepcopy({key: manifest.get(key) for key in ('schedule', 'policy_bindings')})
 
     def close(self) -> None:
         if self._closed:
             return
         from gf_training.group_pack_resources import close_resources
         close_resources(self, [self.originals, self.pending])
-        self._manifest = self._report = None
-        for episode in self.training:
+        self._manifest = self._report = self._pack_verification = None
+        for episode in self._training:
             episode.close()
-        self.training = ()
+        self._training = ()
         if self._metadata_lease is not None:
             self._metadata_lease.close()
             self._metadata_lease = None
@@ -419,14 +469,9 @@ class RustPlayerCollector:
         if work is None:
             evidence.preflight()
 
-        def store(name: str, value: Json, *, batch: list[tuple[str, bytes]] | None = None) -> tuple[str, int]:
+        def control_bytes(name: str, value: Json) -> bytes:
             controls.json(name, value)
-            data = controls.chunks[name][0][0]
-            if batch is None:
-                writer.store_control(name, data)
-            else:
-                batch.append((name, data))
-            return hashlib.sha256(data).hexdigest(), len(data)
+            return controls.chunks[name][0][0]
 
         try:
             if work is not None:
@@ -456,17 +501,18 @@ class RustPlayerCollector:
                 "generation": self.registry.state["updates"], "invocation_id": actual["invocation_id"],
                 "service_id": self.registry.service_id, "active_policy_references": 0, "native_pending": 0,
                 "started_producers": 0, "gpu_fenced": True, "counters": end_counters}
+            admission_sha = digest(actual)
             retirement = {"schema_version": 1, "kind": "rust-player-collection-retirement-v1",
                 "run_id": self.registry.state["run_id"], "batch_id": plan.linkage["batch_id"],
                 "generation": self.registry.state["updates"], "invocation_id": actual["invocation_id"],
-                "admission_sha256": digest(actual), "runtime_binding_sha256": self.registry.state["runtime_binding_sha256"],
+                "admission_sha256": admission_sha, "runtime_binding_sha256": self.registry.state["runtime_binding_sha256"],
                 "service_id": self.registry.service_id, "episode_ids": [key[2] for key in keys],
                 "completed_reports": reports, "accepted_records_sha256": digest(accepted),
                 "service_settlement": settlement, "service_settlement_sha256": digest(settlement), "gpu_fenced": True}
             capture = {"schema_version": 1, "kind": "rust-player-capture-authority-v1",
                 "actor_protocol_version": 11, "run_id": self.registry.state["run_id"],
                 "batch_id": plan.linkage["batch_id"], "generation": self.registry.state["updates"],
-                "invocation_id": actual["invocation_id"], "admission_sha256": digest(actual),
+                "invocation_id": actual["invocation_id"], "admission_sha256": admission_sha,
                 "runtime_binding_sha256": self.registry.state["runtime_binding_sha256"],
                 "encoding_contexts_sha256": digest([bound_contexts[i] for i in range(len(plan.groups))]),
                 "accepted_records": accepted, "completed_reports_sha256": digest(reports)}
@@ -483,11 +529,17 @@ class RustPlayerCollector:
                     health=health, decisions=report["decisions"]))
                 rows.append(result)
                 name = episode.episode_id + "/result.json"
-                checksum, size = store(name, result, batch=result_batch)
-                result_files.append({"path": name, "sha256": checksum, "bytes": size})
+                data = control_bytes(name, result)
+                if result_batch is None:
+                    checksum, size = writer.store_control(name, data)
+                    result_files.append({"path": name, "sha256": checksum, "bytes": size})
+                else:
+                    result_batch.append((name, data))
             if result_batch is not None:
                 # RecordingArtifacts owns these same blobs until original writer retirement.
-                writer.store_controls(tuple(result_batch))
+                result_receipts = writer.store_controls(tuple(result_batch))
+                result_files = [{"path": name, "sha256": checksum, "bytes": size}
+                    for (name, _), (checksum, size) in zip(result_batch, result_receipts, strict=True)]
             del result_batch
             healthy = (all(row["end_kind"] == "natural" and row["failure"] is None and not any(row["health"].values())
                 for row in rows) and all(not group_health_failures(completed_groups[i]) for i in completed_groups)
@@ -497,20 +549,21 @@ class RustPlayerCollector:
                 "natural_denominator": sum(row["end_kind"] == "natural" for row in rows),
                 "episodes": rows, "failures": {} if healthy else {"unqualified_collection": 1},
                 "health_failures": {}, "group_health_failures": {}}
-            report_sha, _ = store("report.json", report)
+            report_sha, _ = writer.store_control("report.json", control_bytes("report.json", report))
             inventory = writer.inventory()
             self._inventory = inventory
             files = [{"path": name, "bytes": size, "sha256": checksum} for name, size, checksum in inventory.rows] + result_files
+            capture_sha, retirement_sha = digest(capture), digest(retirement)
             usage = {"schema_version": 1, "kind": "rust-player-inference-usage-v1",
                 "run_id": self.registry.state["run_id"], "invocation_id": actual["invocation_id"],
-                "service_id": self.registry.service_id, "admission_sha256": digest(actual),
+                "service_id": self.registry.service_id, "admission_sha256": admission_sha,
                 "runtime_binding_sha256": self.registry.state["runtime_binding_sha256"],
                 "config_sha256": self.registry.state["config_sha256"], "generation": self.registry.state["updates"],
                 "batch_id": plan.linkage["batch_id"], "start": start_counters, "end": end_counters,
                 "bindings": {label: {"checkpoint": binding.policy_options["expected_manifest_digest"],
                     "token": self.registry.cache[int(Path(binding.policy_options["checkpoint"]).name)]["binding"]["token"]}
                     for label, binding in plan.bindings.items() if binding.model_id in LEARNED_POLICY_KINDS},
-                "collection_retirement_sha256": digest(retirement)}
+                "collection_retirement_sha256": retirement_sha}
             manifest = {"schema_version": 11 if self.registry.hpo else 10, "kind": "card-instance-collection",
                 "command": "collect", "status": "complete" if healthy else "incomplete",
                 "run_id": self.registry.state["run_id"], "config": self.registry.state["effective_config"],
@@ -551,6 +604,10 @@ class RustPlayerCollector:
                             or fact['decisions'] > row['decisions']):
                         raise ContractError("committed training evidence differs from planned game/report")
                 manifest.update(schema_version=13 if self.registry.hpo else 12, training_episodes=training_facts)
+                # These fields borrow registry, plan or Simulator owner controls.
+                # The other fields are materialized here or transferred by execution.
+                manifest.update(deepcopy({key: manifest[key] for key in ('config', 'inputs', 'code',
+                    'runtime_evidence', 'groups', 'neural_inputs', 'linkage', 'player_producer')}))
             if getattr(self.config.server, "shared_max_active_games", None) is not None:
                 from gf_training.card_instance_collection_source import (
                     validate_shared_testserver_collection,
@@ -558,8 +615,7 @@ class RustPlayerCollector:
 
                 validate_shared_testserver_collection(manifest)
             validate_record_shape(manifest, "collection", hpo=self.registry.hpo)
-            manifest_sha, _ = store("manifest.json", manifest)
-            capture_sha, retirement_sha = digest(capture), digest(retirement)
+            manifest_sha, _ = writer.store_control("manifest.json", control_bytes("manifest.json", manifest))
             await asyncio.to_thread(writer.seal)
             await asyncio.to_thread(writer.join)
             extras: Json = {}

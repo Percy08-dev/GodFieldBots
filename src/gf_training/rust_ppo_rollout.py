@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
-from dataclasses import asdict
+import os
+from copy import deepcopy
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -11,14 +14,15 @@ from typing import Any
 import numpy as np
 
 from gf_common.artifacts import json_bound
-from gf_common.domain import ContractError, Json, digest, integer
+from gf_common.checkpoint_mirror import file_identity
+from gf_common.domain import ContractError, Json, canonical, digest, integer
 from gf_common.hpo import optimizer_delta, selected_locations
 from gf_common.rust_ppo_source import NATIVE_HPO_ROLLOUT_SCHEMA, NATIVE_ROLLOUT_SCHEMA, source_mode
-from gf_models.arrays import sha256
 from gf_models.pt import pack_rollout, payload_files, rollout_pack_bytes, save_pt
 from gf_models.sharded_arrays import (
+    MAX_MANIFEST_BYTES,
     create_output_directory,
-    write_owned_json,
+    preflight_outputs,
 )
 from gf_models.structured_artifacts import semantics_v3
 from gf_models.structured_config import (
@@ -29,6 +33,33 @@ from gf_models.structured_config import (
 from gf_models.structured_learning import FrameStagingPlan, PackedLearningWindow, slab_plan
 from gf_training.hpo_update_planning import HistoryWindowPlan
 from gf_training.structured_rollout import _hpo_semantics, _RolloutContext
+
+
+@dataclass(frozen=True)
+class _RolloutControlReceipt:
+    size: int
+    sha256: str
+    identity: tuple[int, ...]
+
+
+def _write_rollout_control(path: Path, metadata: Json) -> _RolloutControlReceipt:
+    data = canonical(metadata).encode('utf-8')
+    size = len(data) + 1
+    if size > MAX_MANIFEST_BYTES:
+        raise ContractError('complete JSON manifest exceeds byte bound')
+    temporary = path.with_suffix(path.suffix + '.tmp')
+    preflight_outputs(path.parent, [path.name, temporary.name])
+    with temporary.open('xb') as writer:
+        writer.write(data)
+        writer.write(b'\n')
+        writer.flush()
+        checksum = hashlib.sha256(data)
+        checksum.update(b'\n')
+        temporary.replace(path)
+        identity = file_identity(os.fstat(writer.fileno()))
+        if identity[2] != size or file_identity(path.lstat()) != identity:
+            raise ContractError('published numeric control differs from the actual writer inode')
+    return _RolloutControlReceipt(size, checksum.hexdigest(), identity)
 
 
 class _RustTrainingRollout:
@@ -59,10 +90,11 @@ class _RustTrainingRollout:
         self._context = _RolloutContext(registry.config.actions, learner._context.rules)
         self.input_binding = self._context.classification()
         self.action_config_hash = digest(asdict(self._context.actions))
-        self.collected_decisions = sum(len(episode.rows) for episode in collection.training)
-        selected = selected_locations(source.selection) if registry.hpo else None
+        episodes = collection._training
+        self.collected_decisions = sum(len(episode.rows) for episode in episodes)
+        selected = selected_locations(source._selection) if registry.hpo else None
         self.locations = selected if selected is not None else tuple(
-            (index, pos) for index, episode in enumerate(collection.training) for pos in range(len(episode.rows)))
+            (index, pos) for index, episode in enumerate(episodes) for pos in range(len(episode.rows)))
         self.used_decisions = len(self.locations)
         self._episodes: tuple[Any, ...] = ()
         self._scalars: tuple[Any, ...] = ()
@@ -72,7 +104,7 @@ class _RustTrainingRollout:
         self._charge = None
         self._numeric_limit = (registry.config.hpo_spec['operating']['numeric_budget_bytes']
             if registry.hpo else self.model.resources.max_owned_bytes)
-        mode = source_mode(registry.state['effective_config'])
+        mode = source_mode(source._manifest['config'])
         if mode is None or collection.pack_verification is None or not self.locations:
             raise ContractError('native numerics require nonempty verified training collection')
         # Existing grouping plan budget covers Python per-decision views, names,
@@ -81,11 +113,11 @@ class _RustTrainingRollout:
         self._charge = self._budget.reserve(planning)
         try:
             self._native = gf_native._build_player_ppo_batch(
-                [episode.native for episode in collection.training],
+                [episode.native for episode in episodes],
                 self.training.gae_lambda if self.training is not None else .95,
                 list(selected) if selected is not None else None, self._deadline)
             self.resident_bytes = self._native.resident_bytes
-            self._prepare(collection.training, mode, source.selection if registry.hpo else None)
+            self._prepare(episodes, mode, source._selection if registry.hpo else None)
             self._state = 'SEALED'
         except BaseException:
             self.close()
@@ -95,7 +127,7 @@ class _RustTrainingRollout:
         assert self._native is not None and self._charge is not None
         owned = self._charge.size
         layout = self._context.layout
-        classification = self.input_binding
+        classification = deepcopy(self.input_binding)
         signature = recorded_token_signature(self.model, layout=layout)
         metadata = []
         token_episodes = []
@@ -148,7 +180,7 @@ class _RustTrainingRollout:
             token_episodes.append((tuple(frames), tuple(candidates)))
             metadata.append({**classification, 'actor': episode.facts['viewer'],
                 'episode': episode.facts['episode_id'], 'boundary': asdict(episode.boundary),
-                'end_kind': 'natural', 'outcome': episode.outcome, 'reason': None, 'raw_blocks': raw_blocks,
+                'end_kind': 'natural', 'outcome': deepcopy(episode.outcome), 'reason': None, 'raw_blocks': raw_blocks,
                 'frames': entries, 'has_targets': has_targets})
         if len(labels) != 1:
             raise ContractError('one frozen learner policy required across native trajectories')
@@ -157,21 +189,21 @@ class _RustTrainingRollout:
             'kind': 'structured-rollout',
             **classification, 'architecture_identity': recorded_architecture_identity(self.model, layout=layout),
             'action_config_hash': self.action_config_hash, 'policy_version': labels.pop(),
-            'decision_count': self.used_decisions, 'episodes': metadata, 'ppo_source': mode}
+            'decision_count': self.used_decisions, 'episodes': metadata, 'ppo_source': dict(mode)}
         if selection is None:
-            self._metadata.update(semantics_v3(self.model, layout=layout,
-                action_contract=self._context.actions.action_contract, rules=self._context.rules))
+            self._metadata.update(deepcopy(semantics_v3(self.model, layout=layout,
+                action_contract=self._context.actions.action_contract, rules=self._context.rules)))
         else:
             assert self.training is not None
-            self._metadata.update(_hpo_semantics(self.model, self._context),
+            self._metadata.update(deepcopy(_hpo_semantics(self.model, self._context)),
                 origin='producer-owned-v1', encoder='canonical-rust', snapshot_identity=self._snapshot_owner.identity,
-                training_recipe=asdict(self.training), selection=selection,
+                training_recipe=asdict(self.training), selection=deepcopy(selection),
                 expected_optimizer_step_delta=optimizer_delta(self.used_decisions,
                     epochs=self.training.epochs, minibatch_size=self.training.minibatch_size))
 
     @property
-    def metadata(self) -> Json:
-        return self._metadata
+    def expected_optimizer_step_delta(self) -> int | None:
+        return self._expected_optimizer_step_delta
 
     def __len__(self) -> int:
         return self.used_decisions
@@ -267,15 +299,17 @@ class _RustTrainingRollout:
         with self._budget.reserve(scratch):
             self._check()
             create_output_directory(directory, 'rollout.json')
-            self.file_identities: dict[str, tuple[int, ...]] = {}
+            self._file_identities: dict[str, tuple[int, ...]] = {}
             self._metadata['data'] = save_pt(directory, 'rollout', pack_rollout(self._arrays),
-                identities=self.file_identities)
-            write_owned_json(directory / 'rollout.json', self._metadata)
-            files = {**payload_files(self._metadata['data'], 'rollout'), 'rollout.json': sha256(directory / 'rollout.json')}
+                identities=self._file_identities)
+            self._control_receipt = _write_rollout_control(directory / 'rollout.json', self._metadata)
+            files = {**payload_files(self._metadata['data'], 'rollout'), 'rollout.json': self._control_receipt.sha256}
             self._check()
+        metadata, self._metadata = self._metadata, {}
+        self._expected_optimizer_step_delta = metadata.get('expected_optimizer_step_delta')
         self._arrays.clear()
         self._state = 'PERSISTED'
-        return self.metadata, files
+        return metadata, files
 
     def _begin_update(self) -> None:
         if self._state != 'PERSISTED':

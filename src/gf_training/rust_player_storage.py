@@ -954,8 +954,20 @@ class RustPendingDescriptor:
         self._exports = 0
         self._files_closed = False
         self._lock = threading.RLock()
-        self.path, self.directory = owner.path, owner.directory
-        self.descriptor_sha256 = hashlib.sha256(owner.raw).hexdigest()
+        self._path, self._directory = owner.path, owner.directory
+        self._descriptor_sha256 = hashlib.sha256(owner.raw).hexdigest()
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    @property
+    def directory(self) -> Path:
+        return self._directory
+
+    @property
+    def descriptor_sha256(self) -> str:
+        return self._descriptor_sha256
 
     def recheck(self) -> None:
         with self._lock:
@@ -1370,15 +1382,13 @@ class RustPlayerStorage:
         if type(data) is not bytes or len(data) > min(self.settings.max_pack_bytes, 64 * MIB):
             raise ValueError("invalid control bytes")
 
-    def store_control(self, name: str, data: bytes) -> None:
-        self._check_control(name, data)
-        self._rpc("control", (name, data))
+    def store_control(self, name: str, data: bytes) -> tuple[str, int]:
+        return self.store_controls(((name, data),))[0]
 
-    def store_controls(self, values: tuple[tuple[str, bytes], ...]) -> None:
+    def store_controls(self, values: tuple[tuple[str, bytes], ...]) -> tuple[tuple[str, int], ...]:
         for name, data in values:
             self._check_control(name, data)
-        if values:
-            self._rpc("controls", values)
+        return self._rpc("controls", values) if values else ()
 
     def inventory(self) -> RustWriterInventory:
         """Ordered raw-member index; partial groups cannot issue a snapshot."""
@@ -1391,7 +1401,7 @@ class RustPlayerStorage:
         if (not self.training or inventory._closed or inventory._loan.workspace is not self._workspace_lease
                 or set(episode_ids) != self._training_episodes.keys() or len(set(episode_ids)) != len(episode_ids)):
             raise ContractError("complete committed learner trajectories required")
-        rows = [self._training_episodes[episode].facts for episode in episode_ids]
+        rows = [dict(self._training_episodes[episode].facts) for episode in episode_ids]
         if len({row['game_id'] for row in rows}) != len(rows):
             raise ContractError("duplicate learner trajectory game identity")
         return rows
@@ -1869,15 +1879,9 @@ class RustPlayerStorage:
                     command.accepted = True
                     command.done.set()
                     self._commit(self.group_for[episode])
-                elif command.kind == "control":
-                    name, data = command.value
-                    self._db("control", data, name=name)
-                    del data
-                    command.accepted = True
-                    command.done.set()
                 elif command.kind == "controls":
                     assert self._database is not None
-                    self._database.execute_controls(self._request, command.value)
+                    command.result = self._database.execute_controls(self._request, command.value)
                     self._request += 1
                     command.accepted = True
                     command.done.set()

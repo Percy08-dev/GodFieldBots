@@ -225,8 +225,8 @@ def test_numeric_handoff_rejects_same_size_replacement(tmp_path: Path) -> None:
     replacement.write_bytes(path.read_bytes())
     replacement.replace(path)
     source = RustPlayerSource.__new__(RustPlayerSource)
-    source.plan = SimpleNamespace(execution_deadline=float('inf'))
-    source.numeric_files = {'rollout.pt': receipt['sha256']}
+    source._plan = SimpleNamespace(execution_deadline=float('inf'))
+    source._numeric_files = {'rollout.pt': receipt['sha256']}
     source._numeric_originals = {}
     try:
         with pytest.raises(ContractError, match='differs from the actual writer'):

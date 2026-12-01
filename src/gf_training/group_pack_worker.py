@@ -175,7 +175,8 @@ class GroupPackDatabase:
         command = self.prepare(request, pack.size)
         self._execute(request, None, command, native_pack=pack)
 
-    def execute_controls(self, request_id: int, values: tuple[tuple[str, bytes], ...]) -> None:
+    def execute_controls(self, request_id: int,
+                         values: tuple[tuple[str, bytes], ...]) -> tuple[tuple[str, int], ...]:
         """Batch controls retained by the same-process writer on its original thread."""
         if self.finished:
             raise ValueError("Writer already finished")
@@ -190,10 +191,11 @@ class GroupPackDatabase:
         if any(type(data) is not bytes or len(data) > limit for _, data in values):
             raise ValueError("control exceeds bound")
         try:
-            store_controls(self.db, values, deadline=self.deadline)
+            receipts = store_controls(self.db, values, deadline=self.deadline)
             self.database_original.recheck()
             remaining(self.deadline)
             self.request_id += 1
+            return receipts
         except BaseException as error:
             _retain_failure(self, error)
             raise

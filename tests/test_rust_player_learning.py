@@ -1,6 +1,7 @@
 """Local learning ownership and normalized input contracts; no learning-quality claim."""
 
-from dataclasses import asdict
+from dataclasses import FrozenInstanceError, asdict, replace
+from pathlib import Path
 
 import pytest
 
@@ -50,21 +51,22 @@ def test_model3_operation_limit_refuses_before_parity_and_preserves_binding(monk
     assert asdict(learner.binding) == original
 
 
-def source_handoff_data(local, rollout, monkeypatch):
+def source_handoff_data(local, rollout, monkeypatch, *, deadline=float('inf')):
     """Actual Source factory at isolated Raw handoff seam; no qualified Dataset."""
     from types import SimpleNamespace
 
     from gf_models.config import PPOTrainingConfig
+    from gf_training.collection import CollectionPlan
     from gf_training.rust_player_source import RustEmptyCollection, RustPlayerSource
     parent = SimpleNamespace(generation=0, optimizer_steps=0, _learner=local.learner)
     registry = SimpleNamespace(local=local, hpo=False, failed=False, closed=False,
         state={'updates': 0, 'optimizer_steps': 0}, current=parent, pending=None,
         config=SimpleNamespace(training=PPOTrainingConfig()))
-    plan = SimpleNamespace(linkage={'collection_generation': 0})
+    plan = CollectionPlan((), {}, Path('.'), {'collection_generation': 0}, deadline, deadline)
     collection = SimpleNamespace(registry=registry, plan=plan, pack_verification=None)
     inspection = SimpleNamespace(collection=collection, registry=registry, plan=plan, parent=parent,
-        originals=None, manifest={}, _records=(), accepted_decisions=len(rollout),
-        closure_counts={'natural': 16}, missing_replays=[])
+        originals=None, _manifest={}, _records=(), _accepted_decisions=len(rollout),
+        _closure_counts={'natural': 16}, _missing_replays=[])
     monkeypatch.setattr(RustEmptyCollection, '_inspect', classmethod(lambda cls, actual: inspection))
     source = RustPlayerSource.project(collection)
     source.state, source._rollout = 'UPDATING', rollout
@@ -107,6 +109,12 @@ def test_actual_source_private_dispatch_uses_its_own_rollout_without_rehash(monk
     local = LocalGameLearner(template.model, 17, template.binding, RESUME, actions=ACTIONS, rules=RULES)
     rollout = rollout_for(local.learner)
     source = source_handoff_data(local, rollout, monkeypatch)
+    plan = source.plan
+    with pytest.raises(AttributeError):
+        source.plan = replace(plan, execution_deadline=0.)
+    with pytest.raises(FrozenInstanceError):
+        source.plan.execution_deadline = 0.
+    assert source.plan is source.collection.plan is plan
     monkeypatch.setattr(source, 'require', lambda: pytest.fail('handoff repeated physical Source checks'))
     monkeypatch.setattr(local.learner, '_parity', lambda *a, **k: pytest.fail('handoff repeated numerical parity'))
     assert local._update_from_source(source)['parity'] == {'status': 'not_run'}
@@ -249,7 +257,7 @@ def test_source_consume_dispatches_owned_bridge_after_original_checks_and_admits
     template = learner_for()
     local = LocalGameLearner(template.model, 17, template.binding, RESUME, actions=ACTIONS, rules=RULES)
     rollout = rollout_for(local.learner)
-    source = source_handoff_data(local, rollout, monkeypatch)
+    source = source_handoff_data(local, rollout, monkeypatch, deadline=time.monotonic()+60)
     source.state = 'PERSISTED'
     source._records = tuple(episode.records for episode in rollout.episodes)
     source._episode_digests = source._digests()
@@ -257,10 +265,9 @@ def test_source_consume_dispatches_owned_bridge_after_original_checks_and_admits
     source.registry.budget = StorageBudget(StorageSettings(), time.monotonic()+60)
     source.registry.config.actions = ACTIONS
     source.registry.config.preprocessing = SimpleNamespace(max_source_file_mib=64)
-    source.plan.execution_deadline = time.monotonic()+60
     numeric = tmp_path / 'numeric'
     metadata = _write_rollout(numeric, rollout)
-    source.numeric_files = {**payload_files(metadata['data'], 'rollout'), 'rollout.json': sha256(numeric / 'rollout.json')}
+    source._numeric_files = {**payload_files(metadata['data'], 'rollout'), 'rollout.json': sha256(numeric / 'rollout.json')}
     source._numeric_metadata = canonical(metadata)
     source._numeric_originals = {name: OriginalFile(numeric / name, source.plan.execution_deadline)
         for name in source.numeric_files}

@@ -315,12 +315,17 @@ def test_in_process_result_controls_commit_as_one_command(tmp_path: Path, confli
         assert owner.request_id == request
         assert owner.db.execute("SELECT * FROM controls ORDER BY name").fetchall() == original
         values = (("first/result.json", b"first"), ("third/result.json", b"third"))
-        for _ in range(2):
-            owner.execute_controls(owner.request_id, values)
         expected = [(name, data, digest(data), len(data)) for name, data in values]
+        for _ in range(2):
+            assert owner.execute_controls(owner.request_id, values) == tuple(
+                (checksum, size) for _, _, checksum, size in expected
+            )
         assert owner.db.execute("SELECT * FROM controls ORDER BY name").fetchall() == sorted(original + expected)
         assert owner.request_id == request + 2
         with pytest.raises(ValueError, match="invalid Writer request"):
             execute("controls", b"untrusted wire payload")
+        with pytest.raises(ValueError, match="invalid Writer request"):
+            execute("control", b"actual bytes", name="forged", sha256="0" * 64)
+        assert owner.request_id == request + 2
     finally:
         execute("close")

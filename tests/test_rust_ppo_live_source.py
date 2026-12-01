@@ -82,50 +82,190 @@ def test_writer_cannot_release_a_complete_trajectory_without_verified_seal_and_j
     assert list(writer._training_episodes) == ['episode']
 
 
-def test_optimizer_admission_rechecks_pack_after_numeric_file_validation(tmp_path, monkeypatch):
+@pytest.mark.parametrize('fault', ['pack', 'control-mtime-restored', 'control-truncated', 'control-bound', None])
+def test_optimizer_admission_verifies_numeric_control_once_before_pack_recheck(tmp_path, monkeypatch, fault):
     from gf_common.domain import ActionConfig, digest
     from gf_common.group_pack import StorageSettings
     from gf_training.group_pack_resources import StorageBudget
     from gf_training.group_pack_source import OriginalFile
     from gf_training.rust_player_source import RustPlayerSource
+    from gf_training.rust_ppo_rollout import _write_rollout_control
 
     deadline = time.monotonic() + 15
     pack_path = tmp_path / 'collection.sqlite3'
     pack_path.write_bytes(b'original recorded pack')
     numeric_path = tmp_path / 'rollout.json'
-    numeric_path.write_bytes(b'{}')
-    pack, numeric = OriginalFile(pack_path, deadline), OriginalFile(numeric_path, deadline)
+    receipt = _write_rollout_control(numeric_path, {'kind': 'fixture'})
+    pack = OriginalFile(pack_path, deadline)
+    hashes = []
+    real_hash = OriginalFile.hash
+
+    def record_hash(original):
+        if original.path == numeric_path:
+            hashes.append('control')
+            if fault == 'pack':
+                pack_path.write_bytes(b'changed during numeric hash')
+        return real_hash(original)
+
+    monkeypatch.setattr(OriginalFile, 'hash', record_hash)
+    source = RustPlayerSource.__new__(RustPlayerSource)
+    source._plan = SimpleNamespace(execution_deadline=deadline, linkage={'collection_generation': 0})
+    source._numeric_originals, source._numeric_files = {}, {'rollout.json': receipt.sha256}
+    source._hold_numeric_files(tmp_path, {'data': {'file': 'rollout.pt'}}, {}, control=receipt)
+    numeric = source._numeric_originals['rollout.json']
+    assert not hashes
+
+    class ReachedOptimizer(Exception):
+        pass
+
     try:
-        source = RustPlayerSource.__new__(RustPlayerSource)
         source.state = 'PERSISTED'
-        source.plan = SimpleNamespace(execution_deadline=deadline, linkage={'collection_generation': 0})
         source.parent = SimpleNamespace(optimizer_steps=0, generation=0, require=lambda: None)
         source.collection = SimpleNamespace(pack_verification={}, require=lambda *args: pack.recheck())
         source._rollout = SimpleNamespace(model=object(), action_config_hash=digest({}))
         source._episode_digests = ()
         monkeypatch.setattr(source, '_digests', tuple)
-        source._numeric_originals = {'rollout.json': numeric}
-        source._numeric_metadata = '{}'
-        source.numeric_files = {'rollout.json': numeric.sha256}
         learner = SimpleNamespace(steps=0, model=source._rollout.model)
-        local = SimpleNamespace(learner=learner,
-            _update_from_source=lambda _: pytest.fail('mutated Pack reached optimizer'))
-        config = SimpleNamespace(actions=ActionConfig(), preprocessing=SimpleNamespace(max_source_file_mib=1))
+
+        def update(_):
+            assert fault is None and hashes == ['control']
+            raise ReachedOptimizer
+
+        local = SimpleNamespace(learner=learner, _update_from_source=update)
+        config = SimpleNamespace(actions=ActionConfig(),
+            preprocessing=SimpleNamespace(max_source_file_mib=0 if fault == 'control-bound' else 1))
         source._rollout.action_config_hash = digest(asdict(config.actions))
         source.registry = SimpleNamespace(hpo=False, local=local, directory=tmp_path, pending=source,
             current=source.parent, config=config, state={'updates': 0}, budget=StorageBudget(StorageSettings(), deadline))
 
-        def hash_then_mutate():
-            pack_path.write_bytes(b'changed during numeric hash')
-            return numeric.sha256
-
-        monkeypatch.setattr(numeric, 'hash', hash_then_mutate)
-        with pytest.raises(ValueError, match='original file path identity changed'):
+        if fault == 'control-mtime-restored':
+            before = numeric_path.stat()
+            numeric_path.write_bytes(b'X' * before.st_size)
+            os.utime(numeric_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = numeric_path.stat()
+            assert (before.st_ino, before.st_size, before.st_mtime_ns) == (after.st_ino, after.st_size, after.st_mtime_ns)
+        elif fault == 'control-truncated':
+            numeric_path.write_bytes(b'')
+        with pytest.raises(ReachedOptimizer if fault is None else ValueError):
             source.consume(tmp_path / 'artifacts/000001')
+        assert hashes == (['control'] if fault in (None, 'pack') else [])
         assert learner.steps == 0 and source.state == 'FAILED' and source.registry.failed
     finally:
         numeric.close()
         pack.close()
+
+
+def test_native_numeric_publication_hashes_written_utf8_without_reopening_path(tmp_path, monkeypatch):
+    import hashlib
+
+    from gf_common.group_pack import StorageSettings
+    from gf_training.group_pack_resources import StorageBudget
+    from gf_training.rust_ppo_rollout import _RustTrainingRollout
+
+    pytest.importorskip('torch')
+    rollout = _RustTrainingRollout.__new__(_RustTrainingRollout)
+    rollout._state, rollout.resident_bytes = 'SEALED', 0
+    rollout._budget = StorageBudget(StorageSettings(), time.monotonic() + 15)
+    rollout._numeric_limit = rollout._budget.limit
+    rollout._check = lambda: None
+    rollout._metadata = {'name': '将棋', 'expected_optimizer_step_delta': 4}
+    rollout._arrays = {'e.0.selected': np.array([0], dtype=np.int64)}
+    directory = tmp_path / 'numeric'
+    open_path = Path.open
+
+    def no_control_read(path, mode='r', *args, **kwargs):
+        if path == directory / 'rollout.json' and mode.startswith('r'):
+            pytest.fail('native writer reopened the published rollout control')
+        return open_path(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as writing:
+        writing.setattr(Path, 'open', no_control_read)
+        metadata, files = rollout.persist(directory)
+    raw = (directory / 'rollout.json').read_bytes()
+    assert raw == (json.dumps(metadata, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
+    assert files['rollout.json'] == hashlib.sha256(raw).hexdigest()
+    metadata['expected_optimizer_step_delta'] = 99
+    assert rollout.expected_optimizer_step_delta == 4
+
+
+def test_native_rollout_json_publication_limit_includes_utf8_and_newline(tmp_path, monkeypatch):
+    from gf_training import rust_ppo_rollout as rollout
+
+    path = tmp_path / 'rollout.json'
+    value = {'é': '将棋'}
+    raw = '{"é":"将棋"}\n'.encode()
+    monkeypatch.setattr(rollout, 'MAX_MANIFEST_BYTES', len(raw) - 1)
+    with pytest.raises(ContractError, match='exceeds byte bound'):
+        rollout._write_rollout_control(path, value)
+    assert not list(tmp_path.iterdir())
+    monkeypatch.setattr(rollout, 'MAX_MANIFEST_BYTES', len(raw))
+    assert rollout._write_rollout_control(path, value).size == len(raw)
+    assert path.read_bytes() == raw
+    with pytest.raises(ContractError, match='preexisting'):
+        rollout._write_rollout_control(path, value)
+    assert path.read_bytes() == raw
+
+
+def test_native_rollout_control_rejects_substitution_before_source_acquisition(tmp_path):
+    from gf_training.rust_player_source import RustPlayerSource
+    from gf_training.rust_ppo_rollout import _write_rollout_control
+
+    path = tmp_path / 'rollout.json'
+    receipt = _write_rollout_control(path, {'kind': 'fixture'})
+    replaced = tmp_path / 'replacement'
+    replaced.write_bytes(path.read_bytes())
+    replaced.replace(path)
+    source = RustPlayerSource.__new__(RustPlayerSource)
+    source._plan = SimpleNamespace(execution_deadline=time.monotonic() + 15)
+    source._numeric_originals, source._numeric_files = {}, {'rollout.json': receipt.sha256}
+    with pytest.raises(ContractError, match='differs from the actual writer'):
+        source._hold_numeric_files(tmp_path, {'data': {'file': 'rollout.pt'}}, {}, control=receipt)
+    original = source._numeric_originals['rollout.json']
+    try:
+        assert original.identity.st_ino == path.stat().st_ino
+    finally:
+        original.close()
+
+
+def test_native_rollout_control_rejects_replacement_during_rename(tmp_path, monkeypatch):
+    from gf_training.rust_ppo_rollout import _write_rollout_control
+
+    path = tmp_path / 'rollout.json'
+    replace = Path.replace
+    replacement = tmp_path / 'replacement'
+    replacement.write_bytes(b'{"kind":"fixture"}\n')
+
+    def replace_then_substitute(temporary, destination):
+        result = replace(temporary, destination)
+        replace(replacement, destination)
+        return result
+
+    monkeypatch.setattr(Path, 'replace', replace_then_substitute)
+    with pytest.raises(ContractError, match='differs from the actual writer inode'):
+        _write_rollout_control(path, {'kind': 'fixture'})
+    assert not (tmp_path / 'rollout.json.tmp').exists()
+
+
+def test_native_rollout_control_checks_written_bytes_even_when_receipt_inode_matches(tmp_path, monkeypatch):
+    from gf_training.group_pack_source import OriginalFile
+    from gf_training.rust_ppo_rollout import _write_rollout_control
+
+    path = tmp_path / 'rollout.json'
+    replace = Path.replace
+
+    def write_before_rename(temporary, destination):
+        temporary.write_bytes(b'{"kind":"changed"}\n')
+        return replace(temporary, destination)
+
+    monkeypatch.setattr(Path, 'replace', write_before_rename)
+    receipt = _write_rollout_control(path, {'kind': 'fixture'})
+    original = OriginalFile(path, time.monotonic() + 15, max_bytes=receipt.size, expected_sha256=receipt.sha256)
+    try:
+        original.recheck()
+        with pytest.raises(ValueError, match='original file content changed'):
+            original.verify_contents()
+    finally:
+        original.close()
 
 
 @pytest.mark.parametrize('headroom', [None, 2**63 - 1])

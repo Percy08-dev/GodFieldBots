@@ -251,7 +251,7 @@ def test_empty_cleanup_only_partial_owner_keeps_actual_fd_and_pool_hold_until_po
     loan = pool.budget.reserve(4096)
     partial = RustEmptyCollection.__new__(RustEmptyCollection)
     partial.state, partial._cleanup_children = 'SEALED', []
-    partial._records, partial.manifest = [np.arange(64)], None
+    partial._records, partial._manifest = [np.arange(64)], None
     array = weakref.ref(partial._records[0])
     class DataOriginals:
         def close(self):

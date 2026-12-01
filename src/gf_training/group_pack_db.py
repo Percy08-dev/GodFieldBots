@@ -253,13 +253,17 @@ def store_control(db: sqlite3.Connection, name: str, data: bytes) -> None:
 
 def store_controls(
     db: sqlite3.Connection, values: tuple[tuple[str, bytes], ...], *, deadline: float
-) -> None:
+) -> tuple[tuple[str, int], ...]:
+    receipts = []
     with db:
         metadata(db, sealed=False)
         for name, data in values:
             remaining(deadline)
-            _insert_control(db, _control_values(name, data))
+            proposed = _control_values(name, data)
+            _insert_control(db, proposed)
+            receipts.append((proposed[2], proposed[3]))
         remaining(deadline)
+    return tuple(receipts)
 
 
 def logical_index(db: sqlite3.Connection, run_id: str) -> dict[str, Json]:

@@ -2,6 +2,17 @@
 
 ## Status and scope
 
+[ADR0097](adr/0097-producer-owned-json-digests.md) binds the Native collector's
+control receipts to the bytes committed by its SQLite writer. Live PPO Source
+uses the collector's private metadata after verifying the sealed Pack and run
+ownership. The numeric writer records the identity and digest of the published
+`rollout.json`. Source verifies the held file's contents once before the
+learner updates. Python structured producers derive a frame or candidate
+digest once and reuse verified event prefixes when slicing a participant's
+history. Public constructors and persisted-data readers validate supplied
+digests when acquiring independent inputs.
+[Verification](verification/producer-owned-json-digests.md)
+
 [ADR0094](adr/0094-neural-pt-persistence.md) adopts PT as the neural checkpoint
 and PPO operand format for new runs. Numerical owners acquire typed tensors.
 Control owners bind small manifests, inventory, size and original file identity. Continuous

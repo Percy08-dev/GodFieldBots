@@ -32,10 +32,10 @@ def _failed_operation_source_data(*, hpo=False):
     source = RustPlayerSource.__new__(RustPlayerSource)
     source.state, source._rollout, source._records = 'FAILED', np.arange(512), ()
     reference = weakref.ref(source._rollout)
-    source.manifest = {'logical_retirement': {'service_settlement_sha256': 'a' * 64}}
+    source._manifest = {'logical_retirement': {'service_settlement_sha256': 'a' * 64}}
     source._numeric, source._numeric_originals = None, {}
     source._proof_json = source._numeric_metadata = ''
-    source._episode_digests, source.numeric_files = (), {}
+    source._episode_digests, source._numeric_files = (), {}
     source.collection = SimpleNamespace(require=lambda *args: None, close=lambda: None, pack_verification=None)
     source._charges = [pool.budget.reserve(4096)]
     registry = SimpleNamespace(local=local, pending=source, hpo=hpo)
@@ -45,7 +45,7 @@ def _failed_operation_source_data(*, hpo=False):
     inspection = RustEmptyCollection.__new__(RustEmptyCollection)
     inspection.state, inspection._cleanup_children = 'SEALED', []
     inspection.collection, inspection.registry = source.collection, registry
-    inspection._records, inspection.manifest = (source._rollout,), source.manifest
+    inspection._records, inspection._manifest = (source._rollout,), source._manifest
     inspection._parent_lease = SimpleNamespace(close=lambda owner: None)
     inspection._pool_hold = pool.hold_close(inspection)
     source._inspection = inspection

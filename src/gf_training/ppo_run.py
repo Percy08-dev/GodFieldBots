@@ -813,7 +813,8 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                                 raise ContractError('structured collection returned unreaped participants or active update')
                         else:
                             collection = await collector(plan)
-                        if collection.directory.resolve() != (directory / 'collections' / batch_id).resolve() or collection.report.get('comparison_valid') is not True:
+                        if (collection.directory.resolve() != (directory / 'collections' / batch_id).resolve()
+                                or not (collection.comparison_valid if rust else collection.report.get('comparison_valid') is True)):
                             raise ContractError('collection callback did not finalize requested original batch')
                         if game:
                             if getattr(ops,'shared_controller',None) is not None:
@@ -822,7 +823,9 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                         check_clock()
                         from gf_common.schedule import serialize_schedule
                         collection_scan = None
-                        if owned or rust:
+                        if rust:
+                            collection_manifest = collection.schedule_and_bindings()
+                        elif owned:
                             collection_manifest=collection.manifest
                         elif ops:
                             collection_manifest, collection_scan = ops.read_control(collection.directory / 'manifest.json', config, deadline=execution)

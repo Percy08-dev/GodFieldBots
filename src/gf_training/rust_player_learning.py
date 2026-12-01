@@ -11,6 +11,7 @@ import os
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -758,7 +759,7 @@ class RustGameOperations:
             collection.require(self.registry, plan)
             source = RustPlayerSource.project(collection)
             try:
-                self.last_consumer_settlement_sha256 = source.manifest['logical_retirement']['service_settlement_sha256']
+                self.last_consumer_settlement_sha256 = source._manifest['logical_retirement']['service_settlement_sha256']
                 if isinstance(source, RustEmptyCollection):
                     actual = self.admission.observation
                     self.state['invocations'][actual['invocation_id']]['empty_collection'] = source.empty_marker()
@@ -766,7 +767,7 @@ class RustGameOperations:
                     yield 0, None, None, source
                 else:
                     source.persist(numeric)
-                    yield source.decision_count, source.proof, dict(source.numeric_files), source
+                    yield source.decision_count, source.proof, source.numeric_files, source
             except BaseException as error:
                 # Stopped producer/kernel frames can still own arrays and
                 # metadata. Retire those aliases before their concrete Source
@@ -802,7 +803,7 @@ class RustGameOperations:
             **input_binding_game_v3(self.config.actions.action_contract, self.registry.local.learner._context.rules),
             numeric_files=numeric_files, runtime_binding_sha256=state['runtime_binding_sha256'],
             collection_retirement_sha256=source.collection.retirement_sha256,
-            service_usage=source.manifest['service_usage'], parent_snapshot_identity=source.parent.identity)
+            service_usage=deepcopy(source._manifest['service_usage']), parent_snapshot_identity=source.parent.identity)
         if self.registry.local.last_device_plan is not None:
             update['device_plan'] = self.registry.local.last_device_plan.record()
         # Result identity is inserted by registry.commit only after its genuine

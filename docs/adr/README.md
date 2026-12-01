@@ -14,6 +14,8 @@
 
 ## 一覧
 
+[0097](0097-producer-owned-json-digests.md) — 発行元で計算した JSON のダイジェストを、収集・学習と構造化入力の内部経路で引き継ぐ。
+
 [0096](0096-actor-journal-terminal-encoding.md) — 試合中に型付き記録を保持し、各試合の終端でJournalと候補列を符号化する。
 
 [0095](0095-native-rollout-metadata.md) — Native PPO の判断値を PT に集約し、復元用配列キーを位置から導出する。

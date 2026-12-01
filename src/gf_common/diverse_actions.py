@@ -13,9 +13,10 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field
+from functools import cached_property
 from typing import Any
 
-from gf_common.action_contract import PENDING_COVERAGE, ActionContract, validate_game_references
+from gf_common.action_contract import PENDING_COVERAGE, ActionContract
 from gf_common.card_instance import (
     GENERATOR_VERSION,
     ActionConfigV3,
@@ -121,6 +122,15 @@ class NumericCosts:
         integer(self.max_scoring_operations, 1, SATURATION)
         integer(self.max_storage_bytes, 1, 12 * 1024**3)
         integer(self.max_tensor_bytes, 1, 64 * 1024**2)
+
+    @cached_property
+    def _immutable_digest(self) -> str:
+        return digest(asdict(self))
+
+    def _content_digest(self) -> str:
+        if type(self) is NumericCosts and type(self.version) is str:
+            return self._immutable_digest
+        return digest(asdict(self))
 
 
 @dataclass(frozen=True)
@@ -260,7 +270,7 @@ class _SearchReportFields:
 def _validate_report(report: _SearchReportFields, omissions: tuple[str, ...]) -> None:
     for value in (report.config_hash, report.numeric_costs_hash, report.table_hash):
         _sha(value)
-    if digest(asdict(report.numeric_costs)) != report.numeric_costs_hash:
+    if report.numeric_costs._content_digest() != report.numeric_costs_hash:
         raise ContractError("report numeric cost binding mismatch")
     for amount in (report.attempts, report.prunes, report.discovered, report.mandatory, report.selected, report.selected_elements):
         integer(amount, 0, SATURATION)
@@ -355,7 +365,6 @@ def _validate_generated(table: CandidateTable, report: _SearchReportFields,
             or len(table.kinds) != report.selected
             or len(table.slots) != report.selected_elements):
         raise ContractError("generated table/report mismatch")
-    validate_game_references(table.slots[start:end] for start, end in zip(table.offsets[:-1], table.offsets[1:], strict=True))
 
 
 @dataclass(frozen=True)
@@ -393,7 +402,8 @@ class _Proposal:
 class _Space:
     def __init__(self, frame: DecisionFrame, config: ActionConfigV2) -> None:
         self.frame, self.config = frame, config
-        self.obs, self.raw = frame.observation, frame.raw
+        self.raw = frame.raw
+        self.obs = self.raw["observation"]
         self.options = self.raw["action_options"]["action_options"]
         own = self.obs["own"]
         self.cards = [_Card(index, True, self.raw["catalog"][card["definition_id"]])
@@ -623,7 +633,8 @@ class _CardInstanceSpace:
         self.requires_powder_weapon = config.action_contract.requires_powder_weapon
         self.mirage_danger_requires_opponent = config.action_contract.mirage_danger_requires_opponent
         self.rule_signature = rule_signature(config.action_contract, rules)
-        self.obs, self.raw = frame.observation, frame.raw
+        self.raw = frame.raw
+        self.obs = self.raw["observation"]
         self.context = defense_context(frame, bank_view)
         self.options = self.raw["action_options"]["action_options"]
         self.cards = tuple(PublicCard(index, card["kind"], card.get("state"), self.raw["catalog"][card["definition_id"]])
@@ -1299,16 +1310,12 @@ def _table(frame: DecisionFrame, proposals: list[_Proposal], collector: _Collect
             break
         slots.extend(proposal.refs)
         offsets.append(len(slots))
-    content: Json = {"frame_hash": frame.frame_hash, "kinds": tuple(proposal.kind for proposal in proposals),
-               "targets": tuple(proposal.target for proposal in proposals),
-               "numerics": tuple(proposal.numerics for proposal in proposals),
-               "presence": tuple(proposal.presence for proposal in proposals),
-               "offsets": tuple(offsets), "slots": tuple(slots)}
-    contract = collector.space.config.action_contract
-    table = CandidateTable(**content, action_contract=contract, purpose=purpose, synthetic_capacity=False,
-                           table_hash=digest({**content, "action_contract": asdict(contract), "purpose": purpose,
-                                              "synthetic_capacity": False}))
-    return table
+    return CandidateTable._from_columns(
+        frame.frame_hash, tuple(proposal.kind for proposal in proposals), tuple(proposal.target for proposal in proposals),
+        tuple(proposal.numerics for proposal in proposals), tuple(proposal.presence for proposal in proposals),
+        tuple(offsets), tuple(slots), action_contract=collector.space.config.action_contract, purpose=purpose,
+        synthetic_capacity=False,
+    )
 
 
 class PublicCandidateGeneratorV2:
@@ -1443,7 +1450,7 @@ def _run_search(space_factory: Callable[[], _Space | _CardInstanceSpace], frame:
     finished = clock()
     if finished >= collector.deadline:
         collector.reasons.add("search_time")
-    fields = (space.config.generator, digest(asdict(space.config)), digest(asdict(numeric_costs)), table.table_hash,
+    fields = (space.config.generator, digest(asdict(space.config)), numeric_costs._content_digest(), table.table_hash,
         numeric_costs, precount, collector.attempts, collector.prunes, len(collector.proposals),
         len(collector.mandatory), len(selected), selected_elements, channel_counts,
         complete, complete and len(selected) == len(collector.proposals), tuple(sorted(collector.reasons)),

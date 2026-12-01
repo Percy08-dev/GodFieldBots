@@ -187,6 +187,16 @@ class OriginalFile(OwnedDescriptor):
             raise ValueError("original file content changed")
         self.check_identity()
 
+    def verify_contents(self) -> None:
+        """Verify the held contents once, including receipt-bound originals."""
+        remaining(self.deadline)
+        self.check_identity()
+        checksum = self.hash()
+        self.check_identity()
+        remaining(self.deadline)
+        if checksum != self.sha256:
+            raise ValueError('original file content changed')
+
     def read(self, limit: int) -> bytes:
         if self.identity.st_size > limit:
             raise ValueError("original file exceeds admission")

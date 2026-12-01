@@ -173,6 +173,28 @@ class EventBoundary:
         _hash(self.prefix_hash)
 
 
+class _NonPlainJSON(ValueError):
+    pass
+
+
+def _snapshot_json(value: Any) -> Any:
+    """Detach built-in containers while preserving their validation types."""
+    if type(value) is dict:
+        snapshot = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise _NonPlainJSON
+            snapshot[key] = _snapshot_json(item)
+        return snapshot
+    if type(value) is list:
+        return [_snapshot_json(item) for item in value]
+    if type(value) is tuple:
+        return tuple(_snapshot_json(item) for item in value)
+    if value is None or type(value) in (str, int, bool, float):
+        return value
+    raise _NonPlainJSON
+
+
 @dataclass(frozen=True, init=False)
 class EventDelta:
     actor: int
@@ -180,6 +202,7 @@ class EventDelta:
     start: int
     previous_hash: str
     _events: tuple[bytes, ...] = field(repr=False)
+    _locally_validated = False
 
     @property
     def layout(self) -> StructuredLayout:
@@ -196,10 +219,20 @@ class EventDelta:
         _hash(previous_hash)
         if not isinstance(events, (list, tuple)):
             raise ContractError("event array required")
-        _validate_events(list(events), self.layout, self.raw_action_contract, actor)
+        rows = list(events)
+        try:
+            rows = [_snapshot_json(event) for event in rows]
+            owned = True
+        except (_NonPlainJSON, RecursionError):
+            # Continue to accept ordinary Python container subclasses under
+            # the original validator, but their behavior cannot prove the
+            # contents of the encoded bytes until a strict view reads them.
+            owned = False
+        _validate_events(rows, self.layout, self.raw_action_contract, actor)
         for key, value in (("actor", actor), ("episode", episode), ("start", start),
                            ("previous_hash", previous_hash),
-                           ("_events", tuple(_bytes(event) for event in events))):
+                           ("_events", tuple(_bytes(event) for event in rows)),
+                           ("_locally_validated", owned)):
             object.__setattr__(self, key, value)
 
     @property
@@ -227,6 +260,7 @@ class EventBankView:
     episode: str
     _events: tuple[bytes, ...] = field(repr=False)
     _prefixes: tuple[str, ...] = field(repr=False)
+    _locally_validated = False
 
     @property
     def layout(self) -> StructuredLayout:
@@ -266,8 +300,11 @@ class EventBankView:
         integer(boundary.end, 0, len(self._events))
         if self._prefixes[boundary.end] != boundary.prefix_hash:
             raise ContractError("bank boundary mismatch")
+        owned = self._locally_validated and type(self) in (
+            EventBankView, _CardInstanceEventBankView, _CorrectedCardInstanceEventBankView, _DefenseV3EventBankView,
+        )
         return _bank_view(self.actor, self.episode, self._events[:boundary.end],
-                          self._prefixes[:boundary.end + 1], self.layout, self.raw_action_contract)
+                          self._prefixes[:boundary.end + 1], self.layout, self.raw_action_contract, owned=owned)
 
 
 class EventBank:
@@ -281,6 +318,7 @@ class EventBank:
         self._actor, self._episode, self._max_events = actor, episode, max_events
         self._events: list[bytes] = []
         self._prefixes = [_initial(actor, episode, layout, self._action_contract)]
+        self._trusted_end = 0
         self._last_frame: DecisionFrame | None = None
 
     @property
@@ -308,15 +346,20 @@ class EventBank:
         return EventBoundary(len(self._events), self._prefixes[-1])
 
     def append(self, delta: EventDelta) -> EventBoundary:
+        start = len(self._events)
         if (delta.layout is not self.layout or delta.raw_action_contract != self.raw_action_contract
                 or (delta.actor, delta.episode) != (self.actor, self.episode)
-                or delta.start != len(self._events) or delta.previous_hash != self._prefixes[-1]):
+                or delta.start != start or delta.previous_hash != self._prefixes[-1]):
             raise ContractError("event delta owner/continuity mismatch")
-        if len(self._events) + len(delta._events) > self.max_events:
+        if start + len(delta._events) > self.max_events:
             raise ContractError("episode event cap exceeded")
         for event in delta._events:
             self._prefixes.append(_next(self._prefixes[-1], event))
             self._events.append(event)
+        if self._trusted_end == start and type(delta) in (
+            EventDelta, _CardInstanceEventDelta, _CorrectedCardInstanceEventDelta, _DefenseV3EventDelta,
+        ) and delta._locally_validated:
+            self._trusted_end = len(self._events)
         return self.boundary
 
     def _require_frame_prefix(self, frame: DecisionFrame | _VerifiedJournalFrame) -> None:
@@ -333,7 +376,8 @@ class EventBank:
         if self._prefixes[boundary.end] != boundary.prefix_hash:
             raise ContractError("bank boundary mismatch")
         return _bank_view(self.actor, self.episode, tuple(self._events[:boundary.end]),
-                          tuple(self._prefixes[:boundary.end + 1]), self.layout, self.raw_action_contract)
+                          tuple(self._prefixes[:boundary.end + 1]), self.layout, self.raw_action_contract,
+                          owned=type(self) is EventBank and boundary.end <= self._trusted_end)
 
 
 @dataclass(frozen=True)
@@ -387,13 +431,20 @@ class DecisionFrame:
                 and self.raw_action_contract == (_defense_v3_contract(action_contract) or self.layout.action_contract))
 
     def __post_init__(self) -> None:
+        self._validate_header()
+        _hash(self.frame_hash)
+        self._validate_payload()
+        if self.frame_hash != self._compute_hash():
+            raise ContractError("frame hash mismatch")
+
+    def _validate_header(self) -> None:
         _owner(self.actor, self.episode)
         integer(self.revision)
         integer(self.interval_start, 0, self.boundary.end)
-        if self.boundary.end - self.interval_start > 65536:
-            raise ContractError("event interval cap exceeded")
+        self._validate_interval()
         _hash(self.interval_start_hash)
-        _hash(self.frame_hash)
+
+    def _validate_payload(self) -> None:
         if type(self.payload) is not bytes:
             raise ContractError("frame payload must be owned bytes")
         value = json.loads(self.payload)
@@ -401,14 +452,22 @@ class DecisionFrame:
         rebuilt = _validate_input(DecisionInput(value["observation"], (), value["history_end"],
                                                      tuple(value["typed_metadata"]), value["catalog"],
                                                      value["action_options"]), self.layout, self.raw_action_contract)
+        self._validate_input_shape(rebuilt)
+        if self.payload != _bytes(value):
+            raise ContractError("frame actor/revision/shape mismatch")
+
+    def _validate_interval(self) -> None:
+        if self.boundary.end - self.interval_start > 65536:
+            raise ContractError("event interval cap exceeded")
+
+    def _validate_input_shape(self, rebuilt: DecisionInput) -> None:
         own = rebuilt.observation["own"]
         if (rebuilt.observation["viewer_player_id"] != self.actor
                 or rebuilt.observation["current_player"] != self.actor
                 or not rebuilt.observation["actionable"]
                 or rebuilt.observation["state_revision"] != self.revision
                 or (len(own["hand"]) + len(own["learned_miracles"]) if self.layout is LEGACY_LAYOUT else len(own["cards"])) > 18
-                or len(rebuilt.observation["opponent"]["learned_miracles"]) > 18
-                or self.payload != _bytes(value)):
+                or len(rebuilt.observation["opponent"]["learned_miracles"]) > 18):
             raise ContractError("frame actor/revision/shape mismatch")
         if any(key != definition["definition_id"] for key, definition in rebuilt.catalog.items()):
             raise ContractError("perceived catalog key/definition mismatch")
@@ -422,18 +481,30 @@ class DecisionFrame:
         if (rebuilt.observation["own"]["status"]["fog"]
                 and set(rebuilt.observation["opponent"]) - {"player_id", "learned_miracles", "ascended"}):
             raise ContractError("Fog opponent visibility mismatch")
-        if self.frame_hash != digest(self._binding()):
-            raise ContractError("frame hash mismatch")
 
-    def _binding(self) -> Json:
+    def _binding_fields(self) -> Json:
         binding = {"actor": self.actor, "episode": self.episode, "revision": self.revision,
                 "interval_start": self.interval_start, "interval_start_hash": self.interval_start_hash,
-                "boundary": asdict(self.boundary), "payload": json.loads(self.payload)}
+                "boundary": asdict(self.boundary)}
         if is_card_instance_layout(self.layout):
             binding.update(input_recipe=self.layout.input_recipe, policy_input_version=self.layout.policy_input_version)
         if self.layout is CORRECTED_CARD_INSTANCE_LAYOUT:
             binding["action_contract"] = asdict(self.raw_action_contract)
         return binding
+
+    def _binding(self) -> Json:
+        return {**self._binding_fields(), "payload": self.raw}
+
+    def _compute_hash(self) -> str:
+        # Insert the owned canonical payload at its position in the sorted
+        # binding object. Both sides always contain fields (actor and revision).
+        fields = self._binding_fields()
+        before = _bytes({key: value for key, value in fields.items() if key < "payload"})
+        after = _bytes({key: value for key, value in fields.items() if key > "payload"})
+        hasher = hashlib.sha256(before[:-1] + b',"payload":')
+        hasher.update(self.payload)
+        hasher.update(b"," + after[1:])
+        return hasher.hexdigest()
 
     @property
     def observation(self) -> Json:
@@ -468,6 +539,15 @@ class DecisionFrame:
         require_layout(layout)
         if bank.layout is not layout:
             raise ContractError("frame/input bank layout mismatch")
+        owned = False
+        if type(value) is DecisionInput:
+            try:
+                value = DecisionInput(_snapshot_json(value.observation), _snapshot_json(value.events),
+                                      _snapshot_json(value.history_end), _snapshot_json(value.typed_metadata),
+                                      _snapshot_json(value.catalog), _snapshot_json(value.action_options))
+                owned = True
+            except (_NonPlainJSON, RecursionError):
+                pass
         value = _validate_input(value, layout, bank.raw_action_contract)
         obs = value.observation
         if obs["viewer_player_id"] != bank.actor:
@@ -479,19 +559,31 @@ class DecisionFrame:
             raise ContractError("decision interval continuity mismatch")
         if previous is not None and obs["state_revision"] <= previous.revision:
             raise ContractError("decision revision must advance")
-        integer(interval_start, 0, bank.boundary.end)
-        raw = value.to_dict()
-        del raw["events"]
-        binding = {"actor": bank.actor, "episode": bank.episode, "revision": obs["state_revision"],
-                   "interval_start": interval_start, "interval_start_hash": bank._prefixes[interval_start],
-                   "boundary": asdict(bank.boundary), "payload": raw}
-        if is_card_instance_layout(layout):
-            binding.update(input_recipe=layout.input_recipe, policy_input_version=layout.policy_input_version)
-        if layout is CORRECTED_CARD_INSTANCE_LAYOUT:
-            binding["action_contract"] = asdict(bank.raw_action_contract)
-        frame = _new_frame(bank.actor, bank.episode, obs["state_revision"], interval_start, bank.boundary,
-                           bank._prefixes[interval_start], _bytes(raw), digest(binding),
-                           layout=layout, action_contract=bank.raw_action_contract)
+        boundary = bank.boundary
+        integer(interval_start, 0, boundary.end)
+        action_contract = bank.raw_action_contract
+        frame = object.__new__(_frame_type(layout, action_contract))
+        for key, item in (("actor", bank.actor), ("episode", bank.episode), ("revision", obs["state_revision"]),
+                          ("interval_start", interval_start), ("boundary", boundary),
+                          ("interval_start_hash", bank._prefixes[interval_start])):
+            object.__setattr__(frame, key, item)
+        if type(frame) is _DefenseV3DecisionFrame:
+            object.__setattr__(frame, "action_contract", action_contract)
+        if type(bank) is EventBank and type(frame.episode) is str:
+            frame._validate_interval()
+        else:
+            frame._validate_header()
+        object.__setattr__(frame, "payload", _bytes({
+            "observation": obs, "history_end": value.history_end, "typed_metadata": value.typed_metadata,
+            "catalog": value.catalog, "action_options": value.action_options,
+        }))
+        if owned:
+            frame._validate_input_shape(value)
+        else:
+            # Encoding Python subclasses can yield different data from the
+            # values returned via their mapping, sequence, or equality hooks.
+            frame._validate_payload()
+        object.__setattr__(frame, "frame_hash", frame._compute_hash())
         bank._last_frame = frame
         return frame
 
@@ -572,18 +664,29 @@ class _DefenseV3DecisionFrame(_CorrectedCardInstanceDecisionFrame):
 
 def _bank_view(
     actor: int, episode: str, events: tuple[bytes, ...], prefixes: tuple[str, ...],
-    layout: StructuredLayout, action_contract: ActionContract | CardInstanceContract,
+    layout: StructuredLayout, action_contract: ActionContract | CardInstanceContract, *, owned: bool,
 ) -> EventBankView:
     defense_v3 = _defense_v3_contract(action_contract)
-    if defense_v3 is not None:
-        return _DefenseV3EventBankView(actor, episode, events, prefixes, action_contract=defense_v3)
     view_type = (EventBankView if layout is LEGACY_LAYOUT else
                  _CardInstanceEventBankView if layout is CARD_INSTANCE_LAYOUT else _CorrectedCardInstanceEventBankView)
-    return view_type(actor, episode, events, prefixes)
+    if not owned:
+        if defense_v3 is not None:
+            return _DefenseV3EventBankView(actor, episode, events, prefixes, action_contract=defense_v3)
+        return view_type(actor, episode, events, prefixes)
+    # Only immutable slices of an append-verified chain reach this branch.
+    view = object.__new__(_DefenseV3EventBankView if defense_v3 is not None else view_type)
+    for key, item in (("actor", actor), ("episode", episode), ("_events", events),
+                      ("_prefixes", prefixes), ("_locally_validated", True)):
+        object.__setattr__(view, key, item)
+    if defense_v3 is not None:
+        object.__setattr__(view, "action_contract", defense_v3)
+    return view
 
 
-def _frame_type(layout: StructuredLayout) -> type[DecisionFrame]:
+def _frame_type(layout: StructuredLayout, action_contract: ActionContract | CardInstanceContract) -> type[DecisionFrame]:
     require_layout(layout)
+    if _defense_v3_contract(action_contract) is not None:
+        return _DefenseV3DecisionFrame
     if layout is LEGACY_LAYOUT:
         return DecisionFrame
     return _CardInstanceDecisionFrame if layout is CARD_INSTANCE_LAYOUT else _CorrectedCardInstanceDecisionFrame
@@ -595,10 +698,11 @@ def _new_frame(
     action_contract: ActionContract | CardInstanceContract,
 ) -> DecisionFrame:
     args = actor, episode, revision, interval_start, boundary, interval_start_hash, payload, frame_hash
-    defense_v3 = _defense_v3_contract(action_contract)
-    if defense_v3 is not None:
-        return _DefenseV3DecisionFrame(*args, action_contract=defense_v3)
-    return _frame_type(layout)(*args)
+    frame_type = _frame_type(layout, action_contract)
+    if frame_type is _DefenseV3DecisionFrame:
+        assert type(action_contract) is CardInstanceContract
+        return _DefenseV3DecisionFrame(*args, action_contract=action_contract)
+    return frame_type(*args)
 
 
 def event_delta(actor: int, episode: str, start: int, previous_hash: str,
@@ -631,11 +735,16 @@ class CandidateTable:
         return layout_for_contract(self.action_contract)
 
     def __post_init__(self) -> None:
+        _hash(self.table_hash)
+        self._validate_columns()
+        if digest(self._content()) != self.table_hash:
+            raise ContractError("candidate table hash mismatch")
+
+    def _validate_columns(self) -> None:
         _validate_purpose(self.purpose, self.action_contract)
         if type(self.synthetic_capacity) is not bool or self.synthetic_capacity and self.purpose != "component":
             raise ContractError("synthetic capacity requires explicit boolean component classification")
         _hash(self.frame_hash)
-        _hash(self.table_hash)
         count = len(self.kinds)
         if not 1 <= count <= 65536 or any(type(v) is not tuple for v in
                 (self.kinds, self.targets, self.numerics, self.presence, self.offsets, self.slots)):
@@ -644,8 +753,6 @@ class CandidateTable:
                 and len(self.offsets) == count + 1 and self.offsets[0] == 0
                 and self.offsets[-1] == len(self.slots)):
             raise ContractError("candidate shape/offset mismatch")
-        for slot in self.slots:
-            integer(slot, 0, 17)
         layout = self.layout
         for index, kind in enumerate(self.kinds):
             if kind not in layout.action_kinds or self.targets[index] not in layout.targets:
@@ -665,9 +772,10 @@ class CandidateTable:
                 integer(number, -(2**31), 2**32 - 1)
                 if type(present) is not bool or (not present and number != 0):
                     raise ContractError("invalid numeric presence")
-        if digest(self._content()) != self.table_hash:
-            raise ContractError("candidate table hash mismatch")
-        if not self.synthetic_capacity:
+        if self.synthetic_capacity:
+            for slot in self.slots:
+                integer(slot, 0, 17)
+        else:
             validate_game_references(self.slots[start:end] for start, end in zip(self.offsets[:-1], self.offsets[1:], strict=True))
 
     def _content(self) -> Json:
@@ -686,6 +794,31 @@ class CandidateTable:
         }
 
     @classmethod
+    def _from_columns(
+        cls, frame_hash: str, kinds: tuple[str, ...], targets: tuple[str, ...],
+        numerics: tuple[tuple[int, ...], ...], presence: tuple[tuple[bool, ...], ...],
+        offsets: tuple[int, ...], slots: tuple[int, ...], *, action_contract: ActionContract | CardInstanceContract,
+        purpose: str, synthetic_capacity: bool,
+    ) -> CandidateTable:
+        # Only the producers call this constructor. Derive the digest from
+        # the final immutable columns.
+        table = object.__new__(CandidateTable)
+        for key, item in (("action_contract", action_contract), ("purpose", purpose),
+                          ("synthetic_capacity", synthetic_capacity), ("frame_hash", frame_hash),
+                          ("kinds", kinds), ("targets", targets), ("numerics", numerics),
+                          ("presence", presence), ("offsets", offsets), ("slots", slots)):
+            object.__setattr__(table, key, item)
+        table._validate_columns()
+        table_hash = digest(table._content())
+        if cls is not CandidateTable:
+            # Honor caller-defined constructors outside the built-in producer path.
+            return cls(frame_hash=frame_hash, kinds=kinds, targets=targets, numerics=numerics, presence=presence,
+                       offsets=offsets, slots=slots, table_hash=table_hash, action_contract=action_contract,
+                       purpose=purpose, synthetic_capacity=synthetic_capacity)
+        object.__setattr__(table, "table_hash", table_hash)
+        return table
+
+    @classmethod
     def from_actions(cls, frame: DecisionFrame, actions: tuple[Json, ...] | list[Json],
                      max_positions: int = 128, *, action_contract: ActionContract | CardInstanceContract, purpose: str,
                      synthetic_capacity: bool) -> CandidateTable:
@@ -694,37 +827,36 @@ class CandidateTable:
             raise ContractError("candidate contract/frame layout mismatch")
         integer(max_positions, 1, 128)
         context = _ActionContext.from_frame(frame)
-        refs = {canonical(ref): i for i, ref in enumerate(context.references)}
         kinds: list[str] = []
         targets: list[str] = []
         numerics: list[tuple[int, ...]] = []
         presence: list[tuple[bool, ...]] = []
         offsets = [0]
         slots: list[int] = []
+        needs_roundtrip = (cls is not CandidateTable or type(actions) not in (tuple, list)
+                           or type(frame) not in (DecisionFrame, _CardInstanceDecisionFrame,
+                                                  _CorrectedCardInstanceDecisionFrame, _DefenseV3DecisionFrame))
         for action in actions:
-            _validate_action_context(action, context, synthetic=synthetic_capacity)
-            kind = action["type"]
-            elements = _action_refs(action, frame.layout)
-            if len(elements) > max_positions:
-                raise ContractError("candidate exceeds position capacity")
             try:
-                slots.extend(refs[canonical(ref)] for ref in elements)
-            except KeyError as exc:
-                raise ContractError("candidate contains foreign own reference") from exc
-            kinds.append(kind)
+                action = _snapshot_json(action)
+            except (_NonPlainJSON, RecursionError):
+                needs_roundtrip = True
+                if isinstance(action, dict):
+                    action = dict(action)
+            _validate_action_context(action, context, synthetic=synthetic_capacity, slots=slots,
+                                     max_positions=max_positions)
+            kinds.append(action["type"])
             target = ("omitted" if "target" not in action else "null" if action["target"] is None
                       else "self" if action["target"] == frame.actor else "opponent")
             targets.append(target)
             numerics.append(tuple(int(action.get(key, 0)) for key in NUMERIC_FIELDS))
             presence.append(tuple(key in action for key in NUMERIC_FIELDS))
             offsets.append(len(slots))
-        content: Json = {"frame_hash": frame.frame_hash, "kinds": tuple(kinds), "targets": tuple(targets),
-                   "numerics": tuple(numerics), "presence": tuple(presence),
-                   "offsets": tuple(offsets), "slots": tuple(slots)}
-        result = cls(**content, action_contract=action_contract, purpose=purpose, synthetic_capacity=synthetic_capacity,
-                     table_hash=digest({**content, "action_contract": asdict(action_contract), "purpose": purpose,
-                                        "synthetic_capacity": synthetic_capacity}))
-        result._validate_context(context)
+        result = cls._from_columns(frame.frame_hash, tuple(kinds), tuple(targets), tuple(numerics), tuple(presence),
+                                   tuple(offsets), tuple(slots), action_contract=action_contract, purpose=purpose,
+                                   synthetic_capacity=synthetic_capacity)
+        if needs_roundtrip:
+            result._validate_context(context)
         return result
 
     def validate(self, frame: DecisionFrame) -> None:
@@ -828,7 +960,7 @@ def _action_refs(action: Json, layout: StructuredLayout = LEGACY_LAYOUT) -> list
 class _ActionContext:
     actor: int
     references: tuple[Any, ...]
-    owned: frozenset[str]
+    reference_slots: dict[str, int]
     descriptors: Json
     layout: StructuredLayout
 
@@ -842,18 +974,21 @@ class _ActionContext:
         if is_card_instance_layout(frame.layout):
             # The frame already checked that CardInstance references are opaque strings.
             references = tuple(card["card_ref"] for card in own["cards"])
-            owned = frozenset(references)
+            keys = references
         else:
             references = tuple(
                 [{"source": "hand_artifact", "instance_id": card["instance_id"]} for card in own["hand"]]
                 + [{"source": "learned_miracle", "definition_id": name} for name in own["learned_miracles"]]
             )
-            owned = frozenset(canonical(ref) for ref in references)
-        return cls(frame.actor, references, owned,
+            keys = tuple(canonical(ref) for ref in references)
+        return cls(frame.actor, references, {key: slot for slot, key in enumerate(keys)},
                    {item["type"]: item for item in raw["typed_metadata"]}, frame.layout)
 
 
-def _validate_action_context(action: Json, context: _ActionContext, *, synthetic: bool = False) -> None:
+def _validate_action_context(
+    action: Json, context: _ActionContext, *, synthetic: bool = False, slots: list[int] | None = None,
+    max_positions: int | None = None,
+) -> None:
     descriptors = context.descriptors
     if not isinstance(action, dict) or action.get("type") not in descriptors:
         raise ContractError("action kind not in typed metadata")
@@ -868,9 +1003,15 @@ def _validate_action_context(action: Json, context: _ActionContext, *, synthetic
     for field_name in ("ordered_elements", "ordered_defenses", "instance_ids"):
         if field_name in action and not isinstance(action[field_name], list):
             raise ContractError("ordered action array required")
-    for ref in _action_refs(action, context.layout):
-        if (ref if card_instance else canonical(ref)) not in context.owned:
+    refs = _action_refs(action, context.layout)
+    if max_positions is not None and len(refs) > max_positions:
+        raise ContractError("candidate exceeds position capacity")
+    for ref in refs:
+        slot = context.reference_slots.get(ref if card_instance else canonical(ref))
+        if slot is None:
             raise ContractError("action reference not owned")
+        if slots is not None:
+            slots.append(slot)
     if "target" in action and action["target"] is not None:
         integer(action["target"], 1, 2)
     if "target" in desc["required_fields"] and action["target"] is None:

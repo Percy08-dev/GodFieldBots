@@ -1,14 +1,113 @@
 """Collection startup reuses validated settings for each used policy label."""
 
-from dataclasses import asdict, replace
+import json
+import time
+from dataclasses import FrozenInstanceError, asdict, replace
 from types import SimpleNamespace
 
 import pytest
 
 from gf_common.card_instance import ActionConfigV3, sacrifice_card_instance_contract
 from gf_common.card_instance_rules import card_instance_rules
-from gf_common.domain import EpisodeGroup, EpisodeSpec, RuntimePolicyBinding
+from gf_common.domain import ContractError, EpisodeGroup, EpisodeSpec, RuntimePolicyBinding
 from gf_training import rust_player_collection as collection
+from gf_training.collection import CollectionPlan
+
+
+def test_collected_controls_return_independent_values_and_read_only_binding(tmp_path):
+    manifest = {'schedule': [{'seed': 17}], 'policy_bindings': {'learner': {'model_id': 'mlp'}}}
+    report = {'comparison_valid': True, 'episodes': [{'game_id': 'game'}]}
+    registry = SimpleNamespace(require=lambda: None)
+    parent = SimpleNamespace(registry=registry, runtime=object())
+    writer = SimpleNamespace(runtime=parent.runtime, _sealed=True, cleanup_errors=(),
+        _thread=SimpleNamespace(is_alive=lambda: False))
+    pending = SimpleNamespace(recheck=lambda: None)
+    pack = {'database_sha256': 'd' * 64}
+    plan = CollectionPlan((), {}, tmp_path, {}, 10., 20.)
+    batch = parent.current = collection.RustCollectedBatch(collection._ISSUER, parent,
+        plan, writer, pending, 'a' * 64, 'b' * 64, 'c' * 64,
+        pack_verification=pack, manifest=manifest, report=report)
+
+    batch.manifest['schedule'][0]['seed'] = 23
+    batch.report['episodes'][0]['game_id'] = 'different'
+    batch.pack_verification['database_sha256'] = 'e' * 64
+    with pytest.raises(AttributeError):
+        batch.manifest_sha256 = 'e' * 64
+    foreign = replace(plan, execution_deadline=float('inf'))
+    with pytest.raises(AttributeError):
+        batch.plan = foreign
+    with pytest.raises(FrozenInstanceError):
+        batch.plan.execution_deadline = float('inf')
+    with pytest.raises(ContractError, match='SAME actual registry/runtime/writer/plan'):
+        batch.require(registry, foreign)
+    batch.require(registry, plan)
+    assert batch.manifest['schedule'][0]['seed'] == 17
+    assert batch.report['episodes'][0]['game_id'] == 'game'
+    assert batch.pack_verification['database_sha256'] == 'd' * 64
+
+
+def test_native_inspection_uses_issued_metadata_without_rehashing_and_detaches_marker(tmp_path, monkeypatch):
+    from gf_common.group_pack import StorageSettings
+    from gf_common.rust_ppo_source import PACK_AUDIT, TRAINING_DATA
+    from gf_training import rust_player_source as source
+    from gf_training.group_pack_resources import StorageBudget
+
+    deadline = time.monotonic() + 10
+    plan = CollectionPlan((), {}, tmp_path, {'batch_id': 'batch'}, deadline, deadline)
+    effective = {'run': {'ppo_source': {'training_data': TRAINING_DATA, 'audit': PACK_AUDIT}}}
+    producer = {'revision': 'a' * 40}
+    state = {'effective_config': effective, 'config_sha256': 'c' * 64, 'config_inputs': [],
+        'identity': {'code': {}, 'integration': {'binary_sha256': 'b' * 64}}, 'runtime_binding_sha256': 'd' * 64,
+        'seed': 13, 'updates': 4, 'used_decisions': 0}
+    controls = [{'name': 'manifest.json', 'bytes': 1, 'sha256': 'e' * 64},
+        {'name': 'report.json', 'bytes': 2, 'sha256': 'f' * 64}]
+    manifest = {'config': effective, 'config_hash': state['config_sha256'], 'inputs': [], 'code': {},
+        'linkage': {'batch_id': 'batch'}, 'schedule': [], 'policy_bindings': {}, 'runtime_evidence': [],
+        'player_producer': producer, 'runtime_binding_sha256': state['runtime_binding_sha256'],
+        'status': 'complete', 'capture_authority': {}, 'logical_retirement': {}, 'episodes': [{'decisions': 0}],
+        'files': [], 'report_sha256': controls[1]['sha256'],
+        'training_episodes': [{'episode_digest': '1' * 64}], 'service_usage': {'end': {'requests': 0}}}
+    budget = StorageBudget(StorageSettings(), deadline)
+    snapshot = SimpleNamespace(generation=4, identity='snapshot', require=lambda: None)
+    registry = SimpleNamespace(require=lambda: None, state=state, admission=SimpleNamespace(observation={'producer': producer}),
+        config=SimpleNamespace(hpo_spec={'decision_budget': 10}), budget=budget, hpo=True, current=snapshot)
+    parent = SimpleNamespace(registry=registry, runtime=object())
+    writer = SimpleNamespace(runtime=parent.runtime, _sealed=True, cleanup_errors=(),
+        _thread=SimpleNamespace(is_alive=lambda: False))
+    pending = SimpleNamespace(recheck=lambda: None, view=lambda: memoryview(json.dumps({'controls': controls}).encode()),
+        directory=tmp_path, path=tmp_path / 'collection.pending.json', descriptor_sha256='2' * 64)
+    pack = {'database_sha256': '3' * 64, 'descriptor_sha256': pending.descriptor_sha256}
+    batch = parent.current = collection.RustCollectedBatch(collection._ISSUER, parent, plan, writer, pending,
+        controls[0]['sha256'], '4' * 64, '5' * 64, pack_verification=pack, manifest=manifest,
+        training=(SimpleNamespace(rows=()),))
+    inspection = source.RustEmptyCollection(source._SOURCE_ISSUER)
+    inspection.collection, inspection.registry, inspection._plan, inspection.parent = batch, registry, plan, snapshot
+    inspection.state, registry.pending = 'INSPECTING', inspection
+
+    def unexpected_digest(_):
+        pytest.fail('same-owner inspection rehashed its producer-owned controls')
+
+    monkeypatch.setattr(source, 'digest', unexpected_digest)
+    with pytest.raises(AttributeError):
+        inspection.plan = replace(plan, execution_deadline=float('inf'))
+    plan.linkage['batch_id'] = 'different'
+    with pytest.raises(ContractError, match='differs from frozen parent/plan'):
+        inspection._inspect_native()
+    plan.linkage['batch_id'] = 'batch'
+    inspection._inspect_native()
+    try:
+        inspection.manifest['training_episodes'][0]['episode_digest'] = 'forged'
+        inspection.selection['used_decisions'] = 7
+        marker = inspection.empty_marker()
+        marker['training_episodes'][0]['episode_digest'] = 'another'
+        marker['service_usage']['end']['requests'] = 99
+        marker['ppo_source']['audit'] = 'custom'
+        assert inspection.empty_marker()['training_episodes'] == [{'episode_digest': '1' * 64}]
+        assert inspection.empty_marker()['service_usage']['end']['requests'] == 0
+        assert inspection.empty_marker()['ppo_source']['audit'] == PACK_AUDIT
+    finally:
+        inspection._files_charge.close()
+    assert budget.used == 0
 
 
 def test_contexts_validate_each_used_policy_once_with_distinct_seat_data(monkeypatch):
