@@ -114,8 +114,24 @@ def validate_sequence_numeric_budget(runtime: Json, amount: Any) -> None:
             raise ContractError("canonical-python numeric budget exceeds Numeric6 bank capacity")
 
 
+def actor_owned_journal_profile(runtime: Json, server: Any, model: Any) -> bool:
+    from gf_common.card_instance import SHARED_TESTSERVER_REVISION
+
+    return (
+        runtime["scheduler"] == "tokio"
+        and model.version == "5"
+        and model.temporal.kind == PARALLEL_WINDOW_MLP
+        and model.temporal.window_size == 8
+        and getattr(server, "shared_max_active_games", None) is not None
+        and server.simulator_revision == SHARED_TESTSERVER_REVISION
+    )
+
+
 def require_legacy_player_entry(config: Any) -> None:
     """Keep new selection outside every historical numerical execution path."""
+    from gf_common.card_instance import require_ungrouped_producer
+
+    require_ungrouped_producer(getattr(config, "actions", None))
     spec = getattr(config, "hpo_spec", {})
     if (
         hasattr(getattr(config, "run", None), "player_runtime")

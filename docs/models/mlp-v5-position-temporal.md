@@ -57,3 +57,6 @@ Critic は候補採点と独立しています。
 [設計](../design/model5-parallel-base.md) ·
 [互換性の決定](../adr/0086-model5-parallel-base.md) ·
 [検証](../verification/model5-equivalent-implementation.md)
+
+単独Native HPO6でグループ探索v6を明示選択する場合も、W8のモデル構造とトークン配置を使用します。
+同じ行動設定を記録した親から再開できます。 [対象経路と候補生成](../adr/0098-grouped-card-instance-search.md)

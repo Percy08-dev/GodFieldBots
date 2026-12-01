@@ -269,6 +269,9 @@ def _require_hpo_model4_storage(config: ExperimentConfig, command: str, *, stand
 def require_storage_command(config: ExperimentConfig, command: str, *, standalone: bool = True) -> None:
     if (command != 'validate' and isinstance(config, GroupPackExperimentConfig)
             and isinstance(config.storage, StagedGroupPackStorageConfig)):
+        from gf_common.card_instance import require_ungrouped_producer
+
+        require_ungrouped_producer(config.actions)
         raise ContractError('collection_work_root requires supervised native PPO training')
     if command != 'validate':
         require_legacy_player_entry(config)

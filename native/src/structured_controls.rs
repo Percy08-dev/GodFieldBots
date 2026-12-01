@@ -2987,6 +2987,8 @@ pub(crate) fn game_binding3(value: &Value, budget: &Arc<Budget>, control: &Contr
     )
 }
 pub(crate) fn actions3(value: &Value, budget: &Arc<Budget>, control: &Control) -> Result<()> {
+    use crate::structured_journal::card_instance::{WireProfile, supports_generator};
+
     value.closed(
         &[
             "action_contract",
@@ -3005,9 +3007,13 @@ pub(crate) fn actions3(value: &Value, budget: &Arc<Budget>, control: &Control) -
         ],
         &[],
     )?;
-    contract3(value.require("action_contract")?, budget, control)?;
+    let action_contract = value.require("action_contract")?;
+    contract3(action_contract, budget, control)?;
     is(value, "version", "3")?;
-    is(value, "generator", "public-card-instance-diverse-v5")?;
+    let profile = WireProfile::expected(action_contract)?;
+    if !supports_generator(value.require("generator")?.string()?, profile) {
+        return Err(Error::contract("unsupported actions3 generator for action contract"));
+    }
     eq(
         value.require("use_action_options")?,
         &Value::Bool(true),

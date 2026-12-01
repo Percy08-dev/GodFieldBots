@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from gf_cli.config import LoadedConfig
+from gf_common.card_instance import require_ungrouped_producer
 from gf_common.domain import ContractError, Json, canonical, digest
 from gf_common.hpo_storage import check_staged_collection_destinations
 
@@ -80,6 +81,7 @@ def campaign_startup_preview(loaded: Any, *, settings: Any = None) -> Json:
     from gf_training.hpo_config import effective_settings
     if type(loaded) is not LoadedHPOConfig:
         raise ContractError('actual loaded native6 campaign CONFIG required for materialization')
+    require_ungrouped_producer(loaded.base.config.actions)
     config = loaded.config
     if (not isinstance(config, RustPlayerHPOCampaignConfig) or not hasattr(config.operating, 'post_host_seconds')
             or canonical(asdict(config)) != canonical(loaded.effective)
@@ -341,6 +343,7 @@ def prepare_ordinary(loaded: LoadedConfig, directory: Path, *, mode: str,
     cfg, hpo, p = _config(loaded)
     if hpo or mode not in ('fresh', 'resume'):
         raise ContractError('explicit ordinary fresh/resume factory required')
+    require_ungrouped_producer(cfg.actions)
     if pause_after_update is not None:
         integer(pause_after_update, 1)
     check_native_collection_storage(cfg.storage, Path(directory).absolute())
@@ -499,6 +502,7 @@ def require_native_hpo_model(model: Any, build: Json) -> None:
 def require_native_hpo_action_profile(actions: object, build: Json) -> None:
     from gf_common.card_instance import (
         DREAM_COMPAT_PROFILE,
+        GROUPED_GENERATOR_VERSION,
         MOON_DREAM_PROFILE,
         PESTLE_MIRAGE_PROFILE,
         SACRIFICE_PROFILE,
@@ -508,6 +512,9 @@ def require_native_hpo_action_profile(actions: object, build: Json) -> None:
 
     if not isinstance(actions, ActionConfigV3):
         return
+    if (actions.generator == GROUPED_GENERATOR_VERSION
+            and build.get('card_instance_grouped_search') != GROUPED_GENERATOR_VERSION):
+        raise ContractError('grouped search requires a matching native runtime wheel')
     profile = actions.action_contract.profile_id
     if (profile in (DREAM_COMPAT_PROFILE, MOON_DREAM_PROFILE, PESTLE_MIRAGE_PROFILE, SACRIFICE_PROFILE)
             or actions.action_contract.requires_direct_defense):
@@ -525,7 +532,7 @@ def require_native_hpo_action_profile(actions: object, build: Json) -> None:
 def prepare_hpo_operation(loaded: LoadedConfig, context: Any, namespace: Path, *, mode: str,
                           pause_after_update: int | None = None) -> Iterator[PreparedHpoOperation]:
     """Fixed hpo-train launch owning BOTH actual OFDs inside original clocks."""
-    from gf_cli.hpo_config import sealed_storage
+    from gf_cli.hpo_config import require_grouped_standalone_profile, sealed_storage
     from gf_cli.hpo_storage import check_storage
     from gf_cli.rust_player_campaign import _store_mapping
     from gf_common.domain import integer
@@ -544,6 +551,7 @@ def prepare_hpo_operation(loaded: LoadedConfig, context: Any, namespace: Path, *
     cfg, hpo, p = _config(loaded)
     if not hpo or mode not in ('fresh', 'resume'):
         raise ContractError('explicit materialized HPO6 fresh/resume factory required')
+    require_grouped_standalone_profile(cfg)
     if pause_after_update is not None:
         integer(pause_after_update, 1)
     namespace = Path(namespace).absolute()

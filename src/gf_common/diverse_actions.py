@@ -22,6 +22,7 @@ from gf_common.card_instance import (
     ActionConfigV3,
     CardInstanceContract,
     is_corrected_contract,
+    supports_card_instance_generator,
 )
 from gf_common.card_instance_rules import (
     UTILITY_IDS,
@@ -318,7 +319,8 @@ class SearchReportV3(_SearchReportFields):
     rule_signature: str = field(kw_only=True)
 
     def __post_init__(self) -> None:
-        if (type(self.action_contract) is not CardInstanceContract or self.generator_version != GENERATOR_VERSION
+        if (type(self.action_contract) is not CardInstanceContract
+                or not supports_card_instance_generator(self.generator_version, self.action_contract)
                 or type(self.numeric_costs) is not NumericCosts or type(self.precount) is not PrecountReport):
             raise ContractError("invalid card-instance search report recipe")
         if self.rule_signature != rule_signature(self.action_contract, card_instance_rules()):
@@ -1338,6 +1340,8 @@ class PublicCandidateGeneratorV3:
                  clock: Callable[[], float] = time.monotonic) -> None:
         if type(config) is not ActionConfigV3:
             raise ContractError("closed v3 action configuration required")
+        if config.generator != GENERATOR_VERSION:
+            raise ContractError("grouped candidate search requires the native producer")
         self.rule_signature = rule_signature(config.action_contract, rules)
         self.config, self.rules, self.clock = config, rules, clock
 

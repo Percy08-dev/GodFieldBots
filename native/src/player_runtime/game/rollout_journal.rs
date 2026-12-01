@@ -1275,6 +1275,7 @@ impl EpisodeWriter {
                     && header["run_id"] == headers[0]["run_id"]
                     && header["actions"] == headers[0]["actions"]
                     && header["actions"]["action_contract"] == header["action_contract"]
+                    && header["generator_version"] == header["actions"]["generator"]
                     && header["catalog"] == profile.catalog_metadata()
                     && header["runtime_evidence"] == headers[0]["runtime_evidence"]
                     && super::super::is_shared_card_instance_contract(&header["action_contract"])

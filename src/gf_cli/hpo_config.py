@@ -27,6 +27,7 @@ from gf_cli.config import (
     load_config,
 )
 from gf_common.card_instance import (
+    GROUPED_GENERATOR_VERSION,
     ActionConfigV3,
     is_corrected_contract,
     is_shared_contract,
@@ -49,6 +50,7 @@ from gf_common.hpo_storage import (
 )
 from gf_common.rust_player import (
     PARALLEL_WINDOW_MLP,
+    actor_owned_journal_profile,
     player_runtime,
     validate_player_model,
     validate_sequence_numeric_budget,
@@ -308,6 +310,27 @@ class HPOExperimentConfig(GroupPackExperimentConfig):
     hpo_spec: Json = field(default_factory=dict)
 
 
+def require_grouped_standalone_profile(config: HPOExperimentConfig) -> None:
+    if not isinstance(config.actions, ActionConfigV3) or config.actions.generator != GROUPED_GENERATOR_VERSION:
+        return
+    spec = config.hpo_spec
+    shared_capacity = getattr(config.server, "shared_max_active_games", 0)
+    if (
+        spec.get("schema_version") != 6
+        or spec.get("encoder") != "canonical-rust"
+        or spec["operating"].get("checkpoint_evaluation") is not None
+        or not isinstance(config.storage, StagedGroupPackStorageConfig)
+        or not actor_owned_journal_profile(spec["runtime"], config.server, config.model)
+        or not 0 < spec["training_recipe"]["collection_games"] <= min(
+            spec["runtime"]["game_concurrency"], shared_capacity
+        )
+    ):
+        raise ContractError(
+            "grouped search requires standalone native HPO6 Model5 W8 with one staged "
+            "actor-owned Journal wave on the pinned shared TestServer and checkpoint evaluation disabled"
+        )
+
+
 def materialize_hpo_run(loaded_campaign: LoadedHPOConfig, settings: Any, *, learning_seed: int,
                         run_id: str) -> LoadedConfig:
     """Pure checked per-seed composition; filesystem/GPU work is caller-owned."""
@@ -409,6 +432,7 @@ def materialize_hpo_run(loaded_campaign: LoadedHPOConfig, settings: Any, *, lear
             origin=campaign.origin, encoder=campaign.encoder)
     config=HPOExperimentConfig(run=run,server=base.server,actions=base.actions,model=model,opponent=base.opponent,
         evaluation=base.evaluation,training=training,preprocessing=preprocessing,storage=pack,hpo_spec=spec)
+    require_grouped_standalone_profile(config)
     raw=clone(asdict(config))
     return LoadedConfig(config,raw,digest(raw),loaded_campaign.inputs)
 
@@ -511,6 +535,7 @@ def normalized_rust_player_hpo(effective: Json, *, inputs: tuple[Json, ...]) -> 
         evaluation=EvaluationConfig(**effective["evaluation"]), training=training,
         preprocessing=preprocessing,
         storage=group_pack_storage(effective["storage"]), hpo_spec=clone(spec))
+    require_grouped_standalone_profile(config)
     return LoadedConfig(config, clone(asdict(config)), digest(asdict(config)), inputs)
 
 

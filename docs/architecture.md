@@ -1358,6 +1358,13 @@ invalid attempts 3, shutdown 30s, idle 0. Future model settings follow user plan
 
 ## Policy and search
 
+[ADR0098](adr/0098-grouped-card-instance-search.md) adds the explicitly selected
+Native grouped generator for standalone Model5 W8 HPO6 on the pinned shared
+Simulator. It streams unordered combinations and ordered role transitions from
+the acting seat's existing public input. Search budgets apply to visited work
+and distinct proposals. The action configuration and Journal bind the actual
+generator while the model retains the same public input layout and rule pin.
+
 [ADR0066](adr/0066-strength-powder-simulator-contract.md) binds the Strength
 Powder correction to a new shared Action profile and therefore a new
 `rule_signature`. Python and Rust complete an offense containing visible

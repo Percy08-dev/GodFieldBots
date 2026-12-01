@@ -12,7 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from gf_common.card_instance import SHARED_TESTSERVER_REVISION
+from gf_common.card_instance import GROUPED_GENERATOR_VERSION
 from gf_common.diverse_actions import NumericCosts
 from gf_common.domain import ContractError, Json, digest, group_health_failures
 from gf_common.hpo_progress import ProgressCallback
@@ -22,8 +22,8 @@ from gf_common.hpo_storage import (
 )
 from gf_common.rust_player import (
     LEARNED_POLICY_KINDS,
-    PARALLEL_WINDOW_MLP,
     SEQUENCE_MODEL_KINDS,
+    actor_owned_journal_profile,
     deadline_seconds,
 )
 from gf_common.rust_ppo_source import source_encoder, source_mode
@@ -352,17 +352,8 @@ class RustPlayerCollector:
         )
 
     def _uses_actor_owned_journal(self, *, native_rollout: bool) -> bool:
-        if not native_rollout:
-            return False
-        server = self.config.server
-        model = self.config.model
-        return (
-            self.declaration["scheduler"] == "tokio"
-            and model.version == "5"
-            and model.temporal.kind == PARALLEL_WINDOW_MLP
-            and model.temporal.window_size == 8
-            and getattr(server, "shared_max_active_games", None) is not None
-            and server.simulator_revision == SHARED_TESTSERVER_REVISION
+        return native_rollout and actor_owned_journal_profile(
+            self.declaration, self.config.server, self.config.model
         )
 
     async def _collect_owned(self, plan: Any, *,
@@ -402,6 +393,10 @@ class RustPlayerCollector:
             work_mount_config = work_root, os.makedev(int(major), int(minor))
             major, minor = mount.device.split(":")
             durable_mount = Path(mount.mount_point), os.makedev(int(major), int(minor))
+        native_rollout = durable_mount is not None and self._uses_native_journal(plan)
+        actor_owned_journal = self._uses_actor_owned_journal(native_rollout=native_rollout)
+        if self.config.actions.generator == GROUPED_GENERATOR_VERSION and not actor_owned_journal:
+            raise ContractError("grouped search requires the actual actor-owned Journal collection path")
         checkpoints: dict[str, None] = {}
         sequence_labels = set()
         for label, binding in plan.bindings.items():
@@ -444,14 +439,13 @@ class RustPlayerCollector:
         work = None if work_mount_config is None else self._create_work(*work_mount_config)
         grant = self.registry.budget.limit - self.registry.budget.used
         try:
-            native_rollout = durable_mount is not None and self._uses_native_journal(plan)
             writer = RustPlayerStorage(self.runtime, db_directory, run_id=self.registry.state["run_id"],
                 contexts=(), groups=groups, settings=self.settings, workspace=self.registry.budget,
                 workspace_bytes=grant, deadline=plan.execution_deadline, cleanup_deadline=self.cleanup_deadline,
                 deferred_contexts=True, context_plans=plans, training=self.mode is not None,
                 work_directory=None if work is None else work / "originals", durable_mount=durable_mount,
                 native_rollout=native_rollout,
-                actor_owned_journal=self._uses_actor_owned_journal(native_rollout=native_rollout))
+                actor_owned_journal=actor_owned_journal)
         except BaseException as failure:
             owner = vars(failure).get("cleanup_owner")
             if work is not None and isinstance(owner, RustPlayerStorage):

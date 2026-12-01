@@ -1,6 +1,6 @@
-//! Bounded lazy current-v5 search; clocks and CPython streams are explicit owners.
+//! Bounded public candidate search with explicit clocks and CPython streams.
 use super::{
-    Config, Input, InputBinding, Result, ensure, error, hash,
+    Config, GROUPED_GENERATOR, Input, InputBinding, Result, ensure, error, hash,
     history::{DeferredFrame, FramePosition, SealedFrame},
     rng::PythonRng,
     rules::{self, Analysis, Family},
@@ -19,6 +19,8 @@ use std::{
     sync::Arc,
     time::Instant,
 };
+mod grouped;
+
 const SAT: u64 = i64::MAX as u64;
 fn add(xs: &[u64]) -> u64 {
     xs.iter().fold(0, |a, b| a.saturating_add(*b).min(SAT))
@@ -517,17 +519,27 @@ impl<'a> Space<'a> {
             * (self.maximum as u64 + 1)
             / 2
     }
-    fn summary(&self, p: &Proposal) -> Summary {
+    fn summary(&self, p: &Proposal, cached: Option<(Family, &Analysis)>) -> Summary {
         let cards: Vec<_> = p.refs.iter().map(|r| &self.input.cards[*r]).collect();
-        let facts = if p.kind == "play_sequence" {
-            self.analysis(family(&self.input.cards[p.refs[0]]), &p.refs)
-        } else if p.kind == "respond" && !cards.is_empty() {
-            self.analysis(Family::Defense, &p.refs)
+        let family = match p.kind.as_str() {
+            "play_sequence" => Some(family(&self.input.cards[p.refs[0]])),
+            "respond" if !cards.is_empty() => Some(Family::Defense),
+            _ => None,
+        };
+        let (attribute, effects, attack, spent) = if let Some((f, facts)) = cached
+            && Some(f) == family
+        {
+            (
+                facts.attribute.clone(),
+                facts.effects.clone(),
+                facts.attack,
+                facts.spent,
+            )
+        } else if let Some(f) = family {
+            let facts = self.analysis(f, &p.refs);
+            (facts.attribute, facts.effects, facts.attack, facts.spent)
         } else {
-            Analysis {
-                attribute: "neutral".into(),
-                ..Default::default()
-            }
+            ("neutral".into(), vec![], 0, 0)
         };
         let (freed, opportunities, removed): (usize, usize, Vec<usize>) = match p.kind.as_str() {
             "play_sequence" | "respond" => {
@@ -558,14 +570,14 @@ impl<'a> Space<'a> {
             }
         };
         Summary {
-            attribute: facts.attribute,
-            effects: facts.effects,
-            attack: facts.attack,
+            attribute,
+            effects,
+            attack,
             resources: if p.kind == "exchange" {
                 [p.numerics[0], p.numerics[1], p.numerics[2]]
             } else {
                 [
-                    facts.spent,
+                    spent,
                     cards.len() as i64,
                     cards.iter().map(|c| c.price).sum(),
                 ]
@@ -996,8 +1008,50 @@ struct Collector<'a> {
     elements: u64,
     reasons: BTreeSet<String>,
     validate_generated: bool,
+    grouped_prefix_capacity: Option<u64>,
 }
 impl<'a> Collector<'a> {
+    fn new(
+        space: &'a Space<'a>,
+        costs: &'a Costs,
+        clock: &'a mut Clock,
+        search_started: f64,
+        mut reasons: BTreeSet<String>,
+        grouped_prefix_capacity: Option<u64>,
+    ) -> Self {
+        let input = space.input;
+        let config = space.config;
+        let deadline = search_started + config.search_milliseconds as f64 / 1000.;
+        if config.max_sequence_length < 2
+            && !input.trade[1].is_empty()
+            && input.cards.iter().filter(|c| c.hand).count() >= 2
+            && !input.targets.is_empty()
+        {
+            reasons.insert("max_sequence_length".into());
+        }
+        Self {
+            space,
+            costs,
+            clock,
+            deadline,
+            discovery_deadline: deadline - config.search_milliseconds as f64 / 1000. * 0.25,
+            proposals: vec![],
+            index: HashMap::new(),
+            mandatory: vec![],
+            summaries: vec![],
+            assigned: HashMap::new(),
+            attempts: 0,
+            prunes: 0,
+            elements: 0,
+            reasons,
+            validate_generated: matches!(input.binding(), InputBinding::Deferred(_)),
+            grouped_prefix_capacity,
+        }
+    }
+    fn prefix_capacity(&self) -> u64 {
+        self.grouped_prefix_capacity
+            .unwrap_or_else(|| self.space.prefix_capacity())
+    }
     fn tick(&mut self, mandatory: bool) -> Step<()> {
         let reason = if self.attempts >= self.space.config.max_expansions {
             Some("max_expansions")
@@ -1018,6 +1072,14 @@ impl<'a> Collector<'a> {
         Ok(())
     }
     fn offer(&mut self, p: Proposal, mandatory: bool) -> Step<()> {
+        self.offer_with_analysis(p, mandatory, None)
+    }
+    fn offer_with_analysis(
+        &mut self,
+        p: Proposal,
+        mandatory: bool,
+        facts: Option<(Family, &Analysis)>,
+    ) -> Step<()> {
         if let Some(&i) = self.index.get(&p) {
             self.prunes += 1;
             if mandatory && !self.mandatory.contains(&i) {
@@ -1029,7 +1091,9 @@ impl<'a> Collector<'a> {
         let elements = self.elements + p.refs.len() as u64;
         let reason = if count > self.space.config.max_temporary_candidates {
             Some("max_temporary_candidates")
-        } else if mandatory && self.mandatory.len() + 1 > self.space.config.max_candidates {
+        } else if mandatory && self.mandatory.len() + 1 > self.space.config.max_candidates
+            || self.grouped_prefix_capacity.is_some() && count > self.space.config.max_candidates
+        {
             Some("max_candidates")
         } else {
             let estimate = self.costs.estimate(
@@ -1041,7 +1105,7 @@ impl<'a> Collector<'a> {
                 self.space.config.max_sequence_length,
                 count as u64,
                 elements,
-                self.space.prefix_capacity(),
+                self.prefix_capacity(),
             )?;
             if !estimate.fits(self.costs) {
                 Some("numeric_costs")
@@ -1061,7 +1125,7 @@ impl<'a> Collector<'a> {
         if self.validate_generated {
             p.validate(self.space.input)?;
         }
-        self.summaries.push(self.space.summary(&p));
+        self.summaries.push(self.space.summary(&p, facts));
         self.index.insert(p.clone(), i);
         self.proposals.push(p);
         self.elements = elements;
@@ -1838,37 +1902,16 @@ fn generate_columns(
     rng: &mut PythonRng,
     clock: &mut Clock,
 ) -> Result<(SearchColumns, SearchEvidence)> {
+    if config.generator == GROUPED_GENERATOR {
+        return grouped::generate(input, config, costs, rng, clock);
+    }
     let count_started = clock.now()?;
     let space = Space::new(input, config)?;
     costs.estimate(0, 0, config.max_sequence_length, 0, 0, 0)?;
     let before = rng.snapshot();
     let (precount, reasons) = precount(&space, costs, clock)?;
     let search_started = clock.now()?;
-    let deadline = search_started + config.search_milliseconds as f64 / 1000.;
-    let mut c = Collector {
-        space: &space,
-        costs,
-        clock,
-        deadline,
-        discovery_deadline: deadline - config.search_milliseconds as f64 / 1000. * 0.25,
-        proposals: vec![],
-        index: HashMap::new(),
-        mandatory: vec![],
-        summaries: vec![],
-        assigned: HashMap::new(),
-        attempts: 0,
-        prunes: 0,
-        elements: 0,
-        reasons,
-        validate_generated: matches!(input.binding(), InputBinding::Deferred(_)),
-    };
-    if config.max_sequence_length < 2
-        && !input.trade[1].is_empty()
-        && input.cards.iter().filter(|c| c.hand).count() >= 2
-        && !input.targets.is_empty()
-    {
-        c.reasons.insert("max_sequence_length".into());
-    }
+    let mut c = Collector::new(&space, costs, clock, search_started, reasons, None);
     let mandatory = (|| -> Step<()> {
         for p in space.mandatory() {
             c.tick(true)?;
@@ -1971,12 +2014,40 @@ fn generate_columns(
         }
         Ok(())
     })();
+    finish_columns(
+        c,
+        traversal,
+        precount,
+        rng,
+        before,
+        count_started,
+        search_started,
+    )
+}
+
+fn finish_columns(
+    mut c: Collector<'_>,
+    traversal: Step<()>,
+    precount: Precount,
+    rng: &mut PythonRng,
+    before: PythonRng,
+    count_started: f64,
+    search_started: f64,
+) -> Result<(SearchColumns, SearchEvidence)> {
+    let Space { input, config, .. } = c.space;
     let complete = match traversal {
         Ok(()) => true,
         Err(StepError::Limit) => false,
         Err(StepError::Failed(e)) => return Err(e),
     };
-    ensure(!c.proposals.is_empty(), "no completed v5 proposal found")?;
+    ensure(
+        !c.proposals.is_empty(),
+        if c.grouped_prefix_capacity.is_some() {
+            "no completed v6 proposal found"
+        } else {
+            "no completed v5 proposal found"
+        },
+    )?;
     let selection_started = c.clock.now()?;
     let mut selected = select(&mut c, rng)?;
     let selected_elements = selected
@@ -1984,16 +2055,16 @@ fn generate_columns(
         .map(|i| c.proposals[*i].refs.len() as u64)
         .sum();
     ensure(
-        costs
+        c.costs
             .estimate(
                 selected.len() as u64,
                 selected_elements,
                 config.max_sequence_length,
                 c.proposals.len() as u64,
                 c.elements,
-                space.prefix_capacity(),
+                c.prefix_capacity(),
             )?
-            .fits(costs),
+            .fits(c.costs),
         "selected table exceeds numeric cost envelope",
     )?;
     let mut offsets = vec![0];
@@ -2064,3 +2135,7 @@ fn generate_columns(
         },
     ))
 }
+
+#[cfg(test)]
+#[path = "search/grouped/tests.rs"]
+mod grouped_tests;

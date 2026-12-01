@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 
 from gf_common.artifacts import ArtifactSink, json_bound
-from gf_common.card_instance import ActionConfigV3, CardInstanceContract
+from gf_common.card_instance import ActionConfigV3, CardInstanceContract, require_ungrouped_producer
 from gf_common.card_instance_rules import card_instance_rules
 from gf_common.card_instance_runtime import require_corrected_contract
 from gf_common.card_instance_validation import decision_input, reconcile_replay, replay_closure
@@ -91,6 +91,7 @@ class CardInstanceSimulatorEnvironment(SimulatorEnvironment):
     ) -> None:
         if type(settings.actions) is not ActionConfigV3:
             raise ContractError("corrected environment requires exact actions3")
+        require_ungrouped_producer(settings.actions)
         require_corrected_contract(settings.actions.action_contract)
         if (
             settings.external_url is not None

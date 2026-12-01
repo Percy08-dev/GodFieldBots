@@ -13,7 +13,7 @@ from typing import Any
 
 from gf_common.artifacts import ArtifactReader
 from gf_common.card_instance import (
-    GENERATOR_VERSION,
+    GROUPED_GENERATOR_VERSION,
     ActionConfigV3,
     CardInstanceContract,
     action_config_v3,
@@ -103,11 +103,15 @@ class _Context:
         self.validate_report(value.report, selection)
 
     def validate_report(self, report: SearchReportV3, selection: Selection) -> None:
+        max_discovered = self.actions.max_temporary_candidates
+        if self.actions.generator == GROUPED_GENERATOR_VERSION:
+            max_discovered = min(max_discovered, self.actions.max_candidates)
         if (
             report.rule_signature != self.binding["rule_signature"]
+            or report.generator_version != self.actions.generator
             or report.config_hash != digest(asdict(self.actions))
             or report.attempts > self.actions.max_expansions
-            or report.discovered > self.actions.max_temporary_candidates
+            or report.discovered > max_discovered
             or report.numeric_costs_hash != self.numeric_costs_hash
             or selection.policy_version != self.policy
             or self.neural is None and (selection.logprob is not None or selection.value is not None)
@@ -173,7 +177,7 @@ class _Context:
             or header["reward_version"] != REWARD_VERSION
             or header["end_projection_version"] != END_PROJECTION_VERSION
             or header["catalog"] != catalog_metadata(self.actions.action_contract)
-            or header["generator_version"] != GENERATOR_VERSION
+            or header["generator_version"] != self.actions.generator
             or not learned and (header["model_id"] not in ("random", "heuristic", "heuristic_refresh") or header["model_version"] != "1")
             or header["generation_schema"] is not None
             or header["use_action_options"] is not True
@@ -295,7 +299,7 @@ class CardInstanceJournal(StructuredJournal):
             "run_id": run_id,
             "game_id": game_id,
             "action_config_hash": digest(asdict(actions)),
-            "generator_version": GENERATOR_VERSION,
+            "generator_version": actions.generator,
             "bank_episode": bank_episode,
             "caps": caps,
             "numeric_costs": numeric_costs,

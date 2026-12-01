@@ -387,6 +387,7 @@ def prepare_campaign(loaded: LoadedHPOConfig, directory: Path, *, mode: str,
         require_native_hpo_model,
         require_native_hpo_storage,
     )
+    from gf_common.card_instance import require_ungrouped_producer
     from gf_common.rust_player import BUILD_KEYS, runtime_binding, validate_campaign_bootstrap
     from gf_models.rust_player import sampling_runtime_identity
     from gf_simulator_client.rust_player_companion import discover_companion
@@ -394,6 +395,7 @@ def prepare_campaign(loaded: LoadedHPOConfig, directory: Path, *, mode: str,
     from gf_training.rust_player_supervision import runtime_producer
     if mode not in ('fresh', 'resume') or mode == 'resume' and seed_paths or progress not in ('auto', 'plain', 'off'):
         raise ContractError('explicit campaign mode/progress; seed settings are fresh-only')
+    require_ungrouped_producer(loaded.base.config.actions)
     snapshot = campaign_snapshot(loaded)
     load_campaign_snapshot(snapshot)
     config = loaded.config

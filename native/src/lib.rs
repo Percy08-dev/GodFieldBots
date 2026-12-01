@@ -3787,6 +3787,10 @@ fn build_info() -> Vec<(&'static str, &'static str)> {
             "ed0c61152b78fa984aad342be22c6b9d6ef49b12b8f0d1c0f0de89724468002f",
         ),
         ("card_instance_models", "mlp,gru,transformer"),
+        (
+            "card_instance_grouped_search",
+            structured_journal::card_instance::GROUPED_GENERATOR,
+        ),
         ("card_instance_guardian_acted", "card-or-guardian-v1"),
         ("card_instance_concealed_draw", "raw-preserved;feature-omitted-v1"),
         ("card_instance_moon_dream", player_runtime::MOON_DREAM_PROFILE),

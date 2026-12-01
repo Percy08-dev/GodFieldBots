@@ -564,7 +564,8 @@ pub fn select_diagnostic(
         serde_json::from_value(generated["table"].clone()).map_err(|e| error(e.to_string()))?;
     table.validate(input, config)?;
     ensure(
-        generated["report"]["config_hash"] == hash(&serde_json::to_value(config).unwrap())?
+        generated["report"]["generator_version"] == config.generator
+            && generated["report"]["config_hash"] == hash(&serde_json::to_value(config).unwrap())?
             && generated["report"]["rule_signature"] == config.signature(rules)?
             && generated["report"]["table_hash"] == table.table_hash,
         "baseline generated config/rule binding mismatch",

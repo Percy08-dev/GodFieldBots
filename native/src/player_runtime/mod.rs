@@ -19,7 +19,8 @@ use crate::{
     json::{self, Value, ValueExt},
     structured_controls::digest,
     structured_journal::card_instance::{
-        DEFENSE_V3_PROFILE, DEFENSE_V3_SHARED_SERVER_PROFILE, DEFENSE_V3_STORAGE_PROFILE, WireProfile,
+        DEFENSE_V3_PROFILE, DEFENSE_V3_SHARED_SERVER_PROFILE, DEFENSE_V3_STORAGE_PROFILE,
+        DIVERSE_GENERATOR, GROUPED_GENERATOR, WireProfile, supports_generator,
     },
 };
 use rules::{Card, Incoming};
@@ -190,9 +191,9 @@ impl Config {
         )?;
         ensure(
             c.version == "3"
-                && c.generator == "public-card-instance-diverse-v5"
+                && supports_generator(&c.generator, c.wire_profile())
                 && c.use_action_options,
-            "current v5 action recipe required",
+            "supported card-instance action recipe required",
         )?;
         ensure(
             !c.targets.is_empty()
@@ -253,8 +254,9 @@ impl Config {
         }
     }
     pub fn signature(&self, rules: &Value) -> Result<String> {
+        // The persisted rule salt identifies the adopted public rule contract.
         hash(
-            &json!({"generator_version":self.generator,"input_recipe":self.action_contract["input_recipe"],"action_contract":self.action_contract,"rules":rules}),
+            &json!({"generator_version":DIVERSE_GENERATOR,"input_recipe":self.action_contract["input_recipe"],"action_contract":self.action_contract,"rules":rules}),
         )
     }
 }

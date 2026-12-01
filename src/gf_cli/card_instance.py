@@ -963,6 +963,9 @@ async def collect_hpo_evaluation(loaded: LoadedConfig, plan: HpoEvaluationPlan, 
                                _cleanup_observation: _HpoEvaluationCleanupObservation, progress: Any = None,
                                _rust_evaluation_data: Any = None) -> PackedRunResult:
     from gf_cli.hpo_evaluation import _HpoEvaluationCleanupObservation
+    from gf_common.card_instance import require_ungrouped_producer
+
+    require_ungrouped_producer(loaded.config.actions)
     if type(_cleanup_observation) is not _HpoEvaluationCleanupObservation:
         raise ContractError('actual invocation-bound evaluation cleanup observation required')
     observation = _cleanup_observation

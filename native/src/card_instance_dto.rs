@@ -100,6 +100,14 @@ pub(crate) enum WireProfile {
     DefenseV3SharedServer,
 }
 
+pub(crate) const DIVERSE_GENERATOR: &str = "public-card-instance-diverse-v5";
+pub(crate) const GROUPED_GENERATOR: &str = "public-card-instance-grouped-v6";
+
+pub(crate) fn supports_generator(generator: &str, profile: WireProfile) -> bool {
+    generator == DIVERSE_GENERATOR
+        || (generator == GROUPED_GENERATOR && profile == WireProfile::DefenseV3SharedServer)
+}
+
 impl WireProfile {
     pub(crate) fn from_v3_contract(contract: &Value) -> Option<Self> {
         if contract == defense_v3_card_instance_contract() {
@@ -1270,13 +1278,17 @@ pub(crate) fn diagnostic_header_envelope(
         ("reward_version", "natural-terminal-v1"),
         ("policy_input_version", "player-card-refs-v2"),
         ("end_projection_version", "simulator-closure-v1"),
-        ("generator_version", "public-card-instance-diverse-v5"),
         ("purpose", "qualified_game"),
     ] {
         is(value, key, text)?;
     }
     let action_contract = expected.actions.require("action_contract")?;
     let profile = WireProfile::expected(action_contract)?;
+    let generator = expected.actions.require("generator")?.string()?;
+    require(
+        supports_generator(generator, profile),
+        "J6 unsupported action generator",
+    )?;
     contract(value.require("action_contract")?, profile.frame_contract())?;
     require(
         value.require("rule_signature")? == profile.rule_signature()
@@ -1289,6 +1301,7 @@ pub(crate) fn diagnostic_header_envelope(
     )?;
     require(
         value.require("actions")? == expected.actions
+            && value.require("generator_version")?.string()? == generator
             && value.require("action_config_hash")?.string()?
                 == digest(expected.actions, budget, control)?
             && value.require("runtime_evidence")? == expected.runtime_evidence,
@@ -2572,6 +2585,31 @@ mod full_validation_tests {
             mixed[key] = legacy[key].clone();
             assert!(header6(&mixed, &b, &c).is_err(), "{key}");
         }
+        {
+            let mut grouped = make_header(WireProfile::DefenseV3SharedServer);
+            let default_actions = grouped["actions"].clone();
+            grouped["actions"]["generator"] = json::text(GROUPED_GENERATOR);
+            grouped["action_config_hash"] = json::text(&digest(&grouped["actions"], &b, &c).unwrap());
+            grouped["generator_version"] = json::text(GROUPED_GENERATOR);
+            header6(&grouped, &b, &c).unwrap();
+            assert!(diagnostic_header_envelope(
+                &grouped,
+                DiagnosticHeaderExpected {
+                    actions: &default_actions,
+                    runtime_evidence: &grouped["runtime_evidence"],
+                    neural: grouped.get("neural"),
+                    tree: grouped.get("tree"),
+                },
+                &b,
+                &c,
+            ).is_err());
+            grouped["generator_version"] = json::text(DIVERSE_GENERATOR);
+            assert!(header6(&grouped, &b, &c).is_err());
+
+            let mut unsupported = storage["actions"].clone();
+            unsupported["generator"] = json::text(GROUPED_GENERATOR);
+            assert!(controls::actions3(&unsupported, &b, &c).is_err());
+        }
         assert_eq!(header["catalog"], storage["catalog"]);
         for key in ["rule_signature", "runtime_evidence", "action_contract"] {
             let mut mixed = storage.clone();
@@ -2582,6 +2620,61 @@ mod full_validation_tests {
             let mut mixed = storage["runtime_evidence"].clone();
             mixed[key] = header["runtime_evidence"][key].clone();
             assert!(runtime_receipt(&mixed, &b, &c).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn journal6_grouped_report_cannot_discover_beyond_final_candidate_cap() {
+        use super::super::{ReportTable, report_context_for_table};
+
+        let (b, c) = owners();
+        let all = fixture(include_bytes!("../tests/fixtures/card_instance_journal6_rules_v2.json"), &b, &c);
+        let rows = &all.root["journals"][0]["rows"];
+        let original = &rows[2]["search_report"];
+        for generator in [DIVERSE_GENERATOR, GROUPED_GENERATOR] {
+            let mut header = rows[0].clone();
+            header["generator_version"] = json::text(generator);
+            header["actions"]["generator"] = json::text(generator);
+            header["actions"]["max_candidates"] = original["selected"].clone();
+            header["action_contract"] = WireProfile::DefenseV3SharedServer.frame_contract().clone();
+            header["actions"]["action_contract"] = header["action_contract"].clone();
+            header["rule_signature"] = WireProfile::DefenseV3SharedServer.rule_signature().clone();
+            header["action_config_hash"] = json::text(&digest(&header["actions"], &b, &c).unwrap());
+
+            let mut report = original.clone();
+            report["generator_version"] = header["generator_version"].clone();
+            report["action_contract"] = header["action_contract"].clone();
+            report["rule_signature"] = header["rule_signature"].clone();
+            report["config_hash"] = header["action_config_hash"].clone();
+            let selected = report["selected"].as_u64().unwrap();
+            let validate = |report: &Value| {
+                report_context_for_table(
+                    report,
+                    &header,
+                    ReportTable::Typed {
+                        hash: rows[2]["table"]["table_hash"].string().unwrap(),
+                        kinds: selected as usize,
+                        slots: original["selected_elements"].as_u64().unwrap() as usize,
+                    },
+                    &original["rng_before"],
+                    &b,
+                    &c,
+                    true,
+                )
+            };
+            validate(&report).unwrap();
+            report["discovered"] = json::integer(i128::from(selected) + 1);
+            report["traversal_complete"] = Value::Bool(false);
+            report["presentation_complete"] = Value::Bool(false);
+            report["cutoff_reasons"] = json::array([json::text("search_time")]);
+            if generator == GROUPED_GENERATOR {
+                assert_eq!(
+                    validate(&report),
+                    Err(Error::contract("report exceeds frozen action budgets")),
+                );
+            } else {
+                validate(&report).unwrap();
+            }
         }
     }
 
