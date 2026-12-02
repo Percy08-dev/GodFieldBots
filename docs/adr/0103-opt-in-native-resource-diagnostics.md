@@ -38,3 +38,38 @@ through the existing structured performance telemetry directory would require
 new record kinds and changes to that directory's strict verifier. Gating the
 original snapshot paths on explicit diagnostics keeps them available for
 investigation and costs the normal path only the cached option check.
+
+## Verification
+
+Focused Python checks passed 168 cases with six opt-in probes skipped.
+Ruff and scoped mypy passed. The supplementary HPO progress suite reproduced
+the same eight existing fixture failures on the baseline and candidate.
+The isolated match progress test passed for both with local IPC available.
+
+The Model5 W8 HPO6 candidate completed an 8-game fresh update and an 8-game
+same-boot resume in default mode. Both passed independent full Source and
+hash audits, with no accounting or CUDA snapshot files. An explicit
+diagnostics run also completed eight games and passed the same audit.
+It wrote one accounting record and one CUDA record containing the six
+samples expected from the fresh update and its retirement.
+
+Two alternating pairs of fresh 512-game runs compared `4bd4c88` and
+`627c8f8` with seed 17, the same Native wheel, CUDA device, ext4 HDD, and
+pinned Simulator. All runs passed the saved Source checksum audit.
+Each pair had identical actions, candidate tables and natural outcomes
+across 10,795 actions and 8,477 model decisions. The maximum absolute
+model-score difference was below `8e-7`.
+
+| Interval | Previous median | Default diagnostics off |
+| --- | ---: | ---: |
+| Resource diagnostic sampling and writes after collection | 535 ms | 0 ms |
+| Catalog registration | 396 ms | 465 ms |
+| Last model result through collection return | 2,059 ms | 1,597 ms |
+| Entire collection | 9,374 ms | 9,076 ms |
+
+The post-processing interval shortened by 467 ms and 457 ms in the two
+pairs. The comparison covers fresh first updates in default mode. The debug
+run verifies output and Source continuity.
+
+Traces, audits, the comparison, and reproduction scripts are stored under
+`/mnt/gf_data/v7-debug-resource-diagnostics-20261202/`.
