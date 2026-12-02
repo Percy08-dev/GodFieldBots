@@ -281,15 +281,55 @@ class DeviceOperation:
             self.state, self.account._active = 'FAILED_RETIRED', None
 
 
+
+def sequence_scalar_geometry(profile: CudaCheckpointProfile) -> tuple[int, int, int]:
+    """Return the largest supported scalar row and the sequence tensor bounds."""
+    from gf_models.rust_player_batch import BatchInputs, BatchShape
+    from gf_models.rust_player_sequence import cache_bytes, temporal_scratch
+
+    model, binding = profile.model, profile.binding
+    shape = BatchShape(1, binding.max_candidates, model.event.max_interval)
+    inputs = BatchInputs.compile(shape, positions=model.max_positions, layout=profile.layout)
+    leaf_bytes = sum((f.stop - f.start) * f.dtype.itemsize for f in inputs.fields
+                     if f.name not in ("mask", "last_event"))
+    frame = profile.row.estimate(interval_events=shape.events, candidates=shape.candidates,
+                                 input_leaf_bytes=leaf_bytes)
+    position = model.temporal.max_decisions - 1 if model.model_id == "transformer" else 0
+    temporal, largest = temporal_scratch(model, rows=1, position=position, grouped=False)
+    cache_tensor = cache_bytes(model) // (2 if model.model_id == "transformer" else 1)
+    return frame.peak_bytes + temporal, max(cache_tensor, largest), position
+
+
+def admit_native_evaluation_cuda(profile: CudaCheckpointProfile, *, game_concurrency: int,
+                                 max_batch_size: int, global_bytes: int) -> Json:
+    """Reserve one serving owner's guarded envelope, independent of training residency."""
+    from gf_models.rust_player_sequence import cache_bytes, pending_step_bytes
+
+    rows = min(game_concurrency, max_batch_size)
+    model, binding = profile.model, profile.binding
+    base = profile.fixed_bytes + profile.network_bytes
+    history, pending = game_concurrency * cache_bytes(model), rows * pending_step_bytes(model)
+    minimum, largest, _ = sequence_scalar_geometry(profile)
+    logical = min(model.resources.max_owned_bytes, binding.managed_budget_bytes)
+    allowance = min(global_bytes - base - history - pending, logical - base - cache_bytes(model))
+    if largest > model.resources.max_tensor_bytes or minimum > allowance:
+        raise ContractError("native evaluation serving envelope cannot admit its scalar capacity")
+    # Batch geometry is bounded by the same allowance in the child at runtime.
+    # This is the charged cap, never a measured peak. No concurrent learner or second service.
+    return {"workers": 1, "game_concurrency": game_concurrency, "max_batch_size": rows,
+            "peak_cuda_bytes": global_bytes, "scalar_envelope_bytes": base + history + pending + minimum}
+
+
 class RustPlayerDeviceAccount:
     """One admitted host's actual CUDA role/profile/storage state under one lock."""
 
-    def __init__(self, *, global_bytes: int, learner_device: str, serving_device: str,
-                 learner_profile: CudaCheckpointProfile,
+    def __init__(self, *, global_bytes: int, learner_device: str | None, serving_device: str,
+                 learner_profile: CudaCheckpointProfile | None,
                  admitted_profiles: tuple[CudaCheckpointProfile, ...]) -> None:
         integer(global_bytes, 1, 2**63 - 1)
-        if (learner_device not in ('cpu', 'cuda:0') or serving_device not in ('cpu', 'cuda:0')
-                or learner_device == serving_device == 'cpu' or not admitted_profiles):
+        if (learner_device not in (None, 'cpu', 'cuda:0') or serving_device not in ('cpu', 'cuda:0')
+                or (learner_device is None) != (learner_profile is None)
+                or 'cuda:0' not in (learner_device, serving_device) or not admitted_profiles):
             raise ContractError('actual CUDA host roles/profiles required; allCPU has no account')
         self.global_bytes, self.learner_device, self.serving_device = global_bytes, learner_device, serving_device
         self.learner_profile = learner_profile
@@ -307,6 +347,16 @@ class RustPlayerDeviceAccount:
         self._sequence_transfer_bytes = 0
         self._active: DeviceOperation | None = None
         self._poisoned = False
+
+    @classmethod
+    def serving_only(cls, profile: CudaCheckpointProfile, *, global_bytes: int) -> RustPlayerDeviceAccount:
+        return cls(global_bytes=global_bytes, learner_device=None, serving_device="cuda:0",
+                   learner_profile=None, admitted_profiles=(profile,))
+
+    def _learner_role(self) -> tuple[str, CudaCheckpointProfile]:
+        if self.learner_device is None or self.learner_profile is None:
+            raise ContractError("serving-only CUDA admission has no learner role")
+        return self.learner_device, self.learner_profile
 
     def _healthy(self) -> None:
         if self._poisoned:
@@ -339,8 +389,9 @@ class RustPlayerDeviceAccount:
     def observe_learner(self, storage: dict[StorageKey, int], *, moment_max_numel: int = 0) -> None:
         """DATA observation at init/restore/update, never parameter scans per row."""
         with serialized_torch():
+            learner_device, _ = self._learner_role()
             self._healthy()
-            if self.learner_device == 'cpu' and storage:
+            if learner_device == 'cpu' and storage:
                 raise ContractError('CPU learner cannot contribute CUDA storage')
             self._learner = dict(storage)
             self._moment_max_numel = moment_max_numel
@@ -348,6 +399,7 @@ class RustPlayerDeviceAccount:
 
     def refresh_learner(self, network: Any, optimizer: Any) -> None:
         with serialized_torch():
+            self._learner_role()
             storage, largest = cuda_learner_storage(network, optimizer)
             self.observe_learner(storage, moment_max_numel=largest)
 
@@ -376,23 +428,24 @@ class RustPlayerDeviceAccount:
     def begin_update(self, *, logical_bytes: int, operation_id: str,
                      generation: int, owner: Any = None) -> DeviceOperation:
         with serialized_torch():
+            learner_device, profile = self._learner_role()
             self._idle()
             integer(logical_bytes, 1, 2**63 - 1)
             integer(generation, 1, 2**63 - 1)
             if not operation_id:
                 raise ContractError('actual update operation identity required')
-            profile, cache = self.learner_profile, self.retained_cache_tensor_bytes
-            fixed = profile.fixed_bytes if self.learner_device != 'cpu' else 0
-            post = 4 * profile.parameter_bytes + profile.position_bytes if self.learner_device != 'cpu' else 0
+            cache = self.retained_cache_tensor_bytes
+            fixed = profile.fixed_bytes if learner_device != 'cpu' else 0
+            post = 4 * profile.parameter_bytes + profile.position_bytes if learner_device != 'cpu' else 0
             publication = profile.network_bytes if self.serving_device != 'cpu' else 0
             required = self.host_fixed_bytes + max(post, self.learner_tensor_bytes) + cache + publication
             if required > self.global_bytes:
                 raise ContractError(f'CUDA publication phase exceeds allowance before update: required={required} limit={self.global_bytes}')
             device = (min(logical_bytes, self.global_bytes - cache - (self.host_fixed_bytes - fixed))
-                if self.learner_device != 'cpu' else 0)
-            if self.learner_device != 'cpu' and device <= 0:
+                if learner_device != 'cpu' else 0)
+            if learner_device != 'cpu' and device <= 0:
                 raise ContractError('CUDA update has no device allowance')
-            plan = DeviceUpdatePlan(operation_id, generation, self.learner_device, self.serving_device,
+            plan = DeviceUpdatePlan(operation_id, generation, learner_device, self.serving_device,
                 self.global_bytes, logical_bytes, device, self.host_fixed_bytes, fixed, cache, post, publication)
             self._active = DeviceOperation(self, 'update', owner=owner, plan=plan)
             return self._active
@@ -400,11 +453,12 @@ class RustPlayerDeviceAccount:
     def numerical_limit(self, logical_bytes: int) -> int | None:
         """Same fixed-component replacement; CPU numerics receive no CUDA cap."""
         with serialized_torch():
+            learner_device, profile = self._learner_role()
             self._healthy()
-            if self.learner_device == 'cpu':
+            if learner_device == 'cpu':
                 return None
             limit = min(logical_bytes, self.global_bytes - self.retained_cache_tensor_bytes
-                - (self.host_fixed_bytes - self.learner_profile.fixed_bytes))
+                - (self.host_fixed_bytes - profile.fixed_bytes))
             if limit <= 0:
                 raise ContractError('no same-host numerical device allowance')
             return limit
@@ -444,6 +498,7 @@ class RustPlayerDeviceAccount:
 
     def refresh_failed_learner(self, network: Any, optimizer: Any, *, owner: Any) -> None:
         with serialized_torch():
+            self._learner_role()
             if self._active is None or self._active.owner is not owner or self._active.state != 'FAILED_HELD':
                 raise ContractError('actual failed learner owner required')
             self._learner, self._moment_max_numel = cuda_learner_storage(network, optimizer)
@@ -527,7 +582,8 @@ class RustPlayerDeviceAccount:
 
     def begin_initialize(self, *, owner: Any = None) -> DeviceOperation:
         with serialized_torch():
-            extra = self.learner_profile.network_bytes if self.learner_device != 'cpu' else 0
+            learner_device, profile = self._learner_role()
+            extra = profile.network_bytes if learner_device != 'cpu' else 0
             return self._begin_required('initialize', self.host_fixed_bytes + self.retained_cache_tensor_bytes + extra, owner)
 
     def begin_backend(self, *, owner: Any = None) -> DeviceOperation:
@@ -537,10 +593,10 @@ class RustPlayerDeviceAccount:
 
     def begin_restore(self, *, moment_bytes: int, owner: Any = None) -> DeviceOperation:
         with serialized_torch():
-            profile = self.learner_profile
+            learner_device, profile = self._learner_role()
             integer(moment_bytes, 0, 2 * profile.parameter_bytes)
             required = self.host_fixed_bytes + self.retained_cache_tensor_bytes
-            if self.learner_device != 'cpu':
+            if learner_device != 'cpu':
                 if profile.model.version == '3':
                     required += self.learner_tensor_bytes + profile.network_bytes + moment_bytes
                 else:
@@ -554,9 +610,9 @@ class RustPlayerDeviceAccount:
 
     def begin_export(self, *, owner: Any = None) -> DeviceOperation:
         with serialized_torch():
-            profile = self.learner_profile
+            learner_device, profile = self._learner_role()
             required = self.host_fixed_bytes + self.retained_cache_tensor_bytes
-            if self.learner_device != 'cpu':
+            if learner_device != 'cpu':
                 if profile.model.version == '3':
                     required += self.learner_tensor_bytes + 5 * self._moment_max_numel
                 else:

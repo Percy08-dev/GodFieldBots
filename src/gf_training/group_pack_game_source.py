@@ -274,6 +274,7 @@ class PackedSourceOwner(_SourceOwner):
         index = self.artifacts._index
         groups = {row['group_id']: row for row in index['groups']}
         episodes = {row['episode_id']: row for row in index['episodes']}
+        native_eval = manifest.get("schema_version") == 8 and manifest.get("collection_role") == "hpo-evaluation"
         expected_episodes = {row['episode_id']: row for row in manifest['episodes']}
         expected_groups = {group['episodes'][0]['episode_id'] for group in manifest['schedule']}
         if set(groups) != expected_groups or set(episodes) != set(expected_episodes):
@@ -281,14 +282,31 @@ class PackedSourceOwner(_SourceOwner):
         episode_groups = {}
         for schedule, health in zip(manifest['schedule'], manifest['groups'], strict=True):
             group_id = schedule['episodes'][0]['episode_id']
-            if canonical(groups[group_id]['record']) != canonical(health):
+            expected_group = ({"seed": schedule["seed"], "episode_ids": [
+                spec["episode_id"] for spec in schedule["episodes"]]} if native_eval else health)
+            if canonical(groups[group_id]['record']) != canonical(expected_group):
                 raise ContractError('packed group index differs from original group health')
             for spec in schedule['episodes']:
                 name = spec['episode_id']
                 original = expected_episodes[name]
                 row = episodes[name]
+                if native_eval:
+                    original_terminal = self.object(self.root / name / "native-terminal.json")
+                    terminal = original_terminal["report"]
+                    observations = original_terminal["terminal_observations"]
+                    shared_slot = next(slot for slot in health["shared_slots"] if slot["slot_id"] == name)
+                    if (terminal["episode"] != name or terminal["game"] != original["game_id"]
+                            or terminal["end_kind"] != original["end_kind"] or terminal["error"] != original["failure"]
+                            or terminal["outcome"] != original["outcome"] or terminal["decisions"] != original["decisions"]
+                            or terminal["shared_slot"] != shared_slot or terminal["inference_released"] is not True
+                            or len(observations) != 2
+                            or any(view["first_player"] != original["first_player"] for view in observations)):
+                        raise ContractError("native archived terminal differs from the original actor and result")
+                    expected_record = terminal
+                else:
+                    expected_record = {key: original[key] for key in ('end_kind', 'failure')}
                 if (row['group_id'] != group_id or row['game_id'] != original['game_id']
-                        or canonical(row['record']) != canonical({key: original[key] for key in ('end_kind', 'failure')})):
+                        or canonical(row['record']) != canonical(expected_record)):
                     raise ContractError('packed episode index differs from original result')
                 episode_groups[name] = group_id
         for row in index['members']:

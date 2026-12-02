@@ -443,17 +443,10 @@ class RustPlayerInference:
                 logical = min(model.resources.max_owned_bytes, binding.managed_budget_bytes)
                 allowance = min(available, logical - profile.fixed_bytes - profile.network_bytes - cache_bytes(model))
                 tensor_limit = model.resources.max_tensor_bytes
-                limit_position = model.temporal.max_decisions - 1 if model.model_id == "transformer" else 0
-                full = BatchShape(1, binding.max_candidates, model.event.max_interval)
-                scalar = BatchInputs.compile(full, positions=model.max_positions, layout=layout)
-                scalar_bytes = sum((f.stop - f.start) * f.dtype.itemsize for f in scalar.fields
-                                   if f.name not in ("mask", "last_event"))
-                frame = profile.row.estimate(interval_events=full.events, candidates=full.candidates,
-                                             input_leaf_bytes=scalar_bytes)
-                temporal, temporal_tensor = temporal_scratch(model, rows=1, position=limit_position, grouped=False)
-                cache_tensor = cache_bytes(model) // (2 if model.model_id == "transformer" else 1)
-                baseline_peak = frame.peak_bytes + temporal
-                if baseline_peak > allowance or max(cache_tensor, temporal_tensor) > tensor_limit:
+                from gf_models.rust_player_device import sequence_scalar_geometry
+
+                baseline_peak, largest_scalar, limit_position = sequence_scalar_geometry(profile)
+                if baseline_peak > allowance or largest_scalar > tensor_limit:
                     raise ContractError("sequence collection cannot admit its configured scalar serving envelope")
 
                 # The Model5 profiles use the public minimums from the

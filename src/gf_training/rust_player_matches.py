@@ -96,7 +96,10 @@ class RustMatchPump:
         native_journal = writer._rollout is not None
         if native_journal and not prebind_all:
             raise ContractError("native Journal reader requires prebound full cohort")
-        prejoin = (shared and full_wave and native_journal and writer._actor_owned_journal
+        evaluation = writer.evaluation
+        if evaluation and (not shared or any(len(group.episodes) != 2 for group in groups)):
+            raise ContractError("native evaluation requires whole pairs on one shared TestServer")
+        prejoin = (not evaluation and shared and full_wave and native_journal and writer._actor_owned_journal
                    and actions.generator == GROUPED_GENERATOR_V7)
         parallel_start = native_journal and player_worker_threads > 1
         next_group = 0
@@ -115,7 +118,10 @@ class RustMatchPump:
         def start_games(specs: list[dict[str, Any]]) -> None:
             check_drain()
             try:
-                self.runtime.start(specs)
+                if evaluation:
+                    self.runtime.start(specs, evaluation_pairs=True)
+                else:
+                    self.runtime.start(specs)
             except Exception:
                 # Native admission may have observed cancellation first.
                 check_drain()
@@ -330,7 +336,7 @@ class RustMatchPump:
             try:
                 rollout = writer._begin_rollout_read()
                 actor_journal = rollout is not None and rollout.actor_owned()
-                defer_release = rollout is not None and full_wave
+                defer_release = not evaluation and rollout is not None and full_wave
                 while terminal_count < total:
                     if rollout is None:
                         bundle, packet = self.runtime.next_storage(execution_deadline), None
@@ -411,6 +417,9 @@ class RustMatchPump:
                         abnormal_pairs.add(index)
                 if shared:
                     shared_terminal_games[row["episode"]] = row["game"]
+                    if evaluation and progress is not None and positions[index] == len(group.episodes):
+                        archived = sum(value == 2 for value in positions.values()) * 2
+                        observe(progress, {"transient_games": archived})
                     continue
                 if positions[index] == len(group.episodes):
                     health = await managed.stop()

@@ -1429,6 +1429,16 @@ heuristic opponents in a Native HPO6 panel. The campaign assigns each seat-swapp
 pair once according to those proportions. Linkage v4 binds the requested mix and
 the actual schedule across checkpoints and final-D evaluation.
 
+[ADR0111](adr/0111-rust-hpo-batched-evaluation.md) defines the explicit Native
+HPO6 batched evaluation route for Model5 W8 with grouped v7. The campaign owns
+the original GPU job, frozen-checkpoint reference and evaluator process. The
+evaluator owns a shared TestServer and one serving-only CUDA account, and
+uses the Rust pair scheduler, the two-seat evaluation Journal and the Model5
+batch scorer. Eval8 binds its execution and retirement evidence, and the
+campaign independently reopens the saved evaluation. Historical Fresh panels
+keep the Eval6 representation. A versioned preset is registered after the
+200-game hardware comparison passes.
+
 [ADR0066](adr/0066-strength-powder-simulator-contract.md) binds the Strength
 Powder correction to a new shared Action profile and therefore a new
 `rule_signature`. Python and Rust complete an offense containing visible

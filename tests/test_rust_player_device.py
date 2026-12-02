@@ -671,3 +671,28 @@ def test_failed_frame_graph_pool_and_nested_owner_retire_after_fence(monkeypatch
     hold.retire_failed(gpu_settled=True)
     assert events == ["pool", "nested"]
     assert not graph.has_pool and hold.state == "FAILED_RETIRED"
+
+
+def test_serving_only_admission_has_no_learning_capacity() -> None:
+    from gf_common.domain import ContractError
+    from gf_models.rust_player_device import RustPlayerDeviceAccount
+
+    profile = checkpoint_profile()
+    account = RustPlayerDeviceAccount.serving_only(profile, global_bytes=10**9)
+    assert account.learner_device is None and account.learner_profile is None
+    account.begin_backend().complete()
+    account.begin_construction("frozen", profile).complete()
+    assert account.learner_tensor_bytes == 0
+    for attempt in (
+        account.begin_initialize,
+        lambda: account.begin_restore(moment_bytes=0),
+        account.begin_export,
+        lambda: account.begin_update(logical_bytes=10**9, operation_id="op", generation=1),
+        lambda: account.numerical_limit(10**9),
+        lambda: account.observe_learner({}),
+        lambda: account.refresh_learner(None, None),
+        lambda: account.refresh_failed_learner(None, None, owner=object()),
+    ):
+        with pytest.raises(ContractError, match="serving-only"):
+            attempt()
+    assert account.serving_tensor_allowance() == 10**9 - profile.fixed_bytes

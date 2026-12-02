@@ -36,6 +36,7 @@ from gf_cli.hpo_config import (
 )
 from gf_cli.hpo_evaluation import (
     aggregate_trial_evaluation,
+    campaign_evaluation_runtime,
     evaluate_seed,
     owned_runtime_module,
     persist_training_receipt,
@@ -118,7 +119,10 @@ def _conditions(loaded: LoadedHPOConfig) -> Json:
     from gf_common.card_instance import reviewed_specs
     from gf_common.card_instance_collection import hpo_evaluation_baseline_fields
     from gf_common.card_instance_rules import card_instance_rules, rule_signature
-    from gf_common.hpo_checkpoint_evaluation import checkpoint_evaluation_opponent
+    from gf_common.hpo_checkpoint_evaluation import (
+        NATIVE_BATCHED_EVALUATION,
+        checkpoint_evaluation_opponent,
+    )
     from gf_models.arrays import sha256
     from gf_models.structured_binding import child_cuda_visibility
     from gf_simulator_client.card_instance_runtime import CardInstanceRuntimeEvidence
@@ -147,7 +151,12 @@ def _conditions(loaded: LoadedHPOConfig) -> Json:
         'cuda_visible_devices': child_cuda_visibility(loaded.config.inference.device, config.model.cuda_visible_devices)}
     if measured['schema_version']==2:value['integration_identity']['source_dirty']=measured['source']['dirty']
     if loaded.config.schema_version == 6:
-        value['evaluation_runtime'] = None  # Explicit existing legacy-fresh evaluation, not Rust training runtime.
+        runtime = campaign_evaluation_runtime(loaded)
+        value['evaluation_runtime'] = runtime
+        if runtime == NATIVE_BATCHED_EVALUATION:
+            from gf_cli.rust_player_native_evaluation import native_evaluation_identity
+
+            value['evaluation_native_identity'] = native_evaluation_identity()
         baseline = hpo_evaluation_baseline_fields(config.actions,
             checkpoint_evaluation_opponent(loaded.config.checkpoint_evaluation), checkpoint=False)
         if 'baseline_opponent' in baseline:

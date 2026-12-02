@@ -186,6 +186,12 @@ class _RetainedInferenceFiles:
         self.require()
         return json.loads(self._files)
 
+    def native_descriptors(self) -> Json:
+        """These exact read-only handles stay retained until the evaluator reaps."""
+        self.require()
+        return {name: {"fd": held.fd, "size": held.identity.st_size, "sha256": held.sha256}
+                for name, held in self._held.items()}
+
     def close(self) -> None:
         if self._closed:
             return

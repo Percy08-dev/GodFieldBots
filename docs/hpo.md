@@ -645,6 +645,13 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
 `--progress plain` による進捗の端末表示は、この性能診断の設定とは独立しています。
 [設計](adr/0105-grouped-v7-checkpoint-evaluation.md)
 
+Model5 W8・グループ探索 v7 の新規キャンペーンには、対応する Native wheel と
+`operating.checkpoint_evaluation.runtime = "rust-player-batched-v1"` を組み合わせる評価経路があります。
+チェックポイントと最終 D に適用され、`game_concurrency` は席交換ペアの同時実行数です。
+各ペアは一度に1試合を実行し、複数の試合から届いた Model5 の判断を1個の CUDA 推論サービスで処理します。
+設定を省略した場合は Fresh 評価を使います。評価点と学習 run の記録は従来どおり `hpo watch` で読めます。
+[実行契約と受入条件](adr/0111-rust-hpo-batched-evaluation.md)
+
 環境の追加依存を整えた後、同じ環境の`gf-bots`を使います。
 `python -m gf_cli hpo`も同じ入口です。
 

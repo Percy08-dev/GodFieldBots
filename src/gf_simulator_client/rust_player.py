@@ -438,7 +438,8 @@ class RustPlayerRuntime:
                 if prefetch is not None:
                     prefetch.join()
 
-    def start(self, games: list[dict[str, Any]], *, prejoin: bool = False) -> None:
+    def start(self, games: list[dict[str, Any]], *, prejoin: bool = False,
+              evaluation_pairs: bool = False) -> None:
         """Admit a precomputed wave under its original absolute deadlines.
 
         Each game carries cleanup_deadline bounded by the supervised cooperative
@@ -447,6 +448,8 @@ class RustPlayerRuntime:
         that acting participant only; production supplies its own model recipe.
         Idle original runtimes remain alive between waves.
         """
+        if evaluation_pairs and (prejoin or not games or len(games) % 2):
+            raise ContractError("evaluation submission requires whole ordered pairs")
         with self._lock:
             if self._joined or self._joining or self._quiesced:
                 raise ContractError("native runtime admission closed")
@@ -540,7 +543,11 @@ class RustPlayerRuntime:
             else:
                 with self._admission_attempt_lock:
                     self._game_admission_attempts.update(keys)
-                self._native.start(canonical(games).encode())
+                if evaluation_pairs:
+                    pairs = [games[index:index + 2] for index in range(0, len(games), 2)]
+                    self._native._start_evaluation_pairs(canonical(pairs).encode())
+                else:
+                    self._native.start(canonical(games).encode())
 
     def activate_prejoin(self) -> None:
         with self._lock:

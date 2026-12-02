@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from gf_common.domain import ContractError, Json, RuntimePolicyBinding, canonical, digest, integer
 from gf_common.hpo_checkpoint_evaluation import (
     checkpoint_evaluation_opponent,
+    checkpoint_native_evaluation,
     scheduled_evaluation_opponent_bindings,
 )
 from gf_common.rust_player import hex_identity
@@ -492,6 +493,8 @@ class _RustEvaluationAttempt:
         self.checkpoint_invocation: Any = None
         self.control: Any = None
         self.observation: Any = None
+        self.native: Any = None
+        self.native_result: Json | None = None
         self.metadata_charge: Any = None
         self.binding_charge: Any = None
         self.acquired: Any = None
@@ -515,6 +518,14 @@ class _RustEvaluationAttempt:
         self.binding_charge = self.parent_budget.reserve(32 * sum(
             len(canonical(asdict(value)).encode()) for value in (binding, *opponents)))
 
+    def check_native_publication(self, manifest: Json, proof: Json) -> None:
+        if self.native_result is None:
+            return
+        if (self.native_result["manifest_sha256"] != proof["manifest_sha256"]
+                or self.native_result["descriptor_sha256"] != proof["storage"]["descriptor_sha256"]
+                or manifest["execution_runtime"]["pid"] != self.native_result["pid"]):
+            raise ContractError("native original archive differs from the reaped child result")
+
     def retire_inputs(self, error: BaseException) -> Any:
         from gf_cli.hpo_evaluation import _confirmed_evaluation_cleanup
         from gf_training.group_pack_resources import close_resources
@@ -523,6 +534,8 @@ class _RustEvaluationAttempt:
         if self.job is None:
             if self.admission_requested:
                 raise ContractError('actual job admission effects remain uncertain')
+        elif self.native is not None:
+            self.native.require_retired()
         elif self.collector_requested:
             if self.observation is None:
                 raise ContractError('actual started collector retirement observation required')
@@ -773,7 +786,9 @@ async def _run_rust_evaluation(scope: _RustEvaluationAttempt, store: Any, loaded
             scope.audit = None
             scope.parent_scope.close()
         scope.ownership = None
-        scope.observation = _HpoEvaluationCleanupObservation(plan, scope.job, scope.data.provider)
+        native = checkpoint_native_evaluation(loaded.config.checkpoint_evaluation)
+        if not native:
+            scope.observation = _HpoEvaluationCleanupObservation(plan, scope.job, scope.data.provider)
         scope.inputs_pending = False
         link = plan.linkage
         names = ('run_id', 'run_path', 'training_seed', 'generation', 'generation_sha256',
@@ -781,6 +796,15 @@ async def _run_rust_evaluation(scope: _RustEvaluationAttempt, store: Any, loaded
         facts = (link['campaign_id'], link['evaluation_id'], link['gpu_ticket'], link['conditions_sha256'],
             tuple(link['left_parent'][name] for name in names), link['policy_registry_digest'], link['schedule_digest'])
         scope.collector_requested = True
+        if native:
+            from gf_cli.rust_player_native_evaluation import NativeEvaluationProcess
+
+            scope.native = NativeEvaluationProcess(scope.job, publication_deadline=plan.work_deadline,
+                retirement_deadline=plan.wall_deadline)
+            scope.native_result = await scope.native.collect(projected, plan, scope.data,
+                native_identity=campaign["conditions"]["evaluation_native_identity"], progress=progress)
+            observe(progress, {"phase": "cleanup"})
+            return (facts, str(plan.output), config_sha), None
         from gf_cli.card_instance import collect_hpo_evaluation
         result = await collect_hpo_evaluation(projected, plan, gpu_job=scope.job, artifact_inputs=scope.data.provider,
             _cleanup_observation=scope.observation, _rust_evaluation_data=scope.data, progress=progress)
@@ -801,8 +825,10 @@ async def evaluate_rust_seed(store: CampaignStore, loaded: LoadedHPOConfig, camp
     from gf_cli.hpo_evaluation import (
         _copy_failed_evaluation_receipt,
         _projection,
+        campaign_evaluation_runtime,
         check_evaluation_receipt_runtime,
         evaluation_receipt_runtime_fields,
+        require_native_evaluation_process,
         verify_saved_evaluation,
     )
     from gf_common.domain import clone
@@ -867,7 +893,8 @@ async def evaluate_rust_seed(store: CampaignStore, loaded: LoadedHPOConfig, camp
         # Independent legacy audit allowance is sequential: receiving pool is
         # positively closed and no original plan/provider/core graph survives.
         manifest, proof = verify_saved_evaluation(Path(directory_text), loaded, link, deadline=scope.pool.deadline,
-            extra_owned_bytes=_owned_bytes(link), evaluation_runtime=None)
+            extra_owned_bytes=_owned_bytes(link), evaluation_runtime=campaign_evaluation_runtime(loaded))
+        scope.check_native_publication(manifest, proof)
         intent, _ = store.get(folder + '/evaluation.intent.json')
         if (manifest['config_hash'] != config_sha or intent['config_sha256'] != config_sha
                 or intent['training_receipt_sha256'] != training_sha
@@ -875,7 +902,9 @@ async def evaluate_rust_seed(store: CampaignStore, loaded: LoadedHPOConfig, camp
                 or intent['evaluation_id'] != link['evaluation_id'] or intent['directory'] != directory_text):
             raise ContractError('saved evaluation differs from original intent/config/training bytes')
         termination = scope.job.require_confirmed_termination(scope.termination)
-        gpu_sha = store.put(folder + '/evaluation-gpu-termination.json', clone(asdict(termination)))
+        physical = clone(asdict(termination))
+        require_native_evaluation_process(manifest, physical, conditions=campaign.get("conditions", {}))
+        gpu_sha = store.put(folder + '/evaluation-gpu-termination.json', physical)
         receipt = {'schema_version': 1, 'kind': 'hpo-seed-evaluation', 'training_receipt_sha256': training_sha,
             'linkage_sha256': digest(link), 'manifest_sha256': proof['manifest_sha256'],
             'originals_digest': proof['source_set_sha256'],
@@ -902,6 +931,8 @@ async def _evaluate_rust_checkpoint(store: CampaignStore, loaded: LoadedHPOConfi
     from gf_cli.hpo_evaluation import (
         _checkpoint_panel_receipt,
         _copy_failed_evaluation_receipt,
+        campaign_evaluation_runtime,
+        require_native_evaluation_process,
         verify_saved_evaluation,
     )
     from gf_common.hpo_progress import observe
@@ -946,8 +977,12 @@ async def _evaluate_rust_checkpoint(store: CampaignStore, loaded: LoadedHPOConfi
     try:
         observe(progress, {'phase': 'source'})
         manifest, proof = verify_saved_evaluation(Path(directory_text), loaded, link,
-            deadline=scope.pool.deadline, extra_owned_bytes=_owned_bytes(link), evaluation_runtime=None)
+            deadline=scope.pool.deadline, extra_owned_bytes=_owned_bytes(link),
+            evaluation_runtime=campaign_evaluation_runtime(loaded))
+        scope.check_native_publication(manifest, proof)
         termination = scope.job.require_confirmed_termination(scope.termination)
+        from gf_common.domain import clone
+        require_native_evaluation_process(manifest, clone(asdict(termination)), conditions=campaign.get("conditions", {}))
         receipt = _checkpoint_panel_receipt(store, request, manifest, proof, link=link,
             directory=directory_text, acquired=scope.acquired, released=scope.released, termination=termination)
         scope.job.close()

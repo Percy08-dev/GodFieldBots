@@ -384,9 +384,37 @@ def checked_hpo_evaluation_linkage(value: Any, *, role: HpoEvaluationRole, sched
     return raw
 
 
+def checked_native_evaluation_runtime(value: Json, manifest: Json) -> Json:
+    from gf_common.hpo_checkpoint_evaluation import NATIVE_BATCHED_EVALUATION
+    from gf_common.rust_player import BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE, validate_build
+
+    raw = closed(value, {"runtime", "inference_recipe", "formation_wait_ms", "game_concurrency",
+                         "max_batch_size", "evaluation_id", "gpu_ticket", "inference_sha256",
+                         "pid", "extension_sha256", "build"})
+    link = manifest["linkage"]
+    config = manifest["config"]
+    spec = config["hpo_spec"]
+    checkpoint = spec["operating"]["checkpoint_evaluation"]
+    width = min(config["run"]["concurrency"], len(link["game_seeds"]))
+    size = min(width, spec["runtime"]["max_batch_size"])
+    if (raw["runtime"] != NATIVE_BATCHED_EVALUATION or checkpoint.get("runtime") != raw["runtime"]
+            or raw["evaluation_id"] != link["evaluation_id"] or raw["gpu_ticket"] != link["gpu_ticket"]
+            or raw["inference_sha256"] != link["left_parent"]["inference_sha256"]
+            or raw["inference_recipe"] != BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE
+            or raw["formation_wait_ms"] != 1.0
+            or integer(raw["game_concurrency"], 1) != width
+            or integer(raw["max_batch_size"], 1) != size or link["right_parent"] is not None):
+        raise ContractError("native evaluation execution differs from its frozen request")
+    integer(raw["pid"], 1)
+    _sha(raw["extension_sha256"])
+    validate_build(raw["build"])
+    return raw
+
+
 def _checked_evaluation_metadata(value: Json) -> Json:
-    resident = value.get('schema_version') == 7
-    integer(value['schema_version'], 7 if resident else 6, 7 if resident else 6)
+    integer(value['schema_version'], 6, 8)
+    resident = value['schema_version'] == 7
+    native = value['schema_version'] == 8
     if (value['collection_role'] != 'hpo-evaluation' or value['model_version'] not in ('4', '5')
             or value['source_eligibility'] != 'not-authorized-by-collection-metadata'
             or value['config_hash'] != digest(value['config']) or value['config'].get('run', {}).get('split') != 'validation'
@@ -400,6 +428,9 @@ def _checked_evaluation_metadata(value: Json) -> Json:
     spec = config.get('hpo_spec', {})
     checkpoint = spec.get('operating', {}).get('checkpoint_evaluation', {})
     opponent = checkpoint.get('opponent', 'heuristic')
+    from gf_common.hpo_checkpoint_evaluation import NATIVE_BATCHED_EVALUATION
+    if native != (checkpoint.get("runtime") == NATIVE_BATCHED_EVALUATION):
+        raise ContractError("saved evaluation changed its explicitly selected native/Fresh mode")
     if raw['schema_version'] >= 3 or opponent != 'heuristic':
         if resident or spec.get('schema_version') != 6 or checkpoint.get('enabled') is not True:
             raise ContractError('selectable evaluation baseline requires its active Fresh HPO6 configuration')
@@ -409,6 +440,16 @@ def _checked_evaluation_metadata(value: Json) -> Json:
                 if binding['model_id'] in ('mlp', 'gru', 'transformer')]
     if value['model_version'] != max(versions):
         raise ContractError('Eval6 model version differs from its frozen neural policies')
+    if native:
+        checked_native_evaluation_runtime(value["execution_runtime"], value)
+        retirement = closed(value["logical_retirement"],
+            {"completed_reports", "inference_joined", "simulator_stopped", "accepted_records_sha256"})
+        if (value["model_version"] != "5" or retirement["inference_joined"] is not True
+                or retirement["simulator_stopped"] is not True
+                or type(retirement["completed_reports"]) is not list
+                or len(retirement["completed_reports"]) != 2 * len(raw["game_seeds"])):
+            raise ContractError("native evaluation requires completed original actors and Simulator")
+        _sha(retirement["accepted_records_sha256"])
     if resident:
         from gf_common.hpo_resident import checked_evaluation_runtime, checked_retirement
         checked_evaluation_runtime(value['execution_runtime'],raw,value['policy_bindings'])
@@ -424,7 +465,7 @@ def _checked_evaluation_metadata(value: Json) -> Json:
 
 
 def _evaluation_fields(value: Json) -> set[str]:
-    return {'execution_runtime','logical_retirement'} if value.get('schema_version') == 7 else set()
+    return {'execution_runtime','logical_retirement'} if value.get('schema_version') in (7, 8) else set()
 
 
 def checked_hpo_evaluation_metadata(value: Json) -> Json:

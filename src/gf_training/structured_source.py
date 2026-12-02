@@ -514,7 +514,7 @@ def _inspect_component_collection(owner: _SourceOwner, actions: Any,
         if (not _game or not packed or not cast(PackedSourceOwner, owner)._owns_pool
                 or type(_game_role) is not HpoEvaluationRole or expected_split != 'validation'
                 or _game_pending is not None):
-            raise ContractError('summary verification requires independent Eval6 originals')
+            raise ContractError('summary verification requires independent Eval6 or Eval8 originals')
     manifest_name = 'manifest.json'
     if _game_pending is not None:
         from gf_common.card_instance_collection import FINAL_VALIDATION
@@ -523,8 +523,8 @@ def _inspect_component_collection(owner: _SourceOwner, actions: Any,
             raise ContractError('actual final-only pending collection token required')
         manifest_name = _game_pending.manifest_name()
     manifest = owner.object(owner.root / manifest_name)
-    if _summary_only and (manifest.get('schema_version') != 6 or 'execution_runtime' in manifest):
-        raise ContractError('summary verification requires independent Eval6 originals')
+    if _summary_only and manifest.get('schema_version') not in (6, 8):
+        raise ContractError('summary verification requires independent Eval6 or Eval8 originals')
     if not _game and _game_role is not None:
         raise ContractError('corrected role cannot cross the engineering Source boundary')
     if _game:

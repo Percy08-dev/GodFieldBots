@@ -27,7 +27,8 @@ if TYPE_CHECKING:
 
 _DEFAULT_UPDATES = (0, 100, 250, 500, 1000, 2000, 3000, 5000, 7500, 10000)
 _OPTIONAL_FIELDS = {"updates", "retain_updates", "final_test_game_seeds"}
-_HPO6_OPTIONAL_FIELDS = {"game_concurrency", "opponent"}
+_HPO6_OPTIONAL_FIELDS = {"game_concurrency", "opponent", "runtime"}
+NATIVE_BATCHED_EVALUATION: Literal["rust-player-batched-v1"] = "rust-player-batched-v1"
 _PANEL_DIGEST = "evaluation_game_seeds_sha256"
 _EVALUATION_REFRESH = RefreshOptions(version="1", attack_threshold=12)
 _OPPONENT_IDS = {"heuristic", "heuristic_refresh"}
@@ -72,6 +73,16 @@ class BoundedWeightedHPOCheckpointEvaluationConfig(
     pass
 
 
+@dataclass(frozen=True)
+class NativeHPOCheckpointEvaluationConfig(BoundedHPOCheckpointEvaluationConfig):
+    opponent: EvaluationOpponent
+    runtime: Literal["rust-player-batched-v1"] = field(default=NATIVE_BATCHED_EVALUATION, init=False)
+
+
+def checkpoint_native_evaluation(config: HPOCheckpointEvaluationConfig | None) -> bool:
+    return isinstance(config, NativeHPOCheckpointEvaluationConfig)
+
+
 def normalize_evaluation_opponent(value: Any) -> EvaluationOpponent:
     if type(value) is str and value in _OPPONENT_IDS:
         return value
@@ -86,7 +97,8 @@ def normalize_evaluation_opponent(value: Any) -> EvaluationOpponent:
 
 
 def checkpoint_evaluation_opponent(config: HPOCheckpointEvaluationConfig | None) -> EvaluationOpponent:
-    if isinstance(config, (RefreshHPOCheckpointEvaluationConfig, WeightedHPOCheckpointEvaluationConfig)):
+    if isinstance(config, (RefreshHPOCheckpointEvaluationConfig, WeightedHPOCheckpointEvaluationConfig,
+                           NativeHPOCheckpointEvaluationConfig)):
         return config.opponent
     return "heuristic"
 
@@ -191,6 +203,11 @@ def checkpoint_evaluation_config(value: Any, *, schema_version: int, max_updates
     holdout = game_seeds(value.get("final_test_game_seeds", ()), allow_empty=True)
     if not set(holdout).isdisjoint(evaluation_game_seeds):
         raise ContractError("checkpoint_evaluation final-test seeds must be disjoint from evaluation_game_seeds")
+    if "runtime" in value:
+        if value["runtime"] != NATIVE_BATCHED_EVALUATION or training_concurrency is None:
+            raise ContractError("checkpoint_evaluation.runtime requires the native batched HPO6 recipe")
+        width = integer(value.get("game_concurrency", training_concurrency), 1, training_concurrency)
+        return NativeHPOCheckpointEvaluationConfig(float(wall), updates, retained, holdout, width, opponent)
     if "game_concurrency" in value:
         if training_concurrency is None:
             raise ContractError("evaluation game_concurrency requires the original training width")

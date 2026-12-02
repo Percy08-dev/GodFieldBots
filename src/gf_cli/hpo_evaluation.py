@@ -21,6 +21,7 @@ from gf_cli.hpo_config import LoadedHPOConfig, require_hpo_runtime_execution
 from gf_common.card_instance import ActionConfigV3
 from gf_common.card_instance_collection import (
     checked_linkage,
+    checked_native_evaluation_runtime,
     hpo_evaluation_groups,
     hpo_evaluation_role,
     require_hpo_evaluation_opponent,
@@ -39,7 +40,9 @@ from gf_common.domain import (
     integer,
 )
 from gf_common.hpo_checkpoint_evaluation import (
+    NATIVE_BATCHED_EVALUATION,
     checkpoint_evaluation_opponent,
+    checkpoint_native_evaluation,
     scheduled_evaluation_opponent_bindings,
 )
 from gf_common.hpo_progress import observe
@@ -496,6 +499,21 @@ def prospective_evaluation_admission(loaded: LoadedHPOConfig,settings: Any=None)
         'action_config_hash':digest(asdict(actions)),**input_binding_game_v3(actions.action_contract,card_instance_rules())}
     op=config.operating
     width = checkpoint_evaluation_concurrency(config.checkpoint_evaluation, op.game_concurrency)
+    if checkpoint_native_evaluation(config.checkpoint_evaluation):
+        from gf_cli.hpo_config import RustPlayerHPOCampaignConfig
+        from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT
+        from gf_models.rust_player_device import CudaCheckpointProfile, admit_native_evaluation_cuda
+
+        assert isinstance(config, RustPlayerHPOCampaignConfig)
+        width = min(width, len(config.evaluation_game_seeds))
+        if width > getattr(loaded.base.config.server, "shared_max_active_games", 0):
+            raise ContractError("native evaluation width exceeds the shared TestServer capacity")
+        admitted = admit_native_evaluation_cuda(
+            CudaCheckpointProfile(model, config.inference, layout=CORRECTED_CARD_INSTANCE_LAYOUT),
+            game_concurrency=width, max_batch_size=config.runtime["max_batch_size"],
+            global_bytes=op.managed_cuda_bytes)
+        return admitted | {"evaluation_runtime": NATIVE_BATCHED_EVALUATION,
+                           "scope": "planned single native CUDA evaluator; no evaluation authority"}
     opponents = scheduled_evaluation_opponent_bindings(actions,
         checkpoint_evaluation_opponent(config.checkpoint_evaluation), len(config.evaluation_game_seeds))
     learner = RuntimePolicyBinding(model.model_id, options)
@@ -608,7 +626,7 @@ def verify_gpu_termination(value: Json, *, campaign_id: str, operation_id: str,
 def verify_saved_evaluation(directory: Path, loaded: LoadedHPOConfig, linkage: Json, *,
                             deadline: float, extra_owned_bytes: int = 0,
                             _cleanup_observation: _HpoEvaluationCleanupObservation | None = None,
-                            evaluation_runtime: Json | None = None, _pool: Any = None,
+                            evaluation_runtime: Json | str | None = None, _pool: Any = None,
                             _audit_owner: Any = None) -> tuple[Json, Json]:
     """Reopen actual packed members and reconcile BOTH original participant views."""
     from gf_common.group_pack_game import storage_binding
@@ -666,7 +684,7 @@ def verify_saved_evaluation(directory: Path, loaded: LoadedHPOConfig, linkage: J
     try:
         collection = _inspect_component_collection(owner, loaded.base.config.actions, 'validation', _game=True,
             _game_role=hpo_evaluation_role(2 * len(linkage['game_seeds'])),
-            _summary_only=_pool is None and evaluation_runtime is None)
+            _summary_only=_pool is None and evaluation_runtime in (None, NATIVE_BATCHED_EVALUATION))
         manifest = collection.manifest
         check_evaluation_execution(manifest,evaluation_runtime)
         if canonical(manifest['linkage']) != canonical(linkage):
@@ -718,14 +736,25 @@ def verify_saved_evaluation(directory: Path, loaded: LoadedHPOConfig, linkage: J
     return manifest, proof
 
 
-def check_evaluation_execution(manifest: Json, runtime: Json | None) -> None:
+def campaign_evaluation_runtime(loaded: LoadedHPOConfig) -> Json | str | None:
+    if loaded.config.schema_version == 6:
+        return (NATIVE_BATCHED_EVALUATION if checkpoint_native_evaluation(loaded.config.checkpoint_evaluation)
+                else None)
+    return evaluation_runtime(loaded.config)
+
+
+def check_evaluation_execution(manifest: Json, runtime: Json | str | None) -> None:
     from gf_common.hpo_resident import checked_evaluation_runtime, resident_runtime
     actual = manifest.get('execution_runtime')
     if runtime is None:
         if actual is not None or manifest['schema_version'] != 6:
             raise ContractError('saved evaluation differs from explicitly fresh runtime')
+    elif runtime == NATIVE_BATCHED_EVALUATION:
+        if manifest["schema_version"] != 8 or type(actual) is not dict:
+            raise ContractError("saved evaluation lacks the selected native runtime")
+        checked_native_evaluation_runtime(actual, manifest)
     else:
-        if manifest['schema_version'] != 7 or type(actual) is not dict:
+        if type(runtime) is not dict or manifest['schema_version'] != 7 or type(actual) is not dict:
             raise ContractError('resident evaluation lacks explicit original execution runtime')
         checked_evaluation_runtime(actual,manifest['linkage'],manifest['policy_bindings'])
         if canonical(actual['runtime']) != canonical(resident_runtime(runtime)):
@@ -736,18 +765,35 @@ def evaluation_receipt_runtime_fields(manifest: Json) -> Json:
     if 'execution_runtime' not in manifest:
         return {'schema_version':1}
     from gf_common.hpo_resident import checked_evaluation_runtime
-    actual=checked_evaluation_runtime(manifest['execution_runtime'],manifest['linkage'],manifest['policy_bindings'])
+    actual = (checked_native_evaluation_runtime(manifest['execution_runtime'], manifest)
+              if manifest['schema_version'] == 8 else checked_evaluation_runtime(
+                  manifest['execution_runtime'], manifest['linkage'], manifest['policy_bindings']))
     return {'schema_version':2,'execution_runtime_sha256':digest(actual)}
 
 
 def check_evaluation_receipt_runtime(receipt: Json, manifest: Json) -> None:
-    if 'execution_runtime' in manifest:
-        from gf_common.hpo_resident import checked_evaluation_runtime
-        actual = checked_evaluation_runtime(manifest['execution_runtime'],manifest['linkage'],manifest['policy_bindings'])
-        if receipt.get('schema_version') != 2 or receipt.get('execution_runtime_sha256') != digest(actual):
-            raise ContractError('resident evaluation receipt differs from independently reopened runtime')
-    elif receipt.get('schema_version') != 1 or 'execution_runtime_sha256' in receipt:
-        raise ContractError('fresh evaluation receipt cannot assert resident runtime')
+    expected = evaluation_receipt_runtime_fields(manifest)
+    if (any(receipt.get(key) != value for key, value in expected.items())
+            or "execution_runtime_sha256" in receipt and "execution_runtime_sha256" not in expected):
+        raise ContractError("evaluation receipt differs from independently reopened runtime")
+
+
+def require_native_evaluation_process(manifest: Json, termination: Json, *, conditions: Json) -> None:
+    if manifest.get("schema_version") != 8:
+        return
+    from gf_common.rust_player import BUILD_KEYS
+
+    native = conditions.get("evaluation_native_identity")
+    runtime = manifest["execution_runtime"]
+    if (conditions.get("evaluation_runtime") != NATIVE_BATCHED_EVALUATION or type(native) is not dict
+            or native.get("extension_sha256") != runtime["extension_sha256"]
+            or type(native.get("build")) is not dict
+            or any(native["build"].get(key) != runtime["build"][key] for key in BUILD_KEYS)):
+        raise ContractError("native evaluation runtime differs from the original campaign extension/build")
+    rows = termination["resources"]
+    if (termination["schema_version"] != 1 or len(rows) != 1 or rows[0]["kind"] != "worker"
+            or rows[0]["outcome"] != "reaped" or rows[0]["pid"] != manifest["execution_runtime"]["pid"]):
+        raise ContractError("native evaluation runtime differs from its original reaped GPU child")
 
 
 def _projection(manifest: Json, parent: Json, source_sha: str, conditions_sha: str) -> Json:
@@ -909,7 +955,7 @@ def _verify_seed_evaluation_data(store: object, loaded: LoadedHPOConfig, campaig
             or canonical(link['left_parent']) != canonical(final_reference)):
         raise ContractError('seed evaluation differs from exact training/conditions identity')
     manifest, proof = verify_saved_evaluation(Path(evaluation['directory']), loaded, link, deadline=deadline,
-        evaluation_runtime=None if audit is not None else evaluation_runtime(loaded.config),
+        evaluation_runtime=campaign_evaluation_runtime(loaded),
         **({} if audit is None else {'_pool': audit.pool, '_audit_owner': audit}))
     check_evaluation_receipt_runtime(evaluation,manifest)
     if canonical(manifest['policy_bindings'].get(final_reference['policy_label'])) != canonical(asdict(final_binding)):
@@ -945,6 +991,7 @@ def _verify_seed_evaluation_data(store: object, loaded: LoadedHPOConfig, campaig
     termination, term_sha = store.get(folder + '/evaluation-gpu-termination.json')
     verify_gpu_termination(termination, campaign_id=campaign['campaign_id'], operation_id=link['evaluation_id'],
         run_id=training['run_id'], evaluation_id=link['evaluation_id'])
+    require_native_evaluation_process(manifest, termination, conditions=campaign.get("conditions", {}))
     if term_sha != evaluation['gpu_termination_sha256']:
         raise ContractError('evaluation does not bind actual cleanup termination')
     projected = _projection(manifest, training, source_sha, campaign['conditions_sha256'])
@@ -1525,9 +1572,10 @@ def verify_checkpoint_evaluation_receipt(store: Any, loaded: LoadedHPOConfig, ca
         run_id=boundary['run_id'], evaluation_id=link['evaluation_id'])
     _verify_checkpoint_training_gpu(store, training_physical, loaded, campaign, proposal, boundary)
     _verify_checkpoint_pin(loaded, receipt, parent, deadline=deadline)
-    runtime = None if loaded.config.schema_version == 6 else evaluation_runtime(loaded.config)
+    runtime = campaign_evaluation_runtime(loaded)
     manifest, proof = verify_saved_evaluation(Path(receipt['directory']), loaded, link,
         deadline=deadline, evaluation_runtime=runtime)
+    require_native_evaluation_process(manifest, physical, conditions=campaign.get("conditions", {}))
     if (manifest['config_hash'] != receipt['config_sha256'] or proof['manifest_sha256'] != receipt['manifest_sha256']
             or proof['source_set_sha256'] != receipt['originals_digest']
             or receipt['execution_runtime_sha256'] != (

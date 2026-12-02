@@ -113,6 +113,15 @@ def validate_shared_testserver_collection(manifest: Json) -> None:
             if (game in game_ids or actual[name]["seed"] != pair["seed"]
                     or reports[name].get("game") != game or reports[name].get("shared_slot") != slot):
                 raise ContractError("shared TestServer slot, GameId, and terminal receipt disagree")
+            original = reports[name]
+            if manifest["schema_version"] == 8 and (
+                original.get("end_kind") != "natural" or original.get("outcome") != actual[name]["outcome"]
+                or original.get("decisions") != actual[name]["decisions"]
+                or original.get("error") is not None or original.get("cleanup_errors") != []
+                or original.get("inference_released") is not True
+                or original.get("storage_accepted") is not True
+            ):
+                raise ContractError("native evaluation actor did not retire after actual accepted Replay")
             game_ids.add(game)
 
 
@@ -148,6 +157,8 @@ def _evaluation_raw_health(manifest: Json) -> None:
             or len(groups) != len(manifest['schedule']) or len(receipts) != len(groups)):
         raise ContractError('complete evaluation group/runtime health correspondence required')
     shared = any("shared_slots" in group for group in groups)
+    if manifest["schema_version"] == 8 and not shared:
+        raise ContractError("native evaluation requires evidence of the shared TestServer")
     if shared:
         validate_shared_testserver_collection(manifest)
     seen_receipts = set()
@@ -279,12 +290,15 @@ def _inspect_game_manifest(owner: Any, manifest: Json, actions: ActionConfigV3,
         control_name = _pending.manifest_name()
     expected = input_binding_game_v3(actions.action_contract, card_instance_rules())
     owned=hpo and not evaluation and manifest.get('config',{}).get('hpo_spec',{}).get('schema_version') in (4,5)
-    resident = (evaluation and 'execution_runtime' in manifest or
+    native_evaluation = evaluation and manifest["schema_version"] == 8
+    resident = (evaluation and not native_evaluation and 'execution_runtime' in manifest or
         hpo and not evaluation and manifest.get('config', {}).get('hpo_spec', {}).get('schema_version') in (3,4,5))
     if resident and not evaluation:
         from gf_training.hpo_collection import check_hpo_collection
         check_hpo_collection(manifest)
     expected_version = (9 if owned and manifest.get('config',{}).get('hpo_spec',{}).get('schema_version')==5 else 8 if owned else 7 if resident else 6 if hpo else 5)
+    if native_evaluation:
+        expected_version = 8
     model_version = manifest['model_version'] if evaluation else ('4' if hpo else '3')
     if _rust:
         from gf_common.rust_ppo_source import source_mode

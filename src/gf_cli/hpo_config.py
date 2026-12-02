@@ -38,6 +38,7 @@ from gf_common.domain import ContractError, Json, canonical, clone, closed, dige
 from gf_common.hpo_checkpoint_evaluation import (
     HPOCheckpointEvaluationConfig,
     checkpoint_evaluation_config,
+    checkpoint_native_evaluation,
     game_seeds,
     require_checkpoint_evaluation_room,
 )
@@ -763,6 +764,12 @@ def campaign_config(value: Json, *, origin: Path, _pinned_base: LoadedConfig | N
         if not isinstance(base.config.run, RunConfigV2):
             raise ContractError('checkpoint_evaluation requires the original evaluation phase deadlines')
         require_checkpoint_evaluation_room(checkpoint, finalization_seconds=base.config.run.finalization_seconds)
+        if checkpoint_native_evaluation(checkpoint) and (
+            runtime is None or base.config.actions.generator != GROUPED_GENERATOR_V7
+            or not isinstance(getattr(base.config, "storage", None), StagedGroupPackStorageConfig)
+            or not actor_owned_journal_profile(runtime, base.config.server, model)
+        ):
+            raise ContractError("checkpoint_evaluation.runtime requires grouped v7 Model5 W8 staged HPO6")
     if ((shared or rust_player) and (not is_shared_contract(base.config.actions.action_contract)
                                      or base.config.preprocessing.backend != "python")
             or shared and model.model_id != "mlp"):

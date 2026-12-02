@@ -356,3 +356,35 @@ def test_owned_paused_initial_generation_requires_schedule_commit_and_zero_count
     else:
         with pytest.raises(ContractError):
             hpo_state(state)
+
+
+def test_batched_evaluation_roundtrips_and_admits_one_service(tmp_path: Path) -> None:
+    from gf_cli.hpo_evaluation import prospective_evaluation_admission
+    from gf_cli.rust_player_campaign import campaign_snapshot, load_campaign_snapshot
+
+    raw = _campaign_file("model5-w8-grouped-v7")
+    fresh = campaign_config(raw, origin=tmp_path)
+    options = raw["operating"]["checkpoint_evaluation"]
+    assert "runtime" not in fresh.effective["operating"]["checkpoint_evaluation"]
+    selected = dict(options, runtime="rust-player-batched-v1", game_concurrency=16)
+    native = campaign_config(_schedule(raw, selected, cap=1000), origin=tmp_path)
+    assert native.config.study_identity != fresh.config.study_identity
+    assert load_campaign_snapshot(campaign_snapshot(native)).effective == native.effective
+    run = _run(native)
+    path = tmp_path / "native-eval.json"
+    path.write_text(canonical(run.effective))
+    assert load_rust_player_effective(path, expected_sha256=run.sha256).effective == run.effective
+
+    admission = prospective_evaluation_admission(native)
+    assert admission["workers"] == 1
+    assert admission["peak_cuda_bytes"] <= native.config.operating.managed_cuda_bytes
+    assert admission["game_concurrency"] == admission["max_batch_size"] == 16
+
+
+@pytest.mark.parametrize("stem", ["owned-mlp-smoke", "mlp-shared-inference", None])
+def test_batched_evaluation_rejects_other_profiles(stem: str | None, tmp_path: Path) -> None:
+    raw = rust_campaign() if stem is None else _campaign_file(stem)
+    with pytest.raises(ContractError, match="checkpoint_evaluation|grouped v7"):
+        campaign_config(_schedule(raw, {
+            "enabled": True, "wall_seconds": 100, "runtime": "rust-player-batched-v1",
+        }), origin=tmp_path)

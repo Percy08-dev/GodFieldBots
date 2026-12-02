@@ -521,6 +521,7 @@ class CanonicalEpisodeEncoder:
         self.revision: int | None = None
         self.policy_states: dict[int, Json] = {}
         self.terminal: Json | None = None
+        self.first_player: int | None = None
         self.originals: list[Any] = []
         self.seen: set[int] = set()
         self.training = WriterTrainingEpisode(sink.budget) if context.learner_viewer is not None else None
@@ -839,10 +840,10 @@ class CanonicalEpisodeEncoder:
             raise ContractError("rollout terminal differs from original")
         from gf_training.structured_rollout import _owned_bytes
         training = self.training
-        if training is None:
-            raise ContractError("native Journal writer requires staged learner context")
         proof = None
         if packet.has_evidence():
+            if training is None:
+                raise ContractError("evaluation Journal must not produce learner evidence")
             transferred = packet.evidence_bytes()
             training.grow(transferred)
             encoded, events, payloads = packet.copy_evidence()
@@ -860,6 +861,12 @@ class CanonicalEpisodeEncoder:
             lease = self.sink.budget.reserve(length)
             try:
                 member = packet.copy_member(index)
+                if training is None and name == "native-terminal.json" and report["end_kind"] == "natural":
+                    observations = json.loads(member)["terminal_observations"]
+                    first = integer(observations[0]["first_player"], 1, 2)
+                    if len(observations) != 2 or observations[1]["first_player"] != first:
+                        raise ContractError("native terminal views disagree on the original first player")
+                    self.first_player = first
                 self.sink.write(member_name, member, lease)
             except BaseException as error:
                 _retain_failure(self.sink, error, clear_frames=True)
@@ -870,6 +877,7 @@ class CanonicalEpisodeEncoder:
         if proof is None:
             return
 
+        assert training is not None
         data = proof["facts"]
         viewer = data["viewer"]
         if (viewer != self.context.learner_viewer or data["episode_id"] != bundle.episode
@@ -990,6 +998,46 @@ class RustPendingDescriptor:
                 logical_sha256=logical_sha256, run_id=run_id)
             self.recheck()
             return result
+
+    def publish_evaluation(self, output: Path, *, deadline: float) -> str:
+        """Publish the same retained group-pack seal and its control locator."""
+        import os
+        import uuid
+
+        from gf_common.hpo_storage import safe_storage_path
+        from gf_training.group_pack_source import _stat_key
+
+        safe_storage_path(output)
+        safe_storage_path(self.directory)
+
+        def install(path: Path, data: bytes) -> None:
+            remaining(deadline)
+            temp = path.with_name(".eval-" + uuid.uuid4().hex + ".tmp")
+            with temp.open("xb") as handle:
+                try:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    os.link(temp, path, follow_symlinks=False)
+                    if _stat_key(path.lstat()) != _stat_key(os.fstat(handle.fileno())):
+                        raise ContractError("native evaluation published namespace changed")
+                finally:
+                    temp.unlink()
+            fsync_directory(path.parent)
+
+        with self._lock:
+            self.recheck()
+            assert self._owner is not None
+            descriptor = self.directory / "collection.published.json"
+            raw = canonical_json(self._owner.descriptor | {"publication": "published"}, limit=MAX_JSON)
+            checksum = hashlib.sha256(raw).hexdigest()
+            install(descriptor, raw)
+            self.recheck()
+            locator = canonical_json({"format": "sqlite-group-pack-locator-v1", "schema_version": 1,
+                "descriptor": str(descriptor), "descriptor_sha256": checksum}, limit=MAX_JSON)
+            install(output / "collection.locator.json", locator)
+            self.recheck()
+            return checksum
 
     def __buffer__(self, flags: int) -> memoryview:
         with self._lock:
@@ -1164,6 +1212,7 @@ class RustPlayerStorage:
         durable_mount: tuple[Path, int] | None = None,
         native_rollout: bool = False,
         actor_owned_journal: bool = False,
+        evaluation: bool = False,
     ) -> None:
         if (work_directory is None) != (durable_mount is None):
             raise ValueError("staged writer requires both work and durable mount ownership")
@@ -1197,8 +1246,12 @@ class RustPlayerStorage:
         self.runtime, self.directory, self.run_id = runtime, directory, run_id
         self._work_directory = directory if work_directory is None else work_directory
         self._durable_mount = durable_mount
-        if native_rollout and (not training or not deferred_contexts or durable_mount is None or contexts):
-            raise ContractError("native Journal writer requires deferred staged training")
+        if evaluation and (training or not actor_owned_journal):
+            raise ContractError("native evaluation requires actor-owned Journal without learner state")
+        if native_rollout and (not (training or evaluation) or not deferred_contexts
+                               or durable_mount is None or contexts):
+            raise ContractError("native Journal writer requires deferred staged contexts")
+        self.evaluation = evaluation
         if actor_owned_journal and not native_rollout:
             raise ContractError("actor-owned Journal requires native rollout storage")
         self._native_rollout = native_rollout
@@ -1474,9 +1527,14 @@ class RustPlayerStorage:
                     "episode": context.episode_id,
                     "policies": [policy.native for policy in context.policies],
                     "numeric_costs": context.numeric_costs, "clock": context.clock,
-                    "learner_viewer": context.learner_viewer, "deadline": context.deadline,
+                    "deadline": context.deadline,
                     "template_ids": self._rollout_header_ids(context),
                 }
+                if self.evaluation:
+                    if context.learner_viewer is not None:
+                        raise ContractError("evaluation Journal cannot bind a learner seat")
+                else:
+                    episode["learner_viewer"] = context.learner_viewer
                 if bind_cohort:
                     cohort.append(episode)
                 else:
@@ -1849,7 +1907,8 @@ class RustPlayerStorage:
             if self._native_rollout:
                 self._rollout_loan = _WriterWorkspaceLoan(self._workspace_lease)
                 self._rollout = self.runtime._native._rollout_writer(
-                    self.workspace_bytes, actor_owned=self._actor_owned_journal
+                    self.workspace_bytes, actor_owned=self._actor_owned_journal,
+                    **({"evaluation": True} if self.evaluation else {}),
                 )
             for initial_encoder in self.encoders.values():
                 initial_encoder._writer_workspace = self._workspace_lease
