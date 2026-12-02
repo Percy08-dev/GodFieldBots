@@ -1,6 +1,6 @@
 name = "bot_advisor"
 description = "Escalation-only advisor for difficult GodFieldBots architecture/learning decisions, substantive review disagreements, or repeated failed fixes."
-model = "gpt-6-astra"
+model = "gpt-6.2-astra"
 model_reasoning_effort = "high"
 developer_instructions = """
 Advise on the precise difficult question supplied by root. Follow AGENTS.md.
