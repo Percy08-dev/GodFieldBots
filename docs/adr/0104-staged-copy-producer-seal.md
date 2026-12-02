@@ -46,3 +46,31 @@ copy for a second physical hash would add I/O and CPU work to every
 collection. Independent saved-data verification provides that check on
 request, while the publisher retains file ownership and I/O validation at
 the copy boundary.
+
+## Verification
+
+The 209 focused Python checks covered copy and namespace failures, exclusive
+catalog registration, descriptor bytes, and saved readers. Ruff and scoped
+mypy passed. A fault test proved that explicit saved checksum verification
+rejects injected same-size Pack corruption with an intact seal. An 8-game
+fresh update and an 8-game same-boot resume passed full Source and hash audits.
+
+Two pairs of fresh 512-game Model5 W8 HPO6 runs alternated `3e0ed3a` and
+`949eeab` using seed 17, the same Native wheel, CUDA device, ext4 HDD, and
+pinned Simulator. Every run passed saved Source checksum verification.
+Paired actions, candidate tables, and natural outcomes matched across
+10,795 actions and 8,477 model decisions. The maximum absolute model-score
+difference was below `8e-7`.
+
+| Interval | Baseline median | Producer-seal copy median |
+| --- | ---: | ---: |
+| Copy-side SQLite inspection | 186 ms | 0 ms |
+| HDD publication excluding catalog registration | 236 ms | 48 ms |
+| Catalog registration | 400 ms | 404 ms |
+| Last model result through collection return | 1,579 ms | 1,381 ms |
+| Entire collection | 9,375 ms | 8,813 ms |
+
+The post-processing interval shortened by 238 ms and 158 ms in the two
+pairs. The comparison covers fresh first updates. Raw traces, Source
+verification reports, comparisons, and reproduction scripts are stored
+under `/mnt/gf_data/v7-trust-sealed-copy-20261202/`.
