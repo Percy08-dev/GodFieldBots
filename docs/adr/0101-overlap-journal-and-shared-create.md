@@ -33,3 +33,4 @@
 後続Journalの不一致、割り当て途中の失敗、取消と期限切れでJoinが解放されないことを確認する。
 公開範囲、ヘッダーと候補列、Source監査、旧wheelの拒否と同一producerでの再開を照合する。
 512試合で既存版と初回返却・収集時間・出力を比較し、採用後に256・512試合の時系列を記録する。
+[製品wheelの検証](../verification/overlap-journal-and-shared-create.md)
