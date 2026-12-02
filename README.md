@@ -21,6 +21,8 @@ CUDA MLP PPO・世代管理・境界再開・固定データ比較も実装し�
 会話で提案された候補範囲拡張・エンコーダーと、その根拠・訂正・未決事項は
 [独立した議論整理](docs/research/discussion-review.md)を参照してください。
 既存モデルの構成図、代表入力、対応する設定は[モデル一覧](docs/models/README.md)にあります。
+HPOと通常訓練の設定版は[プリセット版台帳](configs/preset-releases.toml)に掲載します。
+新しい版の登録と後方互換性の確認は[設定プリセットの管理](configs/README.md)を参照してください。
 
 Python **3.14（GIL有効）** とuvを使用します。ゲームルールと最終合法性は外部の
 `../GodFieldSimurator`が所有します。Simulatorをビルド・変更する機能は含みません。

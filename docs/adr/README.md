@@ -14,6 +14,16 @@
 
 ## 一覧
 
+[0109](0109-native-hpo-campaign-progress.md) — Native HPO6 キャンペーンを既存の進捗監視につなぐ。
+
+[0108](0108-versioned-config-presets.md) — HPO と通常訓練のプリセットを版管理し、後方互換性と機能削除の決定を検査する。
+
+[0107](0107-hpo-weighted-evaluation-opponents.md) — HPO6 の評価相手を、設定した割合で席交換の組ごとに割り当てる。
+
+[0106](0106-hpo-checkpoint-heuristic-opponent.md) — Native HPO6 の途中評価と最終D評価で選んだヒューリスティックを使う。
+
+[0105](0105-grouped-v7-checkpoint-evaluation.md) — グループ探索 v7 の Model5 W8 を、既存の HPO6 方式で更新点ごとに評価する。
+
 [0101](0101-overlap-journal-and-shared-create.md) — v7のJournal登録と共有SimulatorのCreateを並行する。
 
 [0100](0100-actor-journal-cohort-registration.md) — v7の試合タスク用Journalを一括登録し、Journal用乱数状態を必要になってから生成する。

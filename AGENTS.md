@@ -22,6 +22,21 @@ Regenerate the affected neural SVGs when their graph or representative profile
 changes and run the catalog check before acceptance. Link existing run records
 for trial-specific settings and verification records for claims about results.
 
+## Versioned configuration presets
+
+Follow the [preset release guide](configs/README.md) for HPO and ordinary
+training. Register releases in `configs/preset-releases.toml` by kind, lineage,
+and version. Preserve the paths and bytes of each published preset and the
+settings files it references. Keep the original loader semantics and saved-run
+compatibility for existing versions.
+
+Start a successor from its preceding version and publish it at a new path.
+Carry forward the predecessor's functionality and verify it against the
+actual configuration and launch path. A feature removal requires an Accepted
+ADR that covers the specific feature and version transition, with the decision
+recorded in the release catalog. Run `tools/check_config_presets.py` against the
+appropriate Git base and check behavior beyond its static capability probes.
+
 ## Engineering efficiency and resource discipline
 
 - Trust documented library guarantees, type invariants, and

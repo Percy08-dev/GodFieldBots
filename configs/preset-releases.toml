@@ -1,0 +1,339 @@
+# 公開済みプリセットの版と設定入力を記録します。
+# 後継版の追加手順は configs/README.md を参照してください。
+schema_version = 1
+
+[[hpo]]
+lineage = "budget-probe-gru-d10000"
+version = 1
+entry = "configs/hpo/budget-probe-gru-d10000.toml"
+features = ["hpo-training", "http-diagnostics", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "budget-probe-mlp-d10000"
+version = 1
+entry = "configs/hpo/budget-probe-mlp-d10000.toml"
+features = ["hpo-training", "http-diagnostics", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "budget-probe-transformer-d10000"
+version = 1
+entry = "configs/hpo/budget-probe-transformer-d10000.toml"
+features = ["hpo-training", "http-diagnostics", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "heuristic-refresh-mlp-smoke"
+version = 1
+entry = "configs/hpo/heuristic-refresh-mlp-smoke.toml"
+features = ["hpo-training", "http-diagnostics"]
+
+[[hpo]]
+lineage = "mlp-256-convergence-1000"
+version = 1
+entry = "configs/hpo/mlp-256-convergence-1000.toml"
+features = ["checkpoint-evaluation", "hpo-training", "http-diagnostics", "native-ppo-source", "staged-collection", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "mlp-256-convergence-1000-dream"
+version = 1
+entry = "configs/hpo/mlp-256-convergence-1000-dream.toml"
+features = ["checkpoint-evaluation", "hpo-training", "http-diagnostics", "native-ppo-source", "staged-collection", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "mlp-256-convergence-1000-sacrifice"
+version = 1
+entry = "configs/hpo/mlp-256-convergence-1000-sacrifice.toml"
+features = ["checkpoint-evaluation", "hpo-training", "http-diagnostics", "native-ppo-source", "staged-collection", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "mlp-256-update-budget-probe"
+version = 1
+entry = "configs/hpo/mlp-256-update-budget-probe.toml"
+features = ["hpo-training", "http-diagnostics", "native-ppo-source", "staged-collection", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "mlp-256-update-budget-probe-dream"
+version = 1
+entry = "configs/hpo/mlp-256-update-budget-probe-dream.toml"
+features = ["hpo-training", "http-diagnostics", "native-ppo-source", "staged-collection", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "mlp-256-update-budget-probe-dream-template"
+version = 1
+entry = "configs/hpo/mlp-256-update-budget-probe-dream-template.toml"
+features = ["hpo-training", "http-diagnostics", "native-ppo-source", "staged-collection", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "mlp-256-update-budget-probe-template"
+version = 1
+entry = "configs/hpo/mlp-256-update-budget-probe-template.toml"
+features = ["hpo-training", "http-diagnostics", "native-ppo-source", "staged-collection", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "mlp-convergence"
+version = 1
+entry = "configs/hpo/mlp-256-convergence-1000-v3-startup-v2.toml"
+features = ["checkpoint-evaluation", "hpo-training", "http-diagnostics", "native-ppo-source", "staged-collection", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "mlp-convergence"
+version = 2
+entry = "configs/hpo/model5-w8-grouped-v7.toml"
+features = ["checkpoint-evaluation", "hpo-training", "http-diagnostics", "native-ppo-source", "staged-collection", "weighted-evaluation-opponents"]
+support_files = ["configs/uv/model5-v7/pyproject.toml", "configs/uv/model5-v7/uv.lock"]
+removed_features = { "standalone-pause-resume" = "docs/adr/0105-grouped-v7-checkpoint-evaluation.md" }
+
+[[hpo]]
+lineage = "mlp-shared-inference"
+version = 1
+entry = "configs/hpo/mlp-shared-inference.toml"
+features = ["hpo-training", "http-diagnostics", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "mlp-shared-inference-control"
+version = 1
+entry = "configs/hpo/mlp-shared-inference-control.toml"
+features = ["hpo-training", "http-diagnostics", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "mlp-shared-inference-scaling"
+version = 1
+entry = "configs/hpo/mlp-shared-inference-scaling.toml"
+features = ["hpo-training", "http-diagnostics", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "owned-gru-smoke"
+version = 1
+entry = "configs/hpo/owned-gru-smoke.toml"
+features = ["hpo-training", "http-diagnostics", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "owned-mlp-smoke"
+version = 1
+entry = "configs/hpo/owned-mlp-smoke.toml"
+features = ["hpo-training", "http-diagnostics", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "owned-transformer-smoke"
+version = 1
+entry = "configs/hpo/owned-transformer-smoke.toml"
+features = ["hpo-training", "http-diagnostics", "standalone-pause-resume"]
+
+[[hpo]]
+lineage = "resident-gru-smoke"
+version = 1
+entry = "configs/hpo/resident-gru-smoke.toml"
+features = ["hpo-training", "http-diagnostics"]
+
+[[hpo]]
+lineage = "resident-mlp-smoke"
+version = 1
+entry = "configs/hpo/resident-mlp-smoke.toml"
+features = ["hpo-training", "http-diagnostics"]
+
+[[hpo]]
+lineage = "resident-transformer-smoke"
+version = 1
+entry = "configs/hpo/resident-transformer-smoke.toml"
+features = ["hpo-training", "http-diagnostics"]
+
+[[training]]
+lineage = "card-instance-gru-ppo-acceptance"
+version = 1
+entry = "configs/experiments/card-instance-gru-ppo-acceptance.toml"
+features = ["ppo-training"]
+
+[[training]]
+lineage = "card-instance-gru-ppo-formal"
+version = 1
+entry = "configs/experiments/card-instance-gru-ppo-formal.toml"
+features = ["ppo-training"]
+
+[[training]]
+lineage = "card-instance-mlp-native-ppo-acceptance"
+version = 1
+entry = "configs/experiments/card-instance-mlp-native-ppo-acceptance.toml"
+features = ["ppo-training"]
+
+[[training]]
+lineage = "card-instance-mlp-ppo-acceptance"
+version = 1
+entry = "configs/experiments/card-instance-mlp-ppo-acceptance.toml"
+features = ["ppo-training"]
+
+[[training]]
+lineage = "card-instance-mlp-ppo-formal"
+version = 1
+entry = "configs/experiments/card-instance-mlp-ppo-formal.toml"
+features = ["ppo-training"]
+
+[[training]]
+lineage = "card-instance-transformer-ppo-acceptance"
+version = 1
+entry = "configs/experiments/card-instance-transformer-ppo-acceptance.toml"
+features = ["ppo-training"]
+
+[[training]]
+lineage = "card-instance-transformer-ppo-formal"
+version = 1
+entry = "configs/experiments/card-instance-transformer-ppo-formal.toml"
+features = ["ppo-training"]
+
+[[training]]
+lineage = "card-instance-tree-fixed-data"
+version = 1
+entry = "configs/experiments/card-instance-tree-fixed-data.toml"
+features = ["lightgbm-mc-training"]
+
+[[training]]
+lineage = "gru-ppo"
+version = 1
+entry = "configs/experiments/gru-ppo.toml"
+features = ["ppo-training"]
+
+[[training]]
+lineage = "gru-ppo-cpu"
+version = 1
+entry = "configs/experiments/gru-ppo-cpu.toml"
+features = ["ppo-training"]
+
+[[training]]
+lineage = "heuristic-refresh-ppo-smoke"
+version = 1
+entry = "configs/experiments/heuristic-refresh-ppo-smoke.toml"
+features = ["ppo-training"]
+
+[[training]]
+lineage = "lightgbm"
+version = 1
+entry = "configs/experiments/lightgbm.toml"
+features = ["lightgbm-mc-training"]
+
+[[training]]
+lineage = "lightgbm-fixed-history"
+version = 1
+entry = "configs/experiments/lightgbm-fixed-history.toml"
+features = ["lightgbm-mc-training"]
+
+[[training]]
+lineage = "lightgbm-fixed-observation"
+version = 1
+entry = "configs/experiments/lightgbm-fixed-observation.toml"
+features = ["lightgbm-mc-training"]
+
+[[training]]
+lineage = "mlp-shared-inference-smoke"
+version = 1
+entry = "configs/experiments/mlp-shared-inference-smoke.toml"
+features = ["ppo-training"]
+
+[[training]]
+lineage = "ppo"
+version = 1
+entry = "configs/experiments/ppo.toml"
+features = ["ppo-training"]
+
+[[training]]
+lineage = "ppo-cpu"
+version = 1
+entry = "configs/experiments/ppo-cpu.toml"
+features = ["ppo-training"]
+
+[[training]]
+lineage = "transformer-ppo"
+version = 1
+entry = "configs/experiments/transformer-ppo.toml"
+features = ["ppo-training"]
+
+[[training]]
+lineage = "transformer-ppo-cpu"
+version = 1
+entry = "configs/experiments/transformer-ppo-cpu.toml"
+features = ["ppo-training"]
+
+[files]
+"configs/actions/beam.toml" = "cbe76c358592bb72574fee85f6814fc82eacded11fd9a8834561f33ec4463956"
+"configs/actions/card-instance-v2-corrected.toml" = "97b9b7e50b89c28eab9a76ada8d445af3b6ea43c1ce7ecbf434f95f91bbefa7f"
+"configs/actions/card-instance-v2-shared-dream.toml" = "3b0fc7b029f9414c6e56c00a72930d6358faeb0c077ceee1101567f59456fbc3"
+"configs/actions/card-instance-v2-shared-sacrifice.toml" = "9a7820b3b5bca131a4653436dd4b9bfa2ced9fa71a9f4cbabd1211ff07a41b01"
+"configs/actions/card-instance-v2-shared-strength-powder.toml" = "0a913e41cb53b5895e8ff0e507dd5ddf877d1b053b62f1ef481c891ed2f5cc0c"
+"configs/actions/card-instance-v2-shared.toml" = "c17adc78d85c2c800bf86f35077492d3c10ffca4f0003a48f59dc7ecd26de8b1"
+"configs/actions/card-instance-v3-shared-defense-storage.toml" = "b6734a67f28550af770e40c73b3df0c29be2eb25ca606bd0c7eb3dce957d844b"
+"configs/actions/card-instance-v3-shared-defense.toml" = "d21188f68e4d869ad9af93fa3c24d27cdc8d9fc36b6521a74609800267bf9dcb"
+"configs/actions/card-instance-v3-shared-server-grouped-v7.toml" = "5a7662217118fa8ca6fe56667ed915e060b87929eb3bfc3df41c7a333c40c45a"
+"configs/experiments/card-instance-gru-ppo-acceptance.toml" = "dc3ab7a6d0e8aa7f3e890cd4bce3bb6ff03dd2eedbc8184524126ca059feee9d"
+"configs/experiments/card-instance-gru-ppo-formal.toml" = "6541a5554e0a1ccf7719d77dccffa669ea0393169ede4a088a2aafacee2abefb"
+"configs/experiments/card-instance-mlp-native-ppo-acceptance.toml" = "b60e9253e5b0cca96faed6510a0578995971755950efe8fe668359fc0fb04b22"
+"configs/experiments/card-instance-mlp-ppo-acceptance.toml" = "cd1847a73f0b94a617f82ec951d1c34dd2d641b777a76110b72800105e76ddbc"
+"configs/experiments/card-instance-mlp-ppo-formal.toml" = "c564ea7764989f943038e23272e2f0d4fbeddfb02f1ee2a336940cf45da8f233"
+"configs/experiments/card-instance-transformer-ppo-acceptance.toml" = "0f7ffe0a658dae6ba1fba6f5e1bcdce2c57b1c5aa0f1501ebad7dde00c9c7585"
+"configs/experiments/card-instance-transformer-ppo-formal.toml" = "e6cbc18fa8fe4d3c60cc38126b8ea8daf3375a9fe43368a9b20655279096991a"
+"configs/experiments/card-instance-tree-fixed-data.toml" = "6bd0c9a342f0fcf602ca752214d01b34f4da90870a37dbacbec5419df0021d4e"
+"configs/experiments/gru-ppo-cpu.toml" = "1ee1cb33e88f2d14d16307fa48d9d9c9bf0c17ebf55fe429685a9dca82a6c6bd"
+"configs/experiments/gru-ppo.toml" = "bf376c1a0228fa5b1638659966e0a46835b8e0fdcf3700929d6d4aeb235d6730"
+"configs/experiments/heuristic-refresh-ppo-base.toml" = "bb4442474cfa7da09cf90101f3689d8e9ff436a31e0a3d486bf651d4be5d1c44"
+"configs/experiments/heuristic-refresh-ppo-smoke.toml" = "076b41d718a30cbc7524d8175f2ef1af9bf96061b20c023bf10b9d9e9a4a6adc"
+"configs/experiments/hpo-resident-gru-base.toml" = "2d80f131f618bb7c4a256d18d5e78b6a765181943368aa6b9e16000c507e2b25"
+"configs/experiments/hpo-resident-mlp-base.toml" = "4ad805b716a119859d3e26598c0611f4cb9c8f2d8cd2cb62befe63be4711a130"
+"configs/experiments/hpo-resident-transformer-base.toml" = "a08e06d74c91f9aa8fd80c2bf80203c93a25224a5fe4936423f94bdd1683378d"
+"configs/experiments/hpo-rust-mlp-defense-v3-base.toml" = "b896c3cc551d448c80a1970c4224dee9c3feb492bfe5f12c21214462e686e4c4"
+"configs/experiments/hpo-rust-mlp-defense-v3-storage-base.toml" = "fef586947c8b355f5cbcb1e12d6fac3c160e5a091f8893d57e5877d1d414582e"
+"configs/experiments/hpo-rust-mlp-dream-base.toml" = "cba78667c38c73db0f8664379d1407a6296c8f84c9d15b1285e7b2e49a713ec6"
+"configs/experiments/hpo-rust-mlp-sacrifice-base.toml" = "3ab394b573a3d0d320ed6cafefacbd7c9fc852ac0d9321d8a0b2fce03b1f4945"
+"configs/experiments/hpo-rust-mlp-strength-powder-base.toml" = "8fc5b73e46710f7268188f054f4a22dd9f90a075dc253fc350c94c3bb3c09aec"
+"configs/experiments/hpo-rust-model5-w8-grouped-v7-base.toml" = "a8520c8bf086a614a6df93ccde717793d98edb8f05dcb9a69c1a654f27b35f20"
+"configs/experiments/lightgbm-fixed-history.toml" = "6f77f3a9cd337920af7bb040758222aad621cfbcd8fbabba0aa227a821f9ab54"
+"configs/experiments/lightgbm-fixed-observation.toml" = "134593ce49181b48e4ef3802243c4d404a03b24b8b9479880500a3cfa02f5dc7"
+"configs/experiments/lightgbm.toml" = "acfa2f464c6df51e12597db3430e8795805452471121582c41a8b9abd192235e"
+"configs/experiments/mlp-shared-inference-base.toml" = "f0825fc670e29bd55678c25777be468fd745f148ddbd642ac2b7ad963e1d738a"
+"configs/experiments/mlp-shared-inference-scaling-base.toml" = "0a3d8e94954cf6d79bed18a57a5ef1217914568c7bb10dc582aaf2a6b335f959"
+"configs/experiments/mlp-shared-inference-smoke.toml" = "4b7907b16e32961a0a0c3060dab1595e8b5c301d3c5b69caefb6776b7edf44f8"
+"configs/experiments/ppo-cpu.toml" = "192259dcff38c75888c8e8249d0157b9e31c4c8e40bc572fced2dcdd0514d846"
+"configs/experiments/ppo.toml" = "2e81d03c9efc34d01f441895a4470e838c6036ccecfe18c93a35712a3b531338"
+"configs/experiments/transformer-ppo-cpu.toml" = "30f6f43dac969119f9e752c75324847bdd2cd6bb4a08f3f067424d7ad642146e"
+"configs/experiments/transformer-ppo.toml" = "24ff00eb8724e65f02d7228d3fbe303c68da53b8717fb9e530c602378c0ab9bb"
+"configs/hpo/budget-probe-gru-d10000.toml" = "4e0e2a20d270d1fad72c1692873f1db4b5bf94dea76f7329a384e6e6e94c52dc"
+"configs/hpo/budget-probe-mlp-d10000.toml" = "b8b57798ff665887aca4ecf484bb73a8157eb99244218a291b61d595e902c8f3"
+"configs/hpo/budget-probe-transformer-d10000.toml" = "66625eb50e3dbe468c4b748609ec3099e0d3cc133d39fe2c898c74ccb81193b3"
+"configs/hpo/heuristic-refresh-mlp-smoke.toml" = "9463975b5e15fb94806e868e7acc424ffbb91395c84baa14570bb2f23c48156d"
+"configs/hpo/mlp-256-convergence-1000-dream.toml" = "843ffcae6309a8db25ad4d1420bf18f5334cb13f58b0cc5bcb3998ed50216685"
+"configs/hpo/mlp-256-convergence-1000-sacrifice.toml" = "4eafa5233ed384823e4650a64cccc35c731600e099fe8cb64a768f2638704e81"
+"configs/hpo/mlp-256-convergence-1000-v3-startup-v2.toml" = "887dace1c9d51db3f9e2e12711fd508713b77f8a5e82303ac6dcb321254ea69b"
+"configs/hpo/mlp-256-convergence-1000.toml" = "dd63170fb31e190e1ef2c7ccb7128d31d223af69abda565a1da8ae3ada224a51"
+"configs/hpo/mlp-256-update-budget-probe-dream-template.toml" = "1099bcc62e3f953e68d3a0e77adbd2faeacad664f54ccf869689bb2ec32210c3"
+"configs/hpo/mlp-256-update-budget-probe-dream.toml" = "fdfd22dba2534d93af3bbae1ac5208e8842d5ddba92977a6f3c19f77f551dd41"
+"configs/hpo/mlp-256-update-budget-probe-template.toml" = "97d4bfccecd4f6a6146b8fc0eb22363cfc6a8e33bac0b4a1615c37420e34b711"
+"configs/hpo/mlp-256-update-budget-probe.toml" = "c9dd1d1cd5b852ade477b51404f5a75a41f5107ce96b6b9315099551d4bb6d72"
+"configs/hpo/mlp-shared-inference-control.toml" = "7bddf1382442aba2559b7817cd0acf991e1313c590d85496da58746b03ea5f54"
+"configs/hpo/mlp-shared-inference-scaling.toml" = "ed1b6a5f8f7e4160b9ae494316e3d2dc95d0e59f2fdbf13c5c045edcb2e38d9f"
+"configs/hpo/mlp-shared-inference.toml" = "0713ecb164a8c1bd39c77bf2416715d954b99ea1d00162b9fe759ed002e44a0f"
+"configs/hpo/model5-w8-grouped-v7.toml" = "9189ea16ccae689dcf9d5f15b871060ccd45e460340dd2efdc1b266097a7aaf0"
+"configs/hpo/owned-gru-smoke.toml" = "c90711d691b903c5485e48436baa59a4a8003ea214f541c6357ea0a275cec934"
+"configs/hpo/owned-mlp-smoke.toml" = "e6a700d57a0a0864aa63c0f9367ba4c545169b6aa03d037f95dd3a233aeddfcc"
+"configs/hpo/owned-transformer-smoke.toml" = "b8963604b936e63d77d8af325276ea16b82a56191b4cbc5799e2da36605993d5"
+"configs/hpo/resident-gru-smoke.toml" = "ce1cdc1c2abcb72a02bb57c7cec1a9e4862bc2dd4be0c6f76154e1ed2315e996"
+"configs/hpo/resident-mlp-smoke.toml" = "0af426aa402d68dfd1f4247656519c23cb85babde399e789a9ba8b6bf86ff404"
+"configs/hpo/resident-transformer-smoke.toml" = "8e65fe903351f254c05fbc560d0f9fb8988b4982e19b3b0cc1fe0f71a758605e"
+"configs/models/card-instance-gru.toml" = "7e9bc1937ba4ee1242ac95d6bc09c1ac640d002104a03205364a36f7aba2c080"
+"configs/models/card-instance-mlp.toml" = "2cf4ac9723cb6c23aafeb281cdb336b282c17422c9a796a9c59c0d5c5ac03ae0"
+"configs/models/card-instance-transformer.toml" = "d3b600efe067495d6f65aa9a8417d3fb626f881583db7ff3d61449057dc1c5aa"
+"configs/models/gru.toml" = "07a3322ecb209c6f8276774fa1bb5971f0503e37fc53957bb3c313a6a4252fc4"
+"configs/models/heuristic.toml" = "a33fb21e66c6cd8580464bb65bbf113696253b2bc904c400c063fc7019e462db"
+"configs/models/lightgbm-history.toml" = "5d1fc9290a13af27e9b06e52b17e5520c9bc2967f45f56df108a0f88074f629d"
+"configs/models/lightgbm-observation.toml" = "848dc9540dcedc7b69439ecc60259615e0060d4a091d641ddd232bd98a9b82a8"
+"configs/models/mlp.toml" = "041e1a2751a46c4df25fa24cb0388b920fe9cdeaf9c04d0b86d8ce76c782e5b0"
+"configs/models/random.toml" = "cdf9870b37614eb4b129e89c43e2cdb887c468e0a34eeb5fb2b973a4fc596372"
+"configs/models/transformer.toml" = "bf10ec0c452061874c3fa9f1ad92b614dbe85ad948cc390e9c92c4073104b0a2"
+"configs/preprocessing/card-instance-native.toml" = "aad406b49d45bd565662fd1e4b0e6ad482b021b9feec4a589d736dcc9b243d68"
+"configs/preprocessing/card-instance-python.toml" = "dcb84ebbda638037dc591e9cdd71388fc43e62c3af9368a1557e5025e18518df"
+"configs/preprocessing/native-borrowed.toml" = "dc284d575ed7ef8dc7e22e69fcd197a9a07937f93fceff467b870a28aa3b7078"
+"configs/preprocessing/native.toml" = "a987dcda080165ffa9539677becbbd3875eb2b5e14f681f1968b14a332912ee8"
+"configs/test-server-startup-v2.toml" = "29fd2e5fc5f1b7e3f6f18030b319e784ba6f120c9f4ccbfb3379a6117dbd6049"
+"configs/test-server.toml" = "905511d944046d1429776ad1e89154ced37ef049d7d1746f648e2334889a32c1"
+"configs/training/lightgbm-fixed-data.toml" = "7588c87942d78d2a8e18f4152c0cf948ecb330ac850484605959e7b7ddfc8ded"
+"configs/training/lightgbm.toml" = "ee84b45984f6caa6374960a4bf4ac367f275e063ebf60813c980db5bd5bfac73"
+"configs/training/ppo-cpu.toml" = "38a4bdf05293b4dba97e2e2cdec065c9b46ca04782c2a159397658e5194bdd6c"
+"configs/training/ppo.toml" = "e83f861897610e79b6ca844e42cf080b76bb1abee2decd271059079971deb328"
+"configs/training/sequence-ppo-cpu.toml" = "a4bb5c76e97127716bde056b4f4a80a35643faac5506c9b9e2f092c07c7a1f49"
+"configs/training/sequence-ppo.toml" = "0b9a6c40d09392e4e18e3705a3f292accde3a8462fe4484f7e03b28e11583cc1"
+"configs/uv/model5-v7/pyproject.toml" = "372ec570692a2a0d180239616b9e2945bb92f6caf7486375676c16346e7b651b"
+"configs/uv/model5-v7/uv.lock" = "f927d16513d9990fb82e7a079507d00148884472d602d13d6e44217113b5bd34"

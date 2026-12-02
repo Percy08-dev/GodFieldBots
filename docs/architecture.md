@@ -2,6 +2,12 @@
 
 ## Status and scope
 
+[ADR0108](adr/0108-versioned-config-presets.md) defines the HPO and ordinary
+training [preset release catalog](../configs/preset-releases.toml). The catalog
+binds published entry paths and their configuration inputs by digest. Successors
+inherit capabilities or cite an accepted decision for each removal. Existing
+runtime loaders retain ownership of resolution and saved-run provenance.
+
 [ADR0097](adr/0097-producer-owned-json-digests.md) binds the Native collector's
 control receipts to the bytes committed by its SQLite writer. Live PPO Source
 uses the collector's private metadata after verifying the sealed Pack and run
@@ -1341,6 +1347,12 @@ observation and can inspect hash-checked committed metrics from older runs.
 Progress carries aggregate phase and count data and grants no policy, Source
 or completion authority.
 
+[ADR0109](adr/0109-native-hpo-campaign-progress.md) publishes Native HPO6 campaign
+observations at the campaign directory using the existing progress monitor.
+Training and evaluation use the current authorized host's aggregate callbacks.
+Host transitions derive committed counts from verified run state and retain the
+existing training and evaluation authority.
+
 [ADR0071](adr/0071-hpo-tensorboard-watch.md) adds an optional TensorBoard
 companion for interactive monitoring of standalone HPO6 parents. The companion
 reads a hash-verified prefix of the committed generation chain and appends only
@@ -1391,6 +1403,26 @@ the same Native lane. Every policy in a v7 collection uses a five-card limit
 for ordinary Discard and a single representative for adjacent interchangeable
 passive armor in Defense. The saved action configuration binds the recipe across
 collection, source audit and resume.
+
+The [Model5 v7 uv project](../configs/uv/model5-v7/pyproject.toml) installs
+the verified ADR0101 wheel with its supervisor into a dedicated environment.
+Its lock binds the release artifact on `/mnt/gf_data` and the CUDA HPO dependencies.
+
+[ADR0105](adr/0105-grouped-v7-checkpoint-evaluation.md) supports explicitly
+scheduled v7 checkpoint panels in the Native HPO6 campaign. The existing Fresh
+evaluation workers call the Native v7 candidate generator on the acting seat's
+validated public prefix. The campaign retains the existing checkpoint linkage,
+paired validation schedule, resource retirement and final-D objective.
+
+[ADR0106](adr/0106-hpo-checkpoint-heuristic-opponent.md) lets Native HPO6 use the
+standard or refresh heuristic in its checkpoint and final-D panels. The selected
+baseline is fixed for the campaign. The refresh option uses evaluation linkage v3
+to record the policy identity and settings.
+
+[ADR0107](adr/0107-hpo-weighted-evaluation-opponents.md) allows multiple configured
+heuristic opponents in a Native HPO6 panel. The campaign assigns each seat-swapped
+pair once according to those proportions. Linkage v4 binds the requested mix and
+the actual schedule across checkpoints and final-D evaluation.
 
 [ADR0066](adr/0066-strength-powder-simulator-contract.md) binds the Strength
 Powder correction to a new shared Action profile and therefore a new
