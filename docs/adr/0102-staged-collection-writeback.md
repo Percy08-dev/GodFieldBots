@@ -52,3 +52,35 @@ publication completes would require competing lifetimes for the immutable
 tmpfs original and a new boundary for update commitment. OS writeback
 achieves the requested publication policy through the existing owner and
 transaction boundaries.
+
+## Verification
+
+The 204 focused Python checks covered staging, catalog conflicts, missing
+files, copy/install errors, and config. Ruff and scoped mypy passed. An
+8-game fresh update and an 8-game same-boot resume passed independent full
+Source and hash audits. The fault tests simulate deleted or incomplete files.
+
+Two alternating pairs of 512-game fresh Model5 W8 HPO6 runs compared
+`8431da7` with `bcf6067` on the same ext4 HDD, CUDA device, pinned Simulator,
+seed 17, and Native wheel. Each run had 10,795 actions and 8,477 model
+decisions. Paired actions, candidate tables and outcomes agreed. Model
+logprob and value differences stayed within `6e-7` absolute. Each run
+passed the saved Source checksum verification.
+
+| Interval | Baseline median | OS writeback median |
+| --- | ---: | ---: |
+| Staged HDD publication | 994 ms | 651 ms |
+| Publisher explicit file and directory synchronization | 789 ms | 0 ms |
+| Catalog commit | 170 ms | 448 ms |
+| Post-collection accounting and CUDA sampling | 219 ms | 470 ms |
+| Last model result through collection return | 2,137 ms | 2,055 ms |
+| Entire collection | 9,889 ms | 9,552 ms |
+
+Publication was 397 ms and 288 ms faster. The full post-processing interval
+was 322 ms faster in the first pair and 157 ms slower in the second. The
+catalog commit and later control writes had longer waits in the altered
+runs. The comparison characterizes fresh first updates and leaves
+steady-state throughput unmeasured.
+
+Raw traces, Source verification reports, the paired summary and reproduction
+scripts are stored under `/mnt/gf_data/v7-staged-collection-writeback-20261202/`.
