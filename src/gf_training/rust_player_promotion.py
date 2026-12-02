@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import os
-import sqlite3
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,7 +12,6 @@ from gf_common.hpo_storage import safe_storage_path
 from gf_training.group_pack_db import (
     DATABASE,
     CatalogConflictError,
-    admit_database,
     catalog_update,
     descriptor_name,
 )
@@ -96,10 +94,10 @@ def _remove_owned_directory(parent_fd: int, name: str, staged: OwnedDescriptor,
 
 def promote_collection(
     source: OriginalFile, *, directory: Path, descriptor: Json, raw: bytes,
-    settings: StorageSettings, deadline: float, max_owned_bytes: int,
+    settings: StorageSettings, deadline: float,
     mount_root: Path, mount_device: int | None = None,
 ) -> PendingDescriptorOwner:
-    """Register the admitted HDD copy while the OS handles file writeback."""
+    """Register the sealed producer's own HDD copy while the OS handles writeback."""
     if source.mutable or source.identity.st_size != descriptor["database_bytes"] or source.sha256 != descriptor["database_sha256"]:
         raise ValueError("detached collection does not match its original sealed DB")
     source.check_identity()
@@ -121,7 +119,7 @@ def promote_collection(
         pins.callback(staged.close)
         files: dict[str, OwnedDescriptor] = {}
         # Stage retirement needs the same live descriptors; all close attempts
-        # still run independently on any transfer, admission or rename error.
+        # still run independently on any transfer or publication error.
         with ExitStack() as staged_names:
             staged_names.callback(_remove_owned_directory, parent.fd, stage_name, staged, files)
             db_file = files[DATABASE] = OwnedDescriptor(os.open(DATABASE, _CREATE, 0o600, dir_fd=staged.fd))
@@ -129,41 +127,21 @@ def promote_collection(
             desc_file = files[marker] = OwnedDescriptor(os.open(marker, _CREATE, 0o600, dir_fd=staged.fd))
             outgoing.callback(desc_file.close)
             _copy(source, db_file.fd, deadline)
+            db_snapshot = os.fstat(db_file.fd)
+            if db_snapshot.st_size != source.identity.st_size:
+                raise ValueError("staged HDD database size differs from sealed original")
             _write(desc_file.fd, raw, deadline)
-            # Bind both checks to the exact private files produced by this copy.
-            staged_keys = (
-                _stat_key(os.fstat(db_file.fd)),
-                _stat_key(os.fstat(desc_file.fd)),
-            )
-
-            expected = descriptor["database_sha256"]
-
-            admitted = OriginalFile(stage_path / DATABASE, deadline, expected_sha256=expected,
-                                    max_bytes=source.identity.st_size)
-            pins.callback(admitted.close)
-            if (_location(admitted.identity) != _location(os.fstat(db_file.fd))
-                    or admitted.identity.st_size != source.identity.st_size):
-                raise ValueError("staged HDD database identity or size differs from sealed original")
-            with closing(sqlite3.connect(f"file:/proc/self/fd/{admitted.fd}?mode=ro", uri=True)) as db:
-                db.execute("PRAGMA query_only=ON")
-                db.execute("PRAGMA cache_size=-32768")
-                facts = admit_database(db, deadline=deadline,
-                    max_pack_bytes=settings.max_pack_bytes, max_owned_bytes=max_owned_bytes)
-            if (facts["seal"]["run_id"] != descriptor["run_id"] or facts["seal"]["seal_id"] != descriptor["seal_id"]
-                    or facts["index"]["controls"] != descriptor["controls"]
-                    or os.pread(desc_file.fd, len(raw) + 1, 0) != raw):
+            desc_snapshot = os.fstat(desc_file.fd)
+            if os.pread(desc_file.fd, len(raw) + 1, 0) != raw:
                 raise ValueError("HDD collection does not match the exact pending seal")
-            del facts
-            admitted.recheck()
 
             _checked_directory(directory.parent, parent, device)
             _checked_directory(stage_path, staged, device)
             remaining(deadline)
-            if staged_keys != (
-                _stat_key(os.fstat(db_file.fd)),
-                _stat_key(os.fstat(desc_file.fd)),
-            ):
-                raise ValueError("staged HDD files changed during admission")
+            for name, snapshot in ((DATABASE, db_snapshot), (marker, desc_snapshot)):
+                current = os.stat(name, dir_fd=staged.fd, follow_symlinks=False)
+                if _stat_key(current) != _stat_key(snapshot):
+                    raise ValueError("staged HDD file changed before publication")
             os.mkdir(directory.name, mode=0o700, dir_fd=parent.fd)
             final = OwnedDescriptor(os.open(directory.name, _DIRECTORY, dir_fd=parent.fd))
             pins.callback(final.close)
@@ -171,14 +149,16 @@ def promote_collection(
             for name in (DATABASE, marker):  # Publish the descriptor last.
                 os.rename(name, name, src_dir_fd=staged.fd, dst_dir_fd=final.fd)
 
-            durable = OriginalFile(directory / DATABASE, deadline, expected_sha256=expected,
-                                   max_bytes=source.identity.st_size)
+            durable = OriginalFile(directory / DATABASE, deadline,
+                                   expected_sha256=descriptor["database_sha256"],
+                                   max_bytes=db_snapshot.st_size)
             outgoing.callback(durable.close)
-            if (_location(durable.identity) != _location(admitted.identity)
-                    or durable.identity.st_size != admitted.identity.st_size
-                    or durable.identity.st_mtime_ns != admitted.identity.st_mtime_ns):
-                raise ValueError("durable database differs from admitted HDD inode")
-        pending = PendingDescriptorOwner(directory, target_path, _location(os.fstat(desc_file.fd)),
+            # Rename changes ctime. The reopened inode, size and mtime still match the copy.
+            if (_location(durable.identity) != _location(db_snapshot)
+                    or durable.identity.st_size != db_snapshot.st_size
+                    or durable.identity.st_mtime_ns != db_snapshot.st_mtime_ns):
+                raise ValueError("published database differs from copied HDD inode")
+        pending = PendingDescriptorOwner(directory, target_path, _location(desc_snapshot),
                                          raw, descriptor, desc_file.fd, durable)
         pending.recheck()
         try:

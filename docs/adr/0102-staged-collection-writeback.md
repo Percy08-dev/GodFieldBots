@@ -2,6 +2,8 @@
 
 [ADR0103](0103-opt-in-native-resource-diagnostics.md) makes the resource
 diagnostic writes described here opt-in.
+[ADR0104](0104-staged-copy-producer-seal.md) supersedes the private-copy
+SQLite inspection for staged publication.
 
 ## Context
 

@@ -1,4 +1,4 @@
-"""Native PPO RAM collection becomes Source after its admitted HDD copy is registered."""
+"""Native PPO RAM collection becomes Source after its sealed HDD copy is registered."""
 
 from __future__ import annotations
 
@@ -109,7 +109,7 @@ def _promote(tmp_path: Path, sealed):
     owner = promote_collection(
         source, directory=final, descriptor=descriptor, raw=raw,
         settings=settings(tmp_path / "hdd"), deadline=source.deadline,
-        max_owned_bytes=512 * 1024**2, mount_root=tmp_path,
+        mount_root=tmp_path,
     )
     return final, owner
 
@@ -147,13 +147,11 @@ def test_returns_same_verified_hdd_files_and_final_catalog(tmp_path: Path, seale
 
 def test_normal_promotion_uses_pinned_copy_without_payload_audit(tmp_path: Path, sealed, monkeypatch) -> None:
     from gf_training import group_pack_db
-    from gf_training import rust_player_promotion as promotion
 
     def unexpected(*args, **kwargs):
         pytest.fail("promotion re-read already sealed payloads")
 
     monkeypatch.setattr(group_pack_db, "verified_pack", unexpected)
-    monkeypatch.setattr(promotion, "validate_database", unexpected, raising=False)
     monkeypatch.setattr(OriginalFile, "hash", unexpected)
     _, owner = _promote(tmp_path, sealed)
     with closing(owner):
@@ -182,9 +180,20 @@ def test_failed_copy_leaves_no_completed_destination_and_can_reuse_same_seal(
     recovered.close()
 
 
-def test_corrupt_hdd_bytes_are_refused_before_publication(
+def test_independent_audit_detects_same_length_corruption_during_copy(
     tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from gf_training.group_pack_db import metadata
+    from gf_training.group_pack_resources import StorageBudget
+    from gf_training.rust_ppo_pack import verify_saved_pack
+
+    source, descriptor, raw = sealed
+    with closing(sqlite3.connect(source.path.as_uri() + "?mode=ro", uri=True)) as db:
+        logical_sha256 = metadata(db, sealed=True)["seal"]["logical_sha256"]
+        (pack,) = db.execute("SELECT pack FROM groups").fetchone()
+    body = source.path.read_bytes()
+    assert body.count(pack) == 1
+    offset = body.index(pack) + len(pack) - 1
     write = os.write
     corrupted = False
 
@@ -192,15 +201,29 @@ def test_corrupt_hdd_bytes_are_refused_before_publication(
         nonlocal corrupted
         if not corrupted and bytes(buffer[:16]) == b"SQLite format 3\0":
             corrupted = True
-            buffer = bytes([buffer[0] ^ 1]) + buffer[1:]
+            assert len(buffer) > offset
+            buffer = bytearray(buffer)
+            buffer[offset] ^= 1
         return write(fd, buffer)
 
-    monkeypatch.setattr(os, "write", mutate)
-    with pytest.raises(sqlite3.DatabaseError, match="not a database"):
-        _promote(tmp_path, sealed)
-    assert corrupted
-    assert not (tmp_path / "hdd/catalog/catalog.sqlite3").exists()
-    assert not (tmp_path / "hdd/catalog/run-1/collections/batch-000000").exists()
+    with monkeypatch.context() as copying:
+        copying.setattr(os, "write", mutate)
+        final, owner = _promote(tmp_path, sealed)
+    with closing(owner):
+        assert corrupted and (final / DATABASE).stat().st_size == len(body)
+        assert owner.path.read_bytes() == raw
+        evidence = {key: descriptor[key] for key in ("database_sha256", "database_bytes", "seal_id")}
+        evidence.update(logical_sha256=logical_sha256, descriptor_sha256=sha256(raw).hexdigest())
+        manifest_sha256 = next(row["sha256"] for row in descriptor["controls"] if row["name"] == "manifest.json")
+        budget = StorageBudget(settings(tmp_path / "hdd"), source.deadline)
+        args = {
+            "run_id": descriptor["run_id"], "manifest_sha256": manifest_sha256,
+            "deadline": source.deadline, "budget": budget,
+        }
+        assert verify_saved_pack(owner.path, evidence, **args, verify_hashes=False) == evidence
+        with pytest.raises(ContractError, match="database checksum"):
+            verify_saved_pack(owner.path, evidence, **args, verify_hashes=True)
+    assert budget.used == 0
 
 
 def test_stale_sealed_catalog_is_never_overwritten(tmp_path: Path, sealed) -> None:
@@ -239,12 +262,12 @@ def test_existing_durable_batch_is_not_replaced(tmp_path: Path, sealed) -> None:
     assert (final / "sentinel").read_bytes() == b"prior"
 
 
-def test_promotion_registers_admitted_files_without_explicit_sync(
+def test_promotion_uses_sqlite_only_for_catalog_and_does_not_sync(
     tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from gf_training import rust_player_promotion as promotion
 
-    copy, audit = promotion._copy, promotion.admit_database
+    copy, connect = promotion._copy, sqlite3.connect
     rename, catalog = os.rename, promotion.catalog_update
     observed = []
 
@@ -252,9 +275,10 @@ def test_promotion_registers_admitted_files_without_explicit_sync(
         observed.append("copy")
         return copy(*args, **kwargs)
 
-    def verification(*args, **kwargs):
-        observed.append("admit")
-        return audit(*args, **kwargs)
+    def connect_catalog(database, *args, **kwargs):
+        assert database == tmp_path / "hdd/catalog/catalog.sqlite3", f"unexpected SQLite open: {database}"
+        observed.append("catalog-sqlite")
+        return connect(database, *args, **kwargs)
 
     def unexpected_sync(fd):
         path = Path(os.readlink(f"/proc/self/fd/{fd}"))
@@ -269,14 +293,14 @@ def test_promotion_registers_admitted_files_without_explicit_sync(
         return catalog(*args, **kwargs)
 
     monkeypatch.setattr(promotion, "_copy", copy_database)
-    monkeypatch.setattr(promotion, "admit_database", verification)
+    monkeypatch.setattr(sqlite3, "connect", connect_catalog)
     monkeypatch.setattr(promotion, "catalog_update", catalog_seal)
     monkeypatch.setattr(os, "fsync", unexpected_sync)
     monkeypatch.setattr(os, "rename", install)
     _, owner = _promote(tmp_path, sealed)
     owner.close()
     assert observed == [
-        "copy", "admit", f"rename:{DATABASE}", "rename:collection.pending.json", "catalog",
+        "copy", f"rename:{DATABASE}", "rename:collection.pending.json", "catalog", "catalog-sqlite",
     ]
 
 
@@ -310,61 +334,137 @@ def test_catalog_commit_then_pending_recheck_failure_retains_complete_descriptor
     assert sha256((final / DATABASE).read_bytes()).hexdigest() == descriptor["database_sha256"]
 
 
-def test_failed_staged_admission_leaves_no_publication(
+def test_wrong_copied_size_leaves_no_publication(
     tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from gf_training import rust_player_promotion as promotion
 
     final = tmp_path / "hdd/catalog/run-1/collections/batch-000000"
     catalog = tmp_path / "hdd/catalog/catalog.sqlite3"
-    failure = ValueError("injected staged admission failure")
+    copy = promotion._copy
 
-    def fail_admission(*_args, **_kwargs):
-        assert not final.exists() and not catalog.exists()
-        raise failure
+    def copy_then_truncate(source, fd, deadline):
+        copy(source, fd, deadline)
+        os.ftruncate(fd, source.identity.st_size - 1)
 
-    monkeypatch.setattr(promotion, "admit_database", fail_admission)
-    with pytest.raises(ValueError, match="staged admission failure") as observed:
+    monkeypatch.setattr(promotion, "_copy", copy_then_truncate)
+    with pytest.raises(ValueError, match="database size differs"):
         _promote(tmp_path, sealed)
-    assert observed.value is failure
     assert not final.exists() and not catalog.exists()
     assert list(final.parent.iterdir()) == []
 
 
-@pytest.mark.parametrize(("affected", "message"), [
-    (DATABASE, "original file path identity changed"),
-    ("collection.pending.json", "staged HDD files changed during admission"),
-])
-def test_admission_rejects_rewrite_and_restore_of_staged_files(
-    tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch, affected: str, message: str,
+def test_bad_descriptor_bytes_do_not_claim_final_directory(
+    tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from gf_training import rust_player_promotion as promotion
 
-    admit = promotion.admit_database
     final = tmp_path / "hdd/catalog/run-1/collections/batch-000000"
+    raw = sealed[2]
+    write = promotion._write
 
-    def admit_then_rewrite(*args, **kwargs):
-        facts = admit(*args, **kwargs)
-        staged = next(final.parent.glob(".*.staging"))
-        with (staged / affected).open("r+b") as file:
-            fd = file.fileno()
-            info = os.fstat(fd)
-            first = os.pread(fd, 1, 0)
-            assert os.pwrite(fd, bytes([first[0] ^ 1]), 0) == 1
-            assert os.pwrite(fd, first, 0) == 1
-            os.utime(fd, ns=(info.st_atime_ns, info.st_mtime_ns - 1_000_000_000))
-        return facts
+    def corrupt_descriptor(fd, data, deadline):
+        if data is raw:
+            data = bytes([data[0] ^ 1]) + data[1:]
+        write(fd, data, deadline)
 
-    def install(*_args, **_kwargs):
-        pytest.fail("a modified staged file must never be renamed")
+    with monkeypatch.context() as copying:
+        copying.setattr(promotion, "_write", corrupt_descriptor)
+        with pytest.raises(ValueError, match="does not match the exact pending seal"):
+            _promote(tmp_path, sealed)
+    assert not final.exists()
+    assert not (tmp_path / "hdd/catalog/catalog.sqlite3").exists()
+    assert list(final.parent.iterdir()) == []
+    _, owner = _promote(tmp_path, sealed)
+    with closing(owner):
+        assert owner.path.read_bytes() == raw
 
-    monkeypatch.setattr(promotion, "admit_database", admit_then_rewrite)
-    monkeypatch.setattr(os, "rename", install)
-    with pytest.raises(ValueError, match=message):
+
+def _rewrite_and_restore(path: Path) -> None:
+    with path.open("r+b") as file:
+        fd = file.fileno()
+        info = os.fstat(fd)
+        first = os.pread(fd, 1, 0)
+        assert os.pwrite(fd, bytes([first[0] ^ 1]), 0) == 1
+        assert os.pwrite(fd, first, 0) == 1
+        os.utime(fd, ns=(info.st_atime_ns, info.st_mtime_ns - 1_000_000_000))
+
+
+@pytest.mark.parametrize("affected", [DATABASE, "collection.pending.json"])
+def test_staged_publication_rejects_rewrite_after_each_write(
+    tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch, affected: str,
+) -> None:
+    from gf_training import rust_player_promotion as promotion
+
+    final = tmp_path / "hdd/catalog/run-1/collections/batch-000000"
+    if affected == DATABASE:
+        write = promotion._write
+        raw = sealed[2]
+
+        def rewrite_database_during_descriptor_write(fd, data, deadline):
+            if data is raw:
+                stage = next(final.parent.glob(".*.staging"))
+                _rewrite_and_restore(stage / DATABASE)
+            write(fd, data, deadline)
+
+        monkeypatch.setattr(promotion, "_write", rewrite_database_during_descriptor_write)
+    else:
+        checked_directory = promotion._checked_directory
+
+        def check_then_rewrite_descriptor(path, owner, device):
+            checked_directory(path, owner, device)
+            if path.name.endswith(".staging"):
+                _rewrite_and_restore(path / affected)
+
+        monkeypatch.setattr(promotion, "_checked_directory", check_then_rewrite_descriptor)
+    with pytest.raises(ValueError, match="staged HDD file changed before publication"):
         _promote(tmp_path, sealed)
     assert not final.exists()
     assert not (tmp_path / "hdd/catalog/catalog.sqlite3").exists()
     assert list(final.parent.iterdir()) == []
+
+
+def test_replaced_staged_name_is_not_installed_or_retired_as_owned(
+    tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gf_training import rust_player_promotion as promotion
+
+    final = tmp_path / "hdd/catalog/run-1/collections/batch-000000"
+    checked_directory = promotion._checked_directory
+
+    def check_then_replace_database(path, owner, device):
+        checked_directory(path, owner, device)
+        if path.name.endswith(".staging"):
+            database = path / DATABASE
+            database.rename(path / "displaced-original")
+            database.write_bytes(b"foreign")
+
+    monkeypatch.setattr(promotion, "_checked_directory", check_then_replace_database)
+    # Cleanup refuses to retire the foreign name and preserves it for inspection.
+    with pytest.raises(ValueError, match="foreign file in private HDD collection staging") as error:
+        _promote(tmp_path, sealed)
+    assert "staged HDD file changed before publication" in str(error.value.__context__)
+    stage = next(final.parent.glob(".*.staging"))
+    assert (stage / DATABASE).read_bytes() == b"foreign"
+    assert not final.exists()
+    assert not (tmp_path / "hdd/catalog/catalog.sqlite3").exists()
+
+
+def test_final_database_mtime_must_match_the_staged_write(
+    tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    final = tmp_path / "hdd/catalog/run-1/collections/batch-000000"
+    rename = os.rename
+
+    def install_then_rewrite(source, target, **kwargs):
+        rename(source, target, **kwargs)
+        if target == DATABASE:
+            _rewrite_and_restore(final / DATABASE)
+
+    monkeypatch.setattr(os, "rename", install_then_rewrite)
+    with pytest.raises(ValueError, match="published database differs from copied HDD inode"):
+        _promote(tmp_path, sealed)
+    assert not (tmp_path / "hdd/catalog/catalog.sqlite3").exists()
 
 
 def test_descriptor_rename_failure_cannot_publish_source(tmp_path: Path, sealed,

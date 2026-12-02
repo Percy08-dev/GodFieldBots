@@ -128,8 +128,10 @@ tracks new-run and historical compatibility evidence.
 
 [ADR0065](adr/0065-staged-native-collection-storage.md) defines opt-in
 collection staging for supervised native PPO and HPO6. The existing writer
-collects on tmpfs, then copies the closed SQLite Pack to dedicated ext4 and
-checks its seal metadata and identity.
+collects on tmpfs, then copies the closed SQLite Pack to dedicated ext4.
+[ADR0104](adr/0104-staged-copy-producer-seal.md) uses the writer's seal and
+the identity of its copied files for publication. Saved-data readers and
+audits independently verify the files when they use them.
 [ADR0102](adr/0102-staged-collection-writeback.md) replaces explicit
 synchronization of the successful copy and installation with
 OS writeback. The publisher commits the existing SQLite catalog transaction
@@ -275,9 +277,9 @@ retirement of the corresponding inference routes, it releases the wave's referen
 shared Torch lock within the existing execution deadline. Release failure
 blocks Source publication, and joined cleanup owns the remaining references.
 The SQLite writer commits the final result controls in one transaction.
-HDD promotion checks the private copy before installation and cross-checks
-the installed files' identity and metadata before handing them to the Source
-owner. The OS writes back the installed collection files.
+HDD promotion binds the installed files to the sealed producer and to the
+descriptors held through copying and renaming. The OS writes back the
+installed collection files.
 
 [ADR0093](adr/0093-actor-owned-rollout-journal.md) selects match-task-owned
 Journal validation for staged, full-wave Model5 W8 HPO6 collection with Tokio and

@@ -1712,7 +1712,7 @@ class RustPlayerStorage:
 
             mount_root, mount_device = self._durable_mount
             pending = promote_collection(database, directory=self.directory, descriptor=descriptor, raw=raw,
-                settings=self.settings, deadline=self.deadline, max_owned_bytes=self.workspace_bytes,
+                settings=self.settings, deadline=self.deadline,
                 mount_root=mount_root, mount_device=mount_device)
             self._pending_owner = RustPendingDescriptor(pending, self._publication_lease)
             self._publication_lease = None
