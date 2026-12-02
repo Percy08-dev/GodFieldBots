@@ -16,8 +16,10 @@
 
 ## ニューラルモデルの保存互換性
 
-Model5 W8 の単独Native HPO6では、明示した行動設定でグループ探索v6を使用できます。
-学習・監査・再開は保存時の行動設定に従います。 [候補生成の契約](../adr/0098-grouped-card-instance-search.md)
+Model5 W8 の単独Native HPO6では、明示した行動設定でグループ探索v6またはv7を使用できます。
+v7は通常の捨て札を5枚までとし、同型の防御順をまとめます。学習・監査・再開は保存時の
+行動設定に従います。 [v6の候補生成](../adr/0098-grouped-card-instance-search.md) ·
+[v7の候補生成](../adr/0099-grouped-discard-defense-equivalence.md)
 
 MLP、GRU、Transformer の推論は `weights.pt` を読み込みます。学習の再開には同じ世代の
 `weights.pt` と `resume.pt` が必要です。PPO の判断データは `rollout.pt` に保存します。

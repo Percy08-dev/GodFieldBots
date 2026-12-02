@@ -917,7 +917,7 @@ pub(crate) fn report_context_for_table(
         }
         let actions = header.require("actions")?;
         let mut max_discovered = n(actions, "max_temporary_candidates", 1, i32::MAX as i128)?;
-        if actions["generator"] == card_instance::GROUPED_GENERATOR {
+        if card_instance::is_grouped_generator(actions.require("generator")?.string()?) {
             max_discovered = max_discovered.min(n(actions, "max_candidates", 1, 65536)?);
         }
         if n(value, "attempts", 0, i64::MAX as i128)?

@@ -68,6 +68,7 @@ CATALOG_HASH = "f51a3c73feb8b3f01837e65768aafb5a3aa805a33483308130244b33b16a8ad6
 SPEC_INVENTORY_HASH = "8381079eae8a68378d8419c7f7245c62358833f0dd9045667021e112a1e9bad5"
 GENERATOR_VERSION = "public-card-instance-diverse-v5"
 GROUPED_GENERATOR_VERSION = "public-card-instance-grouped-v6"
+GROUPED_GENERATOR_V7 = "public-card-instance-grouped-v7"
 CATALOG_META: Json = {
     "catalog_schema_version": 2,
     "catalog_version": "public-ja-v3",
@@ -318,9 +319,13 @@ def parse_card_instance_contract(raw: Json) -> CardInstanceContract:
     return CardInstanceContract(**closed(raw, set(CardInstanceContract.__dataclass_fields__)))
 
 
+def is_grouped_generator(generator: str) -> bool:
+    return generator in (GROUPED_GENERATOR_VERSION, GROUPED_GENERATOR_V7)
+
+
 def supports_card_instance_generator(generator: str, action_contract: CardInstanceContract) -> bool:
     return generator == GENERATOR_VERSION or (
-        generator == GROUPED_GENERATOR_VERSION
+        is_grouped_generator(generator)
         and action_contract.profile_id == DEFENSE_V3_SHARED_SERVER_PROFILE
     )
 
@@ -378,7 +383,7 @@ class ActionConfigV3:
 
 
 def require_ungrouped_producer(actions: object) -> None:
-    if isinstance(actions, ActionConfigV3) and actions.generator == GROUPED_GENERATOR_VERSION:
+    if isinstance(actions, ActionConfigV3) and is_grouped_generator(actions.generator):
         raise ContractError("grouped candidate search requires standalone native HPO6 training")
 
 

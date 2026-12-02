@@ -20,7 +20,7 @@ use crate::{
     structured_controls::digest,
     structured_journal::card_instance::{
         DEFENSE_V3_PROFILE, DEFENSE_V3_SHARED_SERVER_PROFILE, DEFENSE_V3_STORAGE_PROFILE,
-        DIVERSE_GENERATOR, GROUPED_GENERATOR, WireProfile, supports_generator,
+        DIVERSE_GENERATOR, GROUPED_GENERATOR_V7, WireProfile, is_grouped_generator, supports_generator,
     },
 };
 use rules::{Card, Incoming};
@@ -295,6 +295,7 @@ pub struct Input {
     pub mp: i64,
     pub money: i64,
     pub flash: bool,
+    pub awake: bool,
     pub end_times: bool,
     pub can_pray: bool,
     pub can_discard: bool,
@@ -499,6 +500,7 @@ impl Input {
             mp: own["mp"].as_i64().unwrap(),
             money: own["money"].as_i64().unwrap(),
             flash: own["status"]["flash"].as_bool().unwrap(),
+            awake: own["status"]["dream"].as_bool() == Some(false),
             end_times: obs["end_times"].as_bool().unwrap(),
             can_pray: hints["can_pray"].as_bool().unwrap(),
             can_discard: hints["can_discard"].as_bool().unwrap(),

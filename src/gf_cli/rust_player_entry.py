@@ -502,6 +502,7 @@ def require_native_hpo_model(model: Any, build: Json) -> None:
 def require_native_hpo_action_profile(actions: object, build: Json) -> None:
     from gf_common.card_instance import (
         DREAM_COMPAT_PROFILE,
+        GROUPED_GENERATOR_V7,
         GROUPED_GENERATOR_VERSION,
         MOON_DREAM_PROFILE,
         PESTLE_MIRAGE_PROFILE,
@@ -512,8 +513,11 @@ def require_native_hpo_action_profile(actions: object, build: Json) -> None:
 
     if not isinstance(actions, ActionConfigV3):
         return
-    if (actions.generator == GROUPED_GENERATOR_VERSION
-            and build.get('card_instance_grouped_search') != GROUPED_GENERATOR_VERSION):
+    grouped_capability = {
+        GROUPED_GENERATOR_VERSION: "card_instance_grouped_search",
+        GROUPED_GENERATOR_V7: "card_instance_grouped_search_v7",
+    }.get(actions.generator)
+    if grouped_capability is not None and build.get(grouped_capability) != actions.generator:
         raise ContractError('grouped search requires a matching native runtime wheel')
     profile = actions.action_contract.profile_id
     if (profile in (DREAM_COMPAT_PROFILE, MOON_DREAM_PROFILE, PESTLE_MIRAGE_PROFILE, SACRIFICE_PROFILE)

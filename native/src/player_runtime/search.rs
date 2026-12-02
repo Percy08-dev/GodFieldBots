@@ -1,6 +1,6 @@
 //! Bounded public candidate search with explicit clocks and CPython streams.
 use super::{
-    Config, GROUPED_GENERATOR, Input, InputBinding, Result, ensure, error, hash,
+    Config, GROUPED_GENERATOR_V7, Input, InputBinding, Result, ensure, error, hash, is_grouped_generator,
     history::{DeferredFrame, FramePosition, SealedFrame},
     rng::PythonRng,
     rules::{self, Analysis, Family},
@@ -1902,7 +1902,7 @@ fn generate_columns(
     rng: &mut PythonRng,
     clock: &mut Clock,
 ) -> Result<(SearchColumns, SearchEvidence)> {
-    if config.generator == GROUPED_GENERATOR {
+    if is_grouped_generator(&config.generator) {
         return grouped::generate(input, config, costs, rng, clock);
     }
     let count_started = clock.now()?;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::structured_journal::card_instance::GROUPED_GENERATOR;
 
 fn discard_fixture() -> (Input, Config, Costs) {
     let originals: Value = serde_json::from_slice(include_bytes!(
@@ -357,5 +358,170 @@ fn defense_join_preserves_rainbow_priority_and_ambiguous_hybrid_evidence() {
     }
     for refs in [&[1][..], &[4, 0, 1], &[2, 4], &[4, 2], &[3, 1, 4]] {
         assert!(!rows.contains(&respond(refs)), "extra {refs:?}");
+    }
+}
+
+#[test]
+fn v7_caps_ordinary_discard_but_not_sacrifice_or_v6() {
+    let (mut input, mut config, costs) = discard_fixture();
+    input.cards = (0..7)
+        .map(|slot| {
+            perceived_card(
+                slot,
+                "leather-clothes",
+                "armor",
+                "",
+                "",
+                &["numeric_defense"],
+            )
+        })
+        .collect();
+    input.usable = vec![false; 7];
+    input.can_sacrifice = true;
+    config.max_sequence_length = 7;
+    config.max_candidates = 128;
+    config.max_temporary_candidates = 128;
+
+    let (legacy, evidence) = run(&input, &config, &costs);
+    assert_eq!(evidence.precount.totals.complete, 128);
+    assert!(
+        legacy
+            .iter()
+            .any(|row| row.kind == "discard" && row.refs.len() == 7)
+    );
+
+    config.generator = GROUPED_GENERATOR_V7.into();
+    let (capped, evidence) = run(&input, &config, &costs);
+    assert!(evidence.complete);
+    assert_eq!(evidence.precount.mode, "exact");
+    assert_eq!(evidence.precount.totals.complete, 120);
+    assert_eq!(
+        HashSet::from_iter(capped),
+        legacy
+            .into_iter()
+            .filter(|row| row.refs.len() <= 5)
+            .collect::<HashSet<_>>()
+    );
+
+    config.max_sequence_length = 3;
+    let (short, evidence) = run(&input, &config, &costs);
+    assert!(evidence.complete);
+    assert_eq!(evidence.precount.totals.complete, 64);
+    assert!(short.iter().all(|row| row.refs.len() <= 3));
+
+    config.max_sequence_length = 7;
+    input.end_times = true;
+    input.can_pray = false;
+    let (sacrifices, evidence) = run(&input, &config, &costs);
+    assert!(evidence.complete);
+    assert_eq!(evidence.precount.totals.complete, 127);
+    assert!(
+        sacrifices
+            .iter()
+            .any(|row| row.kind == "sacrifice" && row.refs.len() == 7)
+    );
+}
+
+fn defense_fixture() -> (Input, Config, Costs) {
+    let (mut input, mut config, costs) = discard_fixture();
+    input.choice = "defense".into();
+    input.can_allow = true;
+    input.context = rules::Incoming::Weapon;
+    input.defense_direct = Some(0b1111);
+    input.flash = false;
+    input.mp = 20;
+    input.cards = [
+        "leather-clothes",
+        "leather-clothes",
+        "leather-clothes",
+        "wooden-shield",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(slot, id)| perceived_card(slot, id, "armor", "", "", &["numeric_defense"]))
+    .collect();
+    input.usable = vec![true; 4];
+    config.max_candidates = 128;
+    config.max_temporary_candidates = 128;
+    (input, config, costs)
+}
+
+#[test]
+fn v7_prunes_only_adjacent_descending_passive_defenses() {
+    let (input, mut config, costs) = defense_fixture();
+    let (old, v6) = run(&input, &config, &costs);
+    config.generator = GROUPED_GENERATOR_V7.into();
+
+    let (new, v7) = run(&input, &config, &costs);
+    assert!(v6.complete && v7.complete);
+    assert!(v7.attempts < v6.attempts);
+    let eligible = |pair: &[usize]| pair[0] < 3 && pair[1] < 3 && pair[0] > pair[1];
+    assert_eq!(
+        HashSet::from_iter(new),
+        old.into_iter()
+            .filter(|row| !row.refs.windows(2).any(eligible))
+            .collect::<HashSet<_>>(),
+    );
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn v6_defense_keeps_its_prefix_budget_at_the_numeric_limit() {
+    let (mut input, config, mut costs) = defense_fixture();
+    input.cards.truncate(2);
+    input.usable.truncate(2);
+    let v6_capacity = 51;
+    costs.max_preparation_bytes = costs
+        .estimate(3, 2, 4, 3, 2, v6_capacity)
+        .unwrap()
+        .preparation;
+
+    let (rows, evidence) = run(&input, &config, &costs);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(evidence.reasons, ["numeric_costs"]);
+    assert_eq!(
+        evidence.precount.preparation_bytes,
+        costs
+            .estimate(5, 6, 4, 5, 6, v6_capacity)
+            .unwrap()
+            .preparation,
+    );
+}
+
+#[test]
+fn v7_preserves_uncertain_or_effectful_defense_orders() {
+    let (input, mut config, costs) = defense_fixture();
+    let descending = Proposal::new("respond", "omitted", vec![1, 0]);
+
+    let mut dream = input.clone();
+    dream.awake = false;
+    let mut flash = input.clone();
+    flash.flash = true;
+    let mut different_direct_membership = input.clone();
+    different_direct_membership.defense_direct = Some(0b1101);
+    let mut cost_cut = input.clone();
+    for card in &mut cost_cut.cards[..3] {
+        card.id = "spiritual-sash".into();
+        card.ability = "cutCost".into();
+    }
+    let mut miracle = input;
+    for card in &mut miracle.cards[..3] {
+        card.miracle = true;
+    }
+
+    for (input, has_descending) in [
+        (dream, true),
+        (flash, false),
+        (different_direct_membership, true),
+        (cost_cut, true),
+        (miracle, true),
+    ] {
+        config.generator = GROUPED_GENERATOR.into();
+        let (legacy, _) = run(&input, &config, &costs);
+        assert_eq!(legacy.contains(&descending), has_descending);
+
+        config.generator = GROUPED_GENERATOR_V7.into();
+        let (actual, _) = run(&input, &config, &costs);
+        assert_eq!(actual.contains(&descending), has_descending);
     }
 }

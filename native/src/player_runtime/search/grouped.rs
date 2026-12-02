@@ -3,6 +3,48 @@ use super::*;
 
 const SLOTS: usize = 18;
 const ORDERED_FAMILIES: usize = 4;
+const MAX_DISCARD_V7: usize = 5;
+
+fn discard_maximum(s: &Space<'_>) -> usize {
+    if s.config.generator == GROUPED_GENERATOR_V7 && !s.input.end_times {
+        s.maximum.min(MAX_DISCARD_V7)
+    } else {
+        s.maximum
+    }
+}
+
+fn passive_numeric_armor(card: &rules::Card) -> bool {
+    !card.miracle
+        && card.kind == "armor"
+        && card.defense > 0
+        && card.ability.is_empty()
+        && card.role("numeric_defense")
+}
+
+fn interchangeable_smaller(s: &Space<'_>) -> [u32; SLOTS] {
+    let mut lower = [0; SLOTS];
+    let slots = s.choices(Family::Defense);
+    let direct = s.input.defense_direct.unwrap_or(0);
+    let directly_usable = |slot| direct & slot_bit(slot) != 0;
+    // Choices follow physical slot order. Only a contiguous run of the same
+    // passive defense class can be normalized by the preceding slot alone.
+    for (index, &right) in slots.iter().enumerate() {
+        let card = &s.input.cards[right];
+        if !passive_numeric_armor(card) {
+            continue;
+        }
+        for &left in &slots[..index] {
+            let other = &s.input.cards[left];
+            if other.id == card.id
+                && directly_usable(left) == directly_usable(right)
+                && passive_numeric_armor(other)
+            {
+                lower[right] |= slot_bit(left);
+            }
+        }
+    }
+    lower
+}
 
 fn slot_bit(slot: usize) -> u32 {
     1 << slot
@@ -169,7 +211,7 @@ impl Ordered {
         Ok(())
     }
 
-    fn push(&mut self, s: &Space<'_>, slot: usize) {
+    fn push(&mut self, s: &Space<'_>, slot: usize, lower: Option<&[u32; SLOTS]>) {
         self.used |= slot_bit(slot);
         self.refs[self.depth] = slot;
         let cut = if s.input.cards[slot].miracle {
@@ -178,7 +220,7 @@ impl Ordered {
             0
         };
         self.available[self.depth] = if self.depth + 1 < self.maximum {
-            (self.followers | cut) & !self.used
+            (self.followers | cut) & !self.used & !lower.map_or(0, |mask| mask[slot])
         } else {
             0
         };
@@ -186,14 +228,14 @@ impl Ordered {
     }
 
     /// One actual extension or exhaustion. The fixed stack retains the raw effect order.
-    fn advance(&mut self, c: &mut Collector<'_>) -> Step<bool> {
+    fn advance(&mut self, c: &mut Collector<'_>, lower: Option<&[u32; SLOTS]>) -> Step<bool> {
         loop {
             if self.depth == 0 {
                 let Some(root) = next_slot(&mut self.roots, self.rotation) else {
                     return Ok(false);
                 };
                 self.followers = self.roles.followers(c.space, root);
-                self.push(c.space, root);
+                self.push(c.space, root, lower);
             }
             let Some(slot) = next_slot(&mut self.available[self.depth - 1], self.rotation) else {
                 self.depth -= 1;
@@ -206,7 +248,7 @@ impl Ordered {
             let analysis = c.space.analysis(self.family, refs);
             if analysis.viable {
                 offer_ordered(c, self.family, refs, &analysis, false)?;
-                self.push(c.space, slot);
+                self.push(c.space, slot, lower);
             } else {
                 c.prunes += 1;
             }
@@ -372,7 +414,7 @@ impl Discovery {
         let mut discard = None;
         for (i, family) in families.into_iter().enumerate() {
             if family == Family::Discard {
-                discard = Some(Discard::new(s.choices(family).len(), s.maximum));
+                discard = Some(Discard::new(s.choices(family).len(), discard_maximum(s)));
                 active.push_back(Job::Discard);
             } else {
                 ordered[i] = Some(Ordered::new(s, family));
@@ -387,8 +429,9 @@ impl Discovery {
         }
     }
 
-    fn prefix_capacity(&self) -> u64 {
+    fn prefix_capacity(&self, defense_mask_bytes: usize) -> u64 {
         let bytes = size_of::<Self>()
+            + defense_mask_bytes
             + self.active.capacity() * size_of::<Job>()
             + self
                 .discard
@@ -420,7 +463,12 @@ impl Discovery {
         Ok(())
     }
 
-    fn walk(&mut self, c: &mut Collector<'_>, rng: &mut PythonRng) -> Step<()> {
+    fn walk(
+        &mut self,
+        c: &mut Collector<'_>,
+        rng: &mut PythonRng,
+        defense_lower: Option<&[u32; SLOTS]>,
+    ) -> Step<()> {
         for ordered in self.ordered.iter_mut().flatten() {
             if ordered.roots != 0 && ordered.maximum > 1 {
                 // One seeded cyclic physical-slot priority for this family.
@@ -437,7 +485,10 @@ impl Discovery {
                         false
                     }
                 }
-                Job::Ordered(i) => self.ordered[i].as_mut().unwrap().advance(c)?,
+                Job::Ordered(i) => self.ordered[i]
+                    .as_mut()
+                    .unwrap()
+                    .advance(c, defense_lower)?,
                 Job::Discard => self.discard.as_mut().unwrap().advance(c, rng)?,
             };
             if visited {
@@ -519,6 +570,7 @@ fn precount_grouped(
     costs: &Costs,
     clock: &mut Clock,
     discovery: &Discovery,
+    prefix_capacity: u64,
 ) -> Result<(Precount, BTreeSet<String>)> {
     let started = clock.now()?;
     let mut counter = Counter {
@@ -564,7 +616,7 @@ fn precount_grouped(
     if discovery.discard.is_some() {
         bounded = bounded && counter.tick()?;
         let size = s.choices(Family::Discard).len();
-        for k in 1..=s.maximum.min(size) {
+        for k in 1..=discard_maximum(s).min(size) {
             let count = choose(size, k);
             t.prefixes = add(&[t.prefixes, count]);
             t.add(count, mul(&[count, k as u64]), 0, 0, count, 0);
@@ -577,7 +629,7 @@ fn precount_grouped(
         s.config.max_sequence_length,
         t.complete,
         t.elements,
-        discovery.prefix_capacity(),
+        prefix_capacity,
     )?;
     let saturated = [
         t.complete,
@@ -629,7 +681,14 @@ pub(super) fn generate(
     costs.estimate(0, 0, config.max_sequence_length, 0, 0, 0)?;
     let before = rng.snapshot();
     let mut discovery = Discovery::new(&space);
-    let (precount, reasons) = precount_grouped(&space, costs, clock, &discovery)?;
+    // A defense decision has no other ordered families.
+    let defense_lower = (config.generator == GROUPED_GENERATOR_V7
+        && input.choice == "defense"
+        && input.awake
+        && !input.flash)
+        .then(|| interchangeable_smaller(&space));
+    let prefix_capacity = discovery.prefix_capacity(defense_lower.as_ref().map_or(0, size_of_val));
+    let (precount, reasons) = precount_grouped(&space, costs, clock, &discovery, prefix_capacity)?;
     let search_started = clock.now()?;
     let mut c = Collector::new(
         &space,
@@ -637,7 +696,7 @@ pub(super) fn generate(
         clock,
         search_started,
         reasons,
-        Some(discovery.prefix_capacity()),
+        Some(prefix_capacity),
     );
     if let Err(e) = discovery.mandatory(&mut c) {
         return Err(match e {
@@ -645,7 +704,7 @@ pub(super) fn generate(
             StepError::Limit => error("mandatory limit"),
         });
     }
-    let traversal = discovery.walk(&mut c, rng);
+    let traversal = discovery.walk(&mut c, rng, defense_lower.as_ref());
     finish_columns(
         c,
         traversal,

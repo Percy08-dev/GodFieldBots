@@ -12,7 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from gf_common.card_instance import GROUPED_GENERATOR_VERSION
+from gf_common.card_instance import is_grouped_generator
 from gf_common.diverse_actions import NumericCosts
 from gf_common.domain import ContractError, Json, digest, group_health_failures
 from gf_common.hpo_progress import ProgressCallback
@@ -395,7 +395,7 @@ class RustPlayerCollector:
             durable_mount = Path(mount.mount_point), os.makedev(int(major), int(minor))
         native_rollout = durable_mount is not None and self._uses_native_journal(plan)
         actor_owned_journal = self._uses_actor_owned_journal(native_rollout=native_rollout)
-        if self.config.actions.generator == GROUPED_GENERATOR_VERSION and not actor_owned_journal:
+        if is_grouped_generator(self.config.actions.generator) and not actor_owned_journal:
             raise ContractError("grouped search requires the actual actor-owned Journal collection path")
         checkpoints: dict[str, None] = {}
         sequence_labels = set()

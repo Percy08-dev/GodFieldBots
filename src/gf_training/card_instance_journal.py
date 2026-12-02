@@ -13,11 +13,11 @@ from typing import Any
 
 from gf_common.artifacts import ArtifactReader
 from gf_common.card_instance import (
-    GROUPED_GENERATOR_VERSION,
     ActionConfigV3,
     CardInstanceContract,
     action_config_v3,
     catalog_metadata,
+    is_grouped_generator,
 )
 from gf_common.card_instance_rules import CardInstanceRules, card_instance_rules, rule_signature
 from gf_common.card_instance_runtime import (
@@ -104,7 +104,7 @@ class _Context:
 
     def validate_report(self, report: SearchReportV3, selection: Selection) -> None:
         max_discovered = self.actions.max_temporary_candidates
-        if self.actions.generator == GROUPED_GENERATOR_VERSION:
+        if is_grouped_generator(self.actions.generator):
             max_discovered = min(max_discovered, self.actions.max_candidates)
         if (
             report.rule_signature != self.binding["rule_signature"]

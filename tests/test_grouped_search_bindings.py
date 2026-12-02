@@ -22,28 +22,31 @@ from tools.model5_comparison_config import comparison_config
 
 ROOT = Path(__file__).resolve().parents[1]
 GROUPED = "public-card-instance-grouped-v6"
+GROUPED_V7 = "public-card-instance-grouped-v7"
 DIVERSE = "public-card-instance-diverse-v5"
 BASE = ROOT / "configs/experiments/hpo-rust-mlp-shared-testserver-base.toml"
 
 
-def test_grouped_opt_in_preserves_public_rule_and_layout_identity():
+@pytest.mark.parametrize("generator", [GROUPED, GROUPED_V7])
+def test_grouped_opt_in_preserves_public_rule_and_layout_identity(generator):
     v5 = load_config(BASE).config.actions
     assert v5.generator == DIVERSE
-    v6 = action_config_v3(asdict(v5) | {"generator": GROUPED})
-    assert type(v6) is type(v5) and v6 == replace(v5, generator=GROUPED)
-    assert digest(asdict(v6)) != digest(asdict(v5))
+    grouped = action_config_v3(asdict(v5) | {"generator": generator})
+    assert type(grouped) is type(v5) and grouped == replace(v5, generator=generator)
+    assert digest(asdict(grouped)) != digest(asdict(v5))
     rules = card_instance_rules()
-    assert rule_signature(v6.action_contract, rules) == rule_signature(v5.action_contract, rules)
+    assert rule_signature(grouped.action_contract, rules) == rule_signature(v5.action_contract, rules)
     assert CORRECTED_CARD_INSTANCE_LAYOUT.generator == DIVERSE
 
     with pytest.raises(ContractError, match="action recipe"):
-        replace(v6, action_contract=defense_v3_card_instance_contract())
+        replace(grouped, action_contract=defense_v3_card_instance_contract())
     with pytest.raises(ContractError, match="action recipe"):
-        replace(v6, generator="public-card-instance-grouped-v7")
+        replace(grouped, generator="public-card-instance-grouped-v8")
 
 
-def test_unavailable_live_generators_refuse_grouped_recipe_before_play():
-    loaded = load_config(BASE, {"actions": {"generator": GROUPED}})
+@pytest.mark.parametrize("generator", [GROUPED, GROUPED_V7])
+def test_unavailable_live_generators_refuse_grouped_recipe_before_play(generator):
+    loaded = load_config(BASE, {"actions": {"generator": generator}})
     with pytest.raises(ContractError, match="grouped"):
         PublicCandidateGeneratorV3(loaded.config.actions, rules=card_instance_rules())
 
@@ -51,8 +54,9 @@ def test_unavailable_live_generators_refuse_grouped_recipe_before_play():
         require_storage_command(loaded.config, "collect")
 
 
-def test_standalone_config_round_trips_and_rejects_campaign_execution(tmp_path):
-    base = load_config(BASE, {"actions": {"generator": GROUPED}})
+@pytest.mark.parametrize("generator", [GROUPED, GROUPED_V7])
+def test_standalone_config_round_trips_and_rejects_campaign_execution(tmp_path, generator):
+    base = load_config(BASE, {"actions": {"generator": generator}})
     raw = comparison_config("U", tmp_path, updates=2, window=8, destination_gib=8)
     raw["operating"]["checkpoint_evaluation"] = {"enabled": False}
     campaign = campaign_config(raw, origin=ROOT, _pinned_base=base)
@@ -63,7 +67,7 @@ def test_standalone_config_round_trips_and_rejects_campaign_execution(tmp_path):
         campaign, settings, learning_seed=17, run_id="00000000-0000-0000-0000-000000000017"
     )
     restored = normalized_rust_player_hpo(loaded.effective, inputs=loaded.inputs)
-    assert restored.sha256 == loaded.sha256 and restored.config.actions.generator == GROUPED
+    assert restored.sha256 == loaded.sha256 and restored.config.actions.generator == generator
     with pytest.raises(ContractError, match="standalone"):
         rust_player_entry.campaign_startup_preview(campaign)
 
@@ -91,19 +95,20 @@ def journal_report(generator):
     return context, raw, selection
 
 
-def test_journal_rejects_report_generator_different_from_actions():
-    context, raw, selection = journal_report(GROUPED)
+@pytest.mark.parametrize(("generator", "other"), [(GROUPED, DIVERSE), (GROUPED_V7, GROUPED)])
+def test_journal_rejects_report_generator_different_from_actions(generator, other):
+    context, raw, selection = journal_report(generator)
     context.validate_report(context.parse_report(raw), selection)
 
     foreign = parse_report_v3(
-        raw | {"generator_version": DIVERSE}, action_contract=context.actions.action_contract,
+        raw | {"generator_version": other}, action_contract=context.actions.action_contract,
         rules=context.rules,
     )
     with pytest.raises(ContractError, match="report/config/rules"):
         context.validate_report(foreign, selection)
 
 
-@pytest.mark.parametrize("generator", [DIVERSE, GROUPED])
+@pytest.mark.parametrize("generator", [DIVERSE, GROUPED, GROUPED_V7])
 def test_journal_binds_discovered_to_the_grouped_search_budget(generator):
     context, raw, selection = journal_report(generator)
     context.validate_report(context.parse_report(raw), selection)
@@ -113,7 +118,7 @@ def test_journal_binds_discovered_to_the_grouped_search_budget(generator):
         "presentation_complete": False,
         "cutoff_reasons": ["search_time"],
     })
-    if generator == GROUPED:
+    if generator != DIVERSE:
         with pytest.raises(ContractError, match="report/config/rules"):
             context.validate_report(over_final_cap, selection)
     else:
@@ -145,9 +150,10 @@ def test_native_baseline_rejects_report_from_a_different_generator():
         gf_native.player_select_v5(json.dumps(payload).encode())
 
 
+@pytest.mark.parametrize("generator", [GROUPED, GROUPED_V7])
 @pytest.mark.parametrize("unsupported", ["checkpoint", "window", "multiple-waves", "unstaged", "fixed"])
-def test_standalone_preflight_rejects_other_producers(tmp_path, unsupported):
-    base = load_config(BASE, {"actions": {"generator": GROUPED}})
+def test_standalone_preflight_rejects_other_producers(tmp_path, unsupported, generator):
+    base = load_config(BASE, {"actions": {"generator": generator}})
     raw = comparison_config("U", tmp_path, updates=2, window=8, destination_gib=8)
     raw["operating"]["checkpoint_evaluation"] = {"enabled": False}
     campaign = campaign_config(raw, origin=ROOT, _pinned_base=base)
@@ -194,3 +200,17 @@ def test_grouped_admission_requires_the_additive_native_capability():
     with pytest.raises(ContractError, match="grouped search requires a matching native runtime wheel"):
         rust_player_entry.require_native_hpo_action_profile(grouped, without_grouped)
     rust_player_entry.require_native_hpo_action_profile(grouped, build)
+
+
+def test_v7_native_admission_refuses_a_v6_only_runtime():
+    import gf_native
+
+    build = dict(gf_native.build_info())
+    without_v7 = {key: value for key, value in build.items() if key != "card_instance_grouped_search_v7"}
+    actions = load_config(BASE).config.actions
+    rust_player_entry.require_native_hpo_action_profile(replace(actions, generator=GROUPED), without_v7)
+
+    v7 = replace(actions, generator=GROUPED_V7)
+    with pytest.raises(ContractError, match="grouped search requires a matching native runtime wheel"):
+        rust_player_entry.require_native_hpo_action_profile(v7, without_v7)
+    rust_player_entry.require_native_hpo_action_profile(v7, build)

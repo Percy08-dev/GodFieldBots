@@ -102,10 +102,15 @@ pub(crate) enum WireProfile {
 
 pub(crate) const DIVERSE_GENERATOR: &str = "public-card-instance-diverse-v5";
 pub(crate) const GROUPED_GENERATOR: &str = "public-card-instance-grouped-v6";
+pub(crate) const GROUPED_GENERATOR_V7: &str = "public-card-instance-grouped-v7";
+
+pub(crate) fn is_grouped_generator(generator: &str) -> bool {
+    matches!(generator, GROUPED_GENERATOR | GROUPED_GENERATOR_V7)
+}
 
 pub(crate) fn supports_generator(generator: &str, profile: WireProfile) -> bool {
     generator == DIVERSE_GENERATOR
-        || (generator == GROUPED_GENERATOR && profile == WireProfile::DefenseV3SharedServer)
+        || (is_grouped_generator(generator) && profile == WireProfile::DefenseV3SharedServer)
 }
 
 impl WireProfile {
@@ -2585,12 +2590,12 @@ mod full_validation_tests {
             mixed[key] = legacy[key].clone();
             assert!(header6(&mixed, &b, &c).is_err(), "{key}");
         }
-        {
+        for generator in [GROUPED_GENERATOR, GROUPED_GENERATOR_V7] {
             let mut grouped = make_header(WireProfile::DefenseV3SharedServer);
             let default_actions = grouped["actions"].clone();
-            grouped["actions"]["generator"] = json::text(GROUPED_GENERATOR);
+            grouped["actions"]["generator"] = json::text(generator);
             grouped["action_config_hash"] = json::text(&digest(&grouped["actions"], &b, &c).unwrap());
-            grouped["generator_version"] = json::text(GROUPED_GENERATOR);
+            grouped["generator_version"] = json::text(generator);
             header6(&grouped, &b, &c).unwrap();
             assert!(diagnostic_header_envelope(
                 &grouped,
@@ -2607,7 +2612,7 @@ mod full_validation_tests {
             assert!(header6(&grouped, &b, &c).is_err());
 
             let mut unsupported = storage["actions"].clone();
-            unsupported["generator"] = json::text(GROUPED_GENERATOR);
+            unsupported["generator"] = json::text(generator);
             assert!(controls::actions3(&unsupported, &b, &c).is_err());
         }
         assert_eq!(header["catalog"], storage["catalog"]);
@@ -2631,7 +2636,7 @@ mod full_validation_tests {
         let all = fixture(include_bytes!("../tests/fixtures/card_instance_journal6_rules_v2.json"), &b, &c);
         let rows = &all.root["journals"][0]["rows"];
         let original = &rows[2]["search_report"];
-        for generator in [DIVERSE_GENERATOR, GROUPED_GENERATOR] {
+        for generator in [DIVERSE_GENERATOR, GROUPED_GENERATOR, GROUPED_GENERATOR_V7] {
             let mut header = rows[0].clone();
             header["generator_version"] = json::text(generator);
             header["actions"]["generator"] = json::text(generator);
@@ -2667,7 +2672,7 @@ mod full_validation_tests {
             report["traversal_complete"] = Value::Bool(false);
             report["presentation_complete"] = Value::Bool(false);
             report["cutoff_reasons"] = json::array([json::text("search_time")]);
-            if generator == GROUPED_GENERATOR {
+            if is_grouped_generator(generator) {
                 assert_eq!(
                     validate(&report),
                     Err(Error::contract("report exceeds frozen action budgets")),

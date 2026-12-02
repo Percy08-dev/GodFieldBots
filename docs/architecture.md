@@ -1365,6 +1365,12 @@ the acting seat's existing public input. Search budgets apply to visited work
 and distinct proposals. The action configuration and Journal bind the actual
 generator while the model retains the same public input layout and rule pin.
 
+[ADR0099](adr/0099-grouped-discard-defense-equivalence.md) adds grouped v7 for
+the same Native lane. Every policy in a v7 collection uses a five-card limit
+for ordinary Discard and a single representative for adjacent interchangeable
+passive armor in Defense. The saved action configuration binds the recipe across
+collection, source audit and resume.
+
 [ADR0066](adr/0066-strength-powder-simulator-contract.md) binds the Strength
 Powder correction to a new shared Action profile and therefore a new
 `rule_signature`. Python and Rust complete an offense containing visible

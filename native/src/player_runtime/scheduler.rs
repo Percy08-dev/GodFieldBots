@@ -1,13 +1,13 @@
 //! A common actor on either Tokio W threads or deterministic fixed W runtimes.
 use super::{
-    Config, GROUPED_GENERATOR, PreparedActorInputs,
+    Config, PreparedActorInputs,
     batch::{Dispatcher, PlayerInferenceDispatcher},
     ensure, error,
     game::{
         self, GameReport, GameSpec,
         storage::{Mailbox, RecordingAccount, StorageBundle, rollout::ActorJournal},
     },
-    http,
+    http, is_grouped_generator,
     numeric::ServingRecipe,
     requests::wait_duration,
     rng::search_seed,
@@ -327,7 +327,9 @@ impl PlayerRuntime {
         )?;
         let actor_journal = self.storage.actor_rollout_active();
         let shared_catalog = !credentials.is_empty() && attach_shared_catalog(&mut games);
-        if games.iter().any(|game| game.actions["generator"] == GROUPED_GENERATOR) {
+        if let Some(generator) = games.iter().find_map(|game| {
+            game.actions["generator"].as_str().filter(|g| is_grouped_generator(g))
+        }) {
             ensure(
                 actor_journal
                     && shared_catalog
@@ -335,7 +337,7 @@ impl PlayerRuntime {
                     && self.config.parallel_window_inference
                     && games.len() <= self.config.game_concurrency
                     && games.iter().all(|game| {
-                        game.actions["generator"] == GROUPED_GENERATOR
+                        game.actions["generator"] == generator
                             && game.learner_viewer.is_some()
                     }),
                 "grouped search requires a shared Model5 actor Journal training wave",

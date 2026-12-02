@@ -3791,6 +3791,10 @@ fn build_info() -> Vec<(&'static str, &'static str)> {
             "card_instance_grouped_search",
             structured_journal::card_instance::GROUPED_GENERATOR,
         ),
+        (
+            "card_instance_grouped_search_v7",
+            structured_journal::card_instance::GROUPED_GENERATOR_V7,
+        ),
         ("card_instance_guardian_acted", "card-or-guardian-v1"),
         ("card_instance_concealed_draw", "raw-preserved;feature-omitted-v1"),
         ("card_instance_moon_dream", player_runtime::MOON_DREAM_PROFILE),

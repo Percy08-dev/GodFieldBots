@@ -27,9 +27,9 @@ from gf_cli.config import (
     load_config,
 )
 from gf_common.card_instance import (
-    GROUPED_GENERATOR_VERSION,
     ActionConfigV3,
     is_corrected_contract,
+    is_grouped_generator,
     is_shared_contract,
 )
 from gf_common.domain import ContractError, Json, canonical, clone, closed, digest, integer
@@ -311,7 +311,7 @@ class HPOExperimentConfig(GroupPackExperimentConfig):
 
 
 def require_grouped_standalone_profile(config: HPOExperimentConfig) -> None:
-    if not isinstance(config.actions, ActionConfigV3) or config.actions.generator != GROUPED_GENERATOR_VERSION:
+    if not isinstance(config.actions, ActionConfigV3) or not is_grouped_generator(config.actions.generator):
         return
     spec = config.hpo_spec
     shared_capacity = getattr(config.server, "shared_max_active_games", 0)
