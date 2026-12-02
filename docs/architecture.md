@@ -136,6 +136,11 @@ OS writeback. The publisher commits the existing SQLite catalog transaction
 and binds Source ownership to the installed files before projection. Same-boot
 resume requires the intact collection artifacts associated with committed updates.
 
+[ADR0103](adr/0103-opt-in-native-resource-diagnostics.md) enables native
+resource accounting and CUDA sample files only in the explicit host
+performance diagnostics mode. Authoritative retirement and checkpoint
+records use the existing lifecycle.
+
 [ADR0064](adr/0064-hpo-storage-and-compression.md) adds TOML-selected HPO
 destinations and checks live mount and write readiness before opening
 storage. Managed servers keep pair-scoped HTTP capture on tmpfs. After server

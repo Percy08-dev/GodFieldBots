@@ -142,7 +142,9 @@ assert 'torch' not in sys.modules
 
 
 @pytest.mark.parametrize('kinds', [('saved',), ('restored',), ('saved', 'restored')])
-def test_r1_collect_accounting_counts_only_dedicated_saved_charges_and_keeps_shared_restored_funding(tmp_path, kinds):
+def test_r1_collect_accounting_counts_only_dedicated_saved_charges_and_keeps_shared_restored_funding(
+    tmp_path, kinds, monkeypatch,
+):
     """Inert exact-type representations used ONLY by diagnostic projection.
 
     No issuer/require/save/restore/qualification method is called on them.
@@ -151,10 +153,12 @@ def test_r1_collect_accounting_counts_only_dedicated_saved_charges_and_keeps_sha
     import time
     from types import SimpleNamespace
 
+    from gf_simulator_client import performance_diagnostics
     from gf_training.group_pack_pool import PackedArtifactPool
     from gf_training.rust_player_learning import RustGameOperations
     from gf_training.rust_player_registry import RustSavedPolicy
     from gf_training.rust_player_restore import RustRestoredPolicy
+    monkeypatch.setattr(performance_diagnostics, 'host_diagnostics', lambda: object())
     pool = PackedArtifactPool(max_owned_bytes=128 * 1024**2, deadline=time.monotonic() + 30)
     dedicated, shared = [], []
     policies = {}
@@ -180,6 +184,7 @@ def test_r1_collect_accounting_counts_only_dedicated_saved_charges_and_keeps_sha
     ops = RustGameOperations.__new__(RustGameOperations)
     ops.registry, ops.collector, ops.pool = registry, Collector(), pool
     ops._ownership = SimpleNamespace(directory=tmp_path)
+    ops._progress = None
     ops.writer = SimpleNamespace(write=lambda path, value, **kwargs: written.append(value))
     plan = SimpleNamespace(linkage={'batch_id': 'batch'}, execution_deadline=pool.deadline)
     used_before = pool.budget.used

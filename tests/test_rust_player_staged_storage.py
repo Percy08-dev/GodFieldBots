@@ -7,7 +7,9 @@ import errno
 import json
 import os
 import sqlite3
+import sys
 import time
+from collections.abc import Iterator
 from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
@@ -425,7 +427,108 @@ def test_removed_tmpfs_is_refused_before_writer_or_simulator(tmp_path: Path) -> 
     assert list(tmp_path.iterdir()) == []
 
 
-def test_hpo_accounting_failure_retires_unclaimed_durable_collection(tmp_path: Path, sealed) -> None:
+@pytest.fixture
+def resource_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
+) -> Iterator[bool]:
+    from gf_simulator_client.performance_diagnostics import (
+        DIRECTORY_ENV,
+        OBSERVATION_ENV,
+        PROFILE_ENV,
+        host_diagnostics,
+    )
+
+    for key in (DIRECTORY_ENV, OBSERVATION_ENV, PROFILE_ENV):
+        monkeypatch.delenv(key, raising=False)
+    if request.param:
+        directory = tmp_path / "diagnostics"
+        directory.mkdir()
+        monkeypatch.setenv(DIRECTORY_ENV, str(directory))
+        monkeypatch.setenv(OBSERVATION_ENV, "resource-diagnostics-test")
+    host_diagnostics.cache_clear()
+    owner = host_diagnostics()
+    assert (owner is not None) == request.param
+    try:
+        yield request.param
+    finally:
+        if owner is not None:
+            owner.close()
+        host_diagnostics.cache_clear()
+
+
+@pytest.mark.parametrize("resource_diagnostics", [False, True], indirect=True)
+def test_hpo_resource_diagnostics_require_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resource_diagnostics: bool,
+) -> None:
+    from gf_training.rust_player_learning import RustHpoOperations
+
+    ops = object.__new__(RustHpoOperations)
+    ops._ownership = SimpleNamespace(directory=tmp_path)
+    ops._progress = None
+    ops._gpu_samples = []
+    ops.deadlines = lambda: {"term_bits": 2.0}
+    plan = SimpleNamespace(linkage={"batch_id": "batch-000000"}, execution_deadline=1.0)
+    collection = SimpleNamespace(writer=SimpleNamespace(_workspace_lease=None))
+    writes = []
+
+    async def collect(request, registry):
+        assert (request, registry) == (plan, ops.registry)
+        return collection
+
+    def record(path, value, **options):
+        assert resource_diagnostics
+        writes.append((path, json.loads(canonical(value)), options))
+
+    def require_debug():
+        assert resource_diagnostics, "CUDA resource sampling is disabled"
+
+    def unexpected_sync(_fd):
+        pytest.fail("unexpected diagnostic synchronization")
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(
+        memory_allocated=lambda device: 12 + device, memory_reserved=lambda device: 32 + device,
+    )))
+    ops.admission = SimpleNamespace(require=require_debug, observation={"invocation_id": "invocation"})
+    ops.collector = SimpleNamespace(collect=collect, _inventory=None, _source_control_charge=None)
+    ops.registry = SimpleNamespace(service=SimpleNamespace(process_cuda_peaks=lambda: (16, 40)),
+                                   policies={0: SimpleNamespace(_inference_backings=1, inference=SimpleNamespace(size=7))})
+    ops.pool = (SimpleNamespace(_base_charge=3, budget=SimpleNamespace(limit=100, used=10, peak=20))
+                if resource_diagnostics else None)
+    ops.writer = SimpleNamespace(write=record)
+    monkeypatch.setattr(os, "fsync", unexpected_sync)
+    assert asyncio.run(ops.collect(plan, ops.registry)) is collection
+    ops.sample_cuda("update-saved")
+
+    retirement = tmp_path / "retirement"
+    if not resource_diagnostics:
+        assert not retirement.exists()
+        assert not writes and not ops._gpu_samples
+        return
+
+    cuda_path = retirement / "cuda-invocation.json"
+    assert [path for path, _, _ in writes] == [retirement / "accounting-batch-000000.json", cuda_path, cuda_path]
+    assert writes[0][1] == {
+        "schema_version": 1, "kind": "rust-player-source-accounting-v1", "phase": "sealed-before-source",
+        "source_limit": 100, "source_used": 10, "source_peak": 20, "writer_holder_absent": True,
+        "inventory_holder_absent": True, "static_context_absent": True, "pool_base": 3,
+        "inference_bank_data_bytes": 7, "saved_metadata_bytes": 0,
+    }
+    assert writes[0][2] == {"deadline": 1.0, "immutable": True}
+    assert writes[1][1]["kind"] == writes[2][1]["kind"] == "rust-player-process-cuda-metrics-v1"
+    sample = {
+        "allocated_bytes": 12, "reserved_bytes": 32, "process_peak_allocated_bytes": 16,
+        "process_peak_reserved_bytes": 40, "captured_policy_backings": {"0": 1},
+    }
+    first = sample | {"phase": "collection-settled"}
+    assert writes[1][1]["samples"] == [first]
+    assert writes[2][1]["samples"] == [first, sample | {"phase": "update-saved"}]
+    assert writes[1][2] == writes[2][2] == {"deadline": 2.0}
+
+
+@pytest.mark.parametrize("resource_diagnostics", [True], indirect=True)
+def test_hpo_accounting_failure_retires_unclaimed_durable_collection(
+    tmp_path: Path, sealed, resource_diagnostics: bool,
+) -> None:
     from gf_training.rust_player_collection import _ISSUER, RustCollectedBatch
     from gf_training.rust_player_learning import RustHpoOperations
 

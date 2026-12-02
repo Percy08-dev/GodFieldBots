@@ -724,11 +724,17 @@ class RustGameOperations:
         self.finalized_collection = collection
 
     async def collect(self, plan: Any, registry: Any) -> Any:
-        from gf_training.rust_player_registry import RustSavedPolicy
+        from gf_simulator_client.performance_diagnostics import host_diagnostics
+
         if registry is not self.registry:
             raise ContractError('actual current native collection registry required')
         options = {} if self._progress is None else {'progress': self._progress}
         collection = await self.collector.collect(plan, registry, **options)
+        if host_diagnostics() is None:
+            return collection
+
+        from gf_training.rust_player_registry import RustSavedPolicy
+
         directory = self._ownership.directory / 'retirement'
         directory.mkdir(exist_ok=True)
         accounting = {'schema_version': 1, 'kind': 'rust-player-source-accounting-v1',
@@ -1351,7 +1357,13 @@ class RustHpoOperations(RustGameOperations):
         self._gpu_samples: list[Json] = []
 
     def sample_cuda(self, phase: str) -> None:
+        from gf_simulator_client.performance_diagnostics import host_diagnostics
+
+        if host_diagnostics() is None:
+            return
+
         import torch
+
         self.admission.require()
         with serialized_torch():
             peak_allocated, peak_reserved = self.registry.service.process_cuda_peaks()

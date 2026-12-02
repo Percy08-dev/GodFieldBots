@@ -1,5 +1,8 @@
 # 0102 OS writeback for staged collection publication
 
+[ADR0103](0103-opt-in-native-resource-diagnostics.md) makes the resource
+diagnostic writes described here opt-in.
+
 ## Context
 
 Native PPO and HPO6 stage collection work on tmpfs and copy the sealed SQLite
