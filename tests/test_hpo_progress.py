@@ -10,6 +10,74 @@ import pytest
 from gf_cli.hpo_storage import CampaignStore
 
 
+def test_native_campaign_progress_crosses_host_boundary_and_remains_optional(tmp_path):
+    from types import SimpleNamespace
+
+    from gf_cli.hpo_progress import campaign_publisher, read_progress, render
+
+    stream = io.StringIO()
+    path = tmp_path / 'campaign'
+    with CampaignStore(path, mode='fresh', max_owned_bytes=8 * 1024**2) as store:
+        publish = campaign_publisher(store, mode='off', stream=stream)
+        publish({'run_id': 'r1', 'phase': 'collect', 'target_updates': 2, 'committed_updates': 0,
+                 'committed_used': 0, 'batch_games_ended': 2, 'batch_games_planned': 8})
+        assert 'batch ended=2/8' in render(read_progress(path))
+        publish({'phase': 'save', 'committed_updates': 1, 'committed_used': 10,
+                 'latest_metrics': {'total_loss': 1.}})
+
+    with CampaignStore(path, mode='resume', max_owned_bytes=8 * 1024**2) as store:
+        publish = campaign_publisher(store, mode='off', stream=stream)
+        publish({'run_id': 'r1', 'phase': 'evaluate', 'target_updates': 2, 'committed_updates': 1,
+                 'committed_used': 10, 'evaluation_generation': 1, 'evaluation_kind': 'checkpoint',
+                 'evaluation_games_archived': 2, 'evaluation_games_planned': 4})
+        progress = read_progress(path)
+        assert progress['snapshot']['latest_metrics'] == {'total_loss': 1.}
+        assert 'checkpoint G1 archived=2/4' in render(progress)
+        assert 'updates=1/2' in render(progress)
+        assert 'batch ended=' not in render(progress)
+
+        store._control = SimpleNamespace(_terminal=True, _require_campaign_borrower=lambda *args: None)
+        with pytest.raises(ValueError, match='terminal'):
+            store.put('late.json', {})
+        publish({'phase': 'cleanup', 'status': 'complete', 'run_status': 'incomplete'})
+        final = read_progress(path)
+        assert final['snapshot']['status'] == 'complete'
+        assert final['snapshot']['run_status'] == 'incomplete'
+        assert 'run=incomplete' in render(final)
+    publish({'phase': 'cleanup', 'status': 'failed'})
+    assert read_progress(path)['snapshot'] == final['snapshot']
+    assert stream.getvalue() == ''
+
+
+def test_native_campaign_progress_reports_stale_as_last_observation(tmp_path, monkeypatch):
+    from gf_cli.hpo_progress import campaign_publisher, read_progress, render
+
+    with CampaignStore(tmp_path/'campaign', mode='fresh', max_owned_bytes=8 * 1024**2) as store:
+        publish = campaign_publisher(store, mode='off', stream=io.StringIO())
+        publish({'run_id': 'r1', 'phase': 'update', 'status': 'running'})
+        current = read_progress(store.directory)['snapshot']['updated_unix']
+        stale = read_progress(store.directory, now=current+8.)
+        assert stale['availability'] == 'stale'
+        assert 'last observed 8.0s ago' in render(stale)
+        assert stale['snapshot']['phase'] == 'update'
+        monkeypatch.setattr('gf_cli.hpo_progress.os.replace', lambda *_: (_ for _ in ()).throw(OSError()))
+        publish({'phase': 'cleanup', 'status': 'complete'})
+        assert read_progress(store.directory)['snapshot']['phase'] == 'update'
+        assert store.records() == ()
+
+
+def test_native_campaign_plain_mode_renders_an_evaluation(tmp_path):
+    from gf_cli.hpo_progress import campaign_publisher
+
+    stream = io.StringIO()
+    with CampaignStore(tmp_path/'campaign', mode='fresh', max_owned_bytes=8 * 1024**2) as store:
+        publish = campaign_publisher(store, mode='plain', stream=stream)
+        publish({'phase': 'evaluate', 'model': 'mlp', 'seed': 17, 'evaluation_generation': 0,
+                 'evaluation_kind': 'checkpoint', 'evaluation_games_archived': 0,
+                 'evaluation_games_planned': 4})
+    assert 'checkpoint G0 archived=0/4' in stream.getvalue()
+
+
 def test_live_watch_is_optional_free_read_only_even_with_lock(tmp_path):
     from gf_cli.hpo_progress import ProgressOwner
     with CampaignStore(tmp_path/'campaign', mode='fresh', max_owned_bytes=8*1024**2) as store:

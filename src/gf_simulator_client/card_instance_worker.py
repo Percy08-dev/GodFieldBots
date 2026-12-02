@@ -342,7 +342,8 @@ class CardInstanceParticipantWorker(StructuredParticipantWorker):
             )
             selected = parse_selection(received["selection"])
             if (
-                generated.report.config_hash != digest(asdict(self.actions))
+                generated.report.generator_version != self.actions.generator
+                or generated.report.config_hash != digest(asdict(self.actions))
                 or generated.report.numeric_costs_hash != digest(asdict(self.costs))
                 or generated.report.rng_before != self._search_state
                 or generated.report.attempts > self.actions.max_expansions

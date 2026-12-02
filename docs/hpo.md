@@ -289,8 +289,19 @@ schema 6では1学習seedの途中停止と再開を同じ監督セッション�
 キャンペーンを別プロセスで再開する場合は、完了済みの学習seedが単位です。
 実行が外部から中断されたseedの途中評価は、その実行の診断記録として参照できます。
 
-各パネルで同じ `evaluation_game_seeds` を使い、固定のheuristic相手に席を入れ替えて
-各seedで2試合を行います。100 seedsなら1パネル200試合です。
+各パネルで同じ `evaluation_game_seeds` を使い、各seedで同じ対戦相手と席を交換して2試合を行います。
+100シードなら1パネル200試合です。Native HPO6 では、`[operating.checkpoint_evaluation]` に次のように指定できます。
+
+```toml
+opponent = { heuristic = 0.75, heuristic_refresh = 0.25 }
+```
+
+各割合は0から1で、合計は1です。この例では100シードを75組と25組に配分し、150試合と50試合を行います。
+整数の組数に割り切れない場合は、端数の大きい相手から残りの組を配分します。端数が同じ場合は識別子の順です。
+省略時は全組で `heuristic` を使います。`heuristic_refresh` は version 1、攻撃閾値12です。
+評価シードごとの相手は途中評価と最終D評価で共通とし、割合と割り当てを評価記録に残します。
+[設計](adr/0107-hpo-weighted-evaluation-opponents.md)
+
 `final_test_game_seeds` は最終比較用の予約で、定期評価・最良Checkpointの選択・
 Optunaの目的値には使いません。
 
@@ -381,6 +392,21 @@ device全体ピークは別に扱います。進捗保存・表示の失敗は�
 
 現在の実装受入範囲と実機検証の状態は
 [常駐worker検証記録](verification/hpo-resident-workers.md)を参照してください。
+
+### 定期評価付き Native HPO6 キャンペーンの進捗
+
+`hpo watch` の `--path` にはプリセットの `storage.campaign_dir` を指定します。Model5 W8・グループ探索 v7 の例です。
+
+```sh
+configs/uv/model5-v7/.venv/bin/gf-bots hpo watch \
+  --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7/parents/campaign
+```
+
+学習中は更新数と対象バッチの終了試合数、評価中は対象の更新番号と保存済み試合数を確認できます。
+評価中も学習の確定更新数が表示されます。キャンペーンの終了と、更新上限などによる個別runの打ち切りは
+別々に表示します。同期PPO更新のような処理中は、最後の観測からの経過時間と処理フェーズが表示の手がかりになります。
+`hpo run --progress off` でも、この監視用スナップショットは保存されます。
+[設計と検証](adr/0109-native-hpo-campaign-progress.md)
 
 ### 単独 HPO6 ランの進捗
 
@@ -585,6 +611,25 @@ Native HPO6の新規runでは、同じGameplay V3契約の
 共有収集はseedペアごとの論理scheduleとSourceを維持し、学習とは別の評価は既存のペア管理を使います。
 再開時は親runが記録した元のプリセットと実行版を使用してください。
 [設計と互換性](design/single-shared-testserver.md)
+
+[Model5 W8・グループ探索 v7 のプリセット](../configs/hpo/model5-w8-grouped-v7.toml) は、
+`gf-bots hpo run` で更新0・1・10・50・100・200・350・500・750・1,000を定期評価します。
+各点で同じ100シードを使い、設定した割合で相手を割り当て、席を交換して200試合を行います。
+
+性能診断用の変数を設定していないシェルでは、リポジトリ直下から次のコマンドで起動できます。
+
+```sh
+uv sync --locked --project configs/uv/model5-v7
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  configs/uv/model5-v7/.venv/bin/gf-bots hpo run \
+  --config configs/hpo/model5-w8-grouped-v7.toml \
+  --mode fresh --progress plain
+```
+
+プリセット冒頭の4つの `env -u` は、以前の計測で `export` した `GF_BOTS_PERFORMANCE_*` の値を
+その実行だけ解除するときに使います。4つとも未設定なら省略できます。
+`--progress plain` による進捗の端末表示は、この性能診断の設定とは独立しています。
+[設計](adr/0105-grouped-v7-checkpoint-evaluation.md)
 
 環境の追加依存を整えた後、同じ環境の`gf-bots`を使います。
 `python -m gf_cli hpo`も同じ入口です。

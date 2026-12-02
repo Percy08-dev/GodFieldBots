@@ -293,6 +293,50 @@ def test_scheduler_closed_seed_audit_then_finished_eval_loop_before_next_trainin
             assert events == ['full-audit-boundary', 'evaluation-boundary', 'next-training-boundary']
 
 
+@pytest.mark.parametrize('telemetry_fails', [False, True])
+def test_checkpoint_evaluation_reports_archived_counts_without_affecting_outcome(tmp_path, monkeypatch, telemetry_fails):
+    import time
+    from types import SimpleNamespace
+
+    from gf_cli import hpo, hpo_evaluation, rust_player_campaign
+    from gf_common.rust_player import deadline_bits
+
+    deadline = time.monotonic() + 60
+    control = SimpleNamespace(operation={'deadlines': {'admission_bits': deadline_bits(deadline)}})
+    store = SimpleNamespace(directory=tmp_path)
+    config = SimpleNamespace(model_id='mlp', operating=SimpleNamespace(max_updates=1000),
+        decision_budget=20000, evaluation_game_seeds=('first', 'second'))
+    study = SimpleNamespace(loaded=SimpleNamespace(config=config), manifest={})
+    proposal = SimpleNamespace(number=0)
+    result = SimpleNamespace(completion={'committed_update': 1, 'state': 'paused'},
+        _validated_state={'updates': 1, 'used_decisions': 200, 'collected_decisions': 202})
+    awaiting = {'learning_seed': 17, 'run_id': 'r1', 'run_path': str(tmp_path/'run')}
+    observed = []
+
+    def publish(facts):
+        observed.append(facts)
+        if telemetry_fails:
+            raise OSError('broken observer')
+
+    async def evaluate(*args, progress, **kwargs):
+        assert kwargs['generation'] == 1 and kwargs['rust_invocation'] is result
+        assert observed[-1]['committed_updates'] == 1
+        progress({'game_lifecycle': {'diagnostic': 'per-game'}})
+        progress({'transient_games': 2, 'transient_total_game_actions': 100})
+
+    monkeypatch.setattr(hpo_evaluation, 'evaluate_checkpoint', evaluate)
+    monkeypatch.setattr(hpo, '_record_checkpoint_evaluation_error',
+        lambda *a, **k: pytest.fail('telemetry failure entered evaluation failure handler'))
+    rust_player_campaign._evaluate_closed_checkpoint(control, store, study, proposal, result, awaiting,
+        hard_finish=deadline, progress=publish)
+    assert len(observed) == 2
+    start, archived = observed
+    assert start['evaluation_kind'] == 'checkpoint' and start['evaluation_generation'] == 1
+    assert start['evaluation_games_archived'] == 0 and start['evaluation_games_planned'] == 4
+    assert start['committed_used'] == 200 and start['target_updates'] == 1000
+    assert archived == {'evaluation_games_archived': 2, 'transient_total_game_actions': 100}
+
+
 def test_audit_deadline_never_renews_original_hard_finish(tmp_path, monkeypatch):
     from gf_cli import rust_player_campaign as module
     from tests.test_rust_player_native_planning import loaded_campaign

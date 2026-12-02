@@ -7,7 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from gf_common.domain import ContractError, Json, canonical, digest, integer
+from gf_common.domain import ContractError, Json, RuntimePolicyBinding, canonical, digest, integer
+from gf_common.hpo_checkpoint_evaluation import (
+    checkpoint_evaluation_opponent,
+    scheduled_evaluation_opponent_bindings,
+)
 from gf_common.rust_player import hex_identity
 from gf_training.rust_player_evaluation import (
     _COMPLETED_AUDIT_ISSUER,
@@ -332,14 +336,23 @@ def _project_fresh_config(loaded: Any, settings: Any, training: Json, *, output:
 
 
 def _fresh_evaluation_plan(loaded: Any, campaign: Json, parent: Json, binding: Any, projected: Any, *,
-                           output: Path, evaluation_id: str, ticket: str, started: float) -> Any:
+                           output: Path, evaluation_id: str, ticket: str, started: float,
+                           opponents: dict[str, RuntimePolicyBinding] | None = None) -> Any:
     from gf_cli.hpo_evaluation import HpoEvaluationPlan
-    from gf_common.card_instance_collection import hpo_evaluation_groups
-    from gf_common.domain import RuntimePolicyBinding, clone
+    from gf_common.card_instance_collection import (
+        hpo_evaluation_baseline_fields,
+        hpo_evaluation_groups,
+    )
+    from gf_common.domain import clone
     from gf_common.schedule import serialize_schedule
-    bindings = {parent['policy_label']: binding, 'heuristic-card-instance-v2': RuntimePolicyBinding('heuristic')}
+    actions = loaded.base.config.actions
+    opponent = checkpoint_evaluation_opponent(loaded.config.checkpoint_evaluation)
+    if opponents is None:
+        opponents = scheduled_evaluation_opponent_bindings(actions, opponent, len(loaded.config.evaluation_game_seeds))
+    bindings = {parent['policy_label']: binding, **opponents}
     checkpoint = 'checkpoint_receipt_sha256' in parent
-    link = {'schema_version': 2 if checkpoint else 1, 'kind': 'hpo-evaluation-linkage', 'campaign_id': campaign['campaign_id'],
+    link = {**hpo_evaluation_baseline_fields(actions, opponent, checkpoint=checkpoint),
+        'kind': 'hpo-evaluation-linkage', 'campaign_id': campaign['campaign_id'],
         'evaluation_id': evaluation_id, 'gpu_ticket': ticket, 'purpose': 'checkpoint' if checkpoint else 'objective',
         'conditions_sha256': campaign['conditions_sha256'], 'left_parent': parent, 'right_parent': None,
         'game_seeds': list(loaded.config.evaluation_game_seeds), 'learner_seats': {}, 'schedule_digest': '0' * 64,
@@ -494,12 +507,13 @@ class _RustEvaluationAttempt:
         self.metadata_charge = self.parent_budget.reserve(
             32 * len(canonical(projected.effective).encode()) + 131072)
 
-    def reserve_binding_metadata(self, binding: Any) -> None:
-        from gf_common.domain import RuntimePolicyBinding
+    def reserve_binding_metadata(self, binding: Any, *opponents: RuntimePolicyBinding) -> None:
         # Increment the SAME account with only the newly known binding portion.
         # Phase coupons cannot grow; a separate reserve(delta) is nonwaiting.
+        if not opponents:
+            opponents = (RuntimePolicyBinding('heuristic'),)
         self.binding_charge = self.parent_budget.reserve(32 * sum(
-            len(canonical(asdict(value)).encode()) for value in (binding, RuntimePolicyBinding('heuristic'))))
+            len(canonical(asdict(value)).encode()) for value in (binding, *opponents)))
 
     def retire_inputs(self, error: BaseException) -> Any:
         from gf_cli.hpo_evaluation import _confirmed_evaluation_cleanup
@@ -621,13 +635,18 @@ def _closed_rust_checkpoint(store: CampaignStore, loaded: LoadedHPOConfig, campa
 
 def _expected_fresh_linkage(loaded: LoadedHPOConfig, facts: tuple[Any, ...], *, checkpoint: bool = False) -> Json:
     """Only bounded scalar identities survive the retired plan/config graphs."""
-    from gf_common.card_instance_collection import hpo_evaluation_groups
+    from gf_common.card_instance_collection import (
+        hpo_evaluation_baseline_fields,
+        hpo_evaluation_groups,
+    )
     from gf_common.domain import clone
     from gf_common.schedule import serialize_schedule
     (campaign_id, evaluation_id, ticket, conditions_sha, parent_fields, registry_sha, schedule_sha) = facts
     names = ('run_id', 'run_path', 'training_seed', 'generation', 'generation_sha256',
         'inference_sha256', 'checkpoint_receipt_sha256' if checkpoint else 'source_receipt_sha256', 'policy_label')
-    link = {'schema_version': 2 if checkpoint else 1, 'kind': 'hpo-evaluation-linkage', 'campaign_id': campaign_id,
+    opponent = checkpoint_evaluation_opponent(loaded.config.checkpoint_evaluation)
+    link = {**hpo_evaluation_baseline_fields(loaded.base.config.actions, opponent, checkpoint=checkpoint),
+        'kind': 'hpo-evaluation-linkage', 'campaign_id': campaign_id,
         'evaluation_id': evaluation_id, 'gpu_ticket': ticket, 'purpose': 'checkpoint' if checkpoint else 'objective',
         'conditions_sha256': conditions_sha, 'left_parent': dict(zip(names, parent_fields, strict=True)),
         'right_parent': None, 'game_seeds': list(loaded.config.evaluation_game_seeds),
@@ -652,7 +671,10 @@ async def _run_rust_evaluation(scope: _RustEvaluationAttempt, store: Any, loaded
         _HpoEvaluationCleanupObservation,
     )
     from gf_common.artifacts import ArtifactPhaseAdmission
-    from gf_common.card_instance_collection import checked_hpo_evaluation_parent
+    from gf_common.card_instance_collection import (
+        checked_hpo_evaluation_parent,
+        hpo_evaluation_baseline_fields,
+    )
     from gf_common.hpo_progress import observe
     from gf_training.group_pack_pool import PackedArtifactPool
     from gf_training.hpo_gpu_lease import JobContext, admit_gpu_job
@@ -677,6 +699,11 @@ async def _run_rust_evaluation(scope: _RustEvaluationAttempt, store: Any, loaded
             started, evaluation_id = checkpoint.started, checkpoint.evaluation_id
             projected = checkpoint.take_projected()
             intent_fields = _checkpoint_intent_fields(checkpoint)
+        opponent = checkpoint_evaluation_opponent(loaded.config.checkpoint_evaluation)
+        actions = loaded.base.config.actions
+        if isinstance(opponent, dict):
+            baselines = hpo_evaluation_baseline_fields(actions, opponent, checkpoint=checkpoint is not None)
+            intent_fields['evaluation_opponents'] = baselines['baseline_opponents']
         run, config_sha = projected.config.run, projected.sha256
         _check_live_evaluation_storage(output, projected)
         if time.monotonic() >= soft_finish:
@@ -723,9 +750,10 @@ async def _run_rust_evaluation(scope: _RustEvaluationAttempt, store: Any, loaded
                 ('run_id', 'run_path', 'training_seed', 'generation', 'generation_sha256', 'inference_sha256', 'source_receipt_sha256')},
                 'policy_label': label})
             del state, metadata
-        scope.reserve_binding_metadata(binding)
+        opponents = scheduled_evaluation_opponent_bindings(actions, opponent, len(loaded.config.evaluation_game_seeds))
+        scope.reserve_binding_metadata(binding, *opponents.values())
         plan = _fresh_evaluation_plan(loaded, campaign, parent, binding, projected,
-            output=output, evaluation_id=evaluation_id, ticket=scope.job.ticket, started=started)
+            output=output, evaluation_id=evaluation_id, ticket=scope.job.ticket, started=started, opponents=opponents)
         if checkpoint is not None:
             scope.data = RustEvaluationData.from_checkpoint(scope.checkpoint_invocation, binding, label,
                 checkpoint_sha256=checkpoint.receipt_sha256, checkpoint=checkpoint.facts,
@@ -843,6 +871,7 @@ async def evaluate_rust_seed(store: CampaignStore, loaded: LoadedHPOConfig, camp
         intent, _ = store.get(folder + '/evaluation.intent.json')
         if (manifest['config_hash'] != config_sha or intent['config_sha256'] != config_sha
                 or intent['training_receipt_sha256'] != training_sha
+                or intent.get('evaluation_opponents') != link.get('baseline_opponents')
                 or intent['evaluation_id'] != link['evaluation_id'] or intent['directory'] != directory_text):
             raise ContractError('saved evaluation differs from original intent/config/training bytes')
         termination = scope.job.require_confirmed_termination(scope.termination)

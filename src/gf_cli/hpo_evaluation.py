@@ -23,6 +23,8 @@ from gf_common.card_instance_collection import (
     checked_linkage,
     hpo_evaluation_groups,
     hpo_evaluation_role,
+    require_hpo_evaluation_opponent,
+    require_original_weighted_evaluation_panel,
 )
 from gf_common.domain import (
     ContractError,
@@ -35,6 +37,10 @@ from gf_common.domain import (
     clone,
     digest,
     integer,
+)
+from gf_common.hpo_checkpoint_evaluation import (
+    checkpoint_evaluation_opponent,
+    scheduled_evaluation_opponent_bindings,
 )
 from gf_common.hpo_progress import observe
 from gf_common.schedule import serialize_schedule
@@ -144,6 +150,9 @@ class HpoEvaluationPlan:
                 or type(loaded.config.actions) is not ActionConfigV3 or loaded.config.run.split != 'validation'):
             raise ContractError('actual packed corrected validation configuration required')
         config = loaded.config
+        spec = getattr(config, 'hpo_spec', {})
+        checkpoint = spec.get('operating', {}).get('checkpoint_evaluation', {})
+        require_hpo_evaluation_opponent(self.linkage, config.actions, checkpoint.get('opponent', 'heuristic'))
         start = self.started_monotonic
         if (self.wall_deadline > start + config.run.wall_seconds
                 or self.admission_deadline > start + config.run.admission_seconds
@@ -474,7 +483,6 @@ def _parent_conditions(inspection: ParentInspection, campaign: Json) -> None:
 def prospective_evaluation_admission(loaded: LoadedHPOConfig,settings: Any=None) -> Json:
     """Full-campaign guard only; direct bounded training does not create evaluation."""
     from gf_common.card_instance_rules import card_instance_rules
-    from gf_common.domain import RuntimePolicyBinding
     from gf_common.hpo_checkpoint_evaluation import checkpoint_evaluation_concurrency
     from gf_models.structured_binding import input_binding_game_v3
     from gf_models.structured_runtime import admit_hpo_game_workers
@@ -488,9 +496,14 @@ def prospective_evaluation_admission(loaded: LoadedHPOConfig,settings: Any=None)
         'action_config_hash':digest(asdict(actions)),**input_binding_game_v3(actions.action_contract,card_instance_rules())}
     op=config.operating
     width = checkpoint_evaluation_concurrency(config.checkpoint_evaluation, op.game_concurrency)
-    result=admit_hpo_game_workers(actions,(RuntimePolicyBinding(model.model_id,options),RuntimePolicyBinding('heuristic')),
-        rules=card_instance_rules(),game_concurrency=width,global_cuda_bytes=op.managed_cuda_bytes,
-        max_workers=op.max_participant_workers)
+    opponents = scheduled_evaluation_opponent_bindings(actions,
+        checkpoint_evaluation_opponent(config.checkpoint_evaluation), len(config.evaluation_game_seeds))
+    learner = RuntimePolicyBinding(model.model_id, options)
+    rules = card_instance_rules()
+    result = max((admit_hpo_game_workers(actions, (learner, opponent), rules=rules,
+        game_concurrency=width, global_cuda_bytes=op.managed_cuda_bytes,
+        max_workers=op.max_participant_workers) for opponent in opponents.values()),
+        key=lambda admission: admission['peak_cuda_bytes'])
     runtime = None if config.schema_version == 6 else evaluation_runtime(config)
     return result|{'evaluation_runtime':runtime,'scope':'planned fresh final-policy vs baseline; no evaluation authority'}
 
@@ -603,6 +616,9 @@ def verify_saved_evaluation(directory: Path, loaded: LoadedHPOConfig, linkage: J
     from gf_training.group_pack_game_source import PackedSourceOwner
     from gf_training.structured_source import _inspect_component_collection
 
+    require_hpo_evaluation_opponent(linkage, loaded.base.config.actions,
+        checkpoint_evaluation_opponent(loaded.config.checkpoint_evaluation))
+    require_original_weighted_evaluation_panel(linkage, loaded.config.evaluation_game_seeds)
     settings = preparation_config(asdict(loaded.base.config.preprocessing))
     root = Path(loaded.config.storage.originals_root or (
         loaded.base.config.storage.db_root if isinstance(loaded.base.config, GroupPackExperimentConfig) else '/mnt/d/godfield'))
@@ -901,6 +917,7 @@ def _verify_seed_evaluation_data(store: object, loaded: LoadedHPOConfig, campaig
     expected_request, _ = store.get(folder + '/evaluation.intent.json')
     if (proof['manifest_sha256'] != evaluation['manifest_sha256'] or proof['source_set_sha256'] != evaluation['originals_digest']
             or manifest['config_hash'] != evaluation['config_sha256']
+            or expected_request.get('evaluation_opponents') != link.get('baseline_opponents')
             or expected_request.get('config_sha256') != evaluation['config_sha256']):
         raise ContractError('seed evaluation original bytes differ from closed receipt')
     reference = {'run_id': training['run_id'], 'token': link['gpu_ticket'], 'generation': training['generation'],
@@ -1338,6 +1355,7 @@ def _checkpoint_panel_receipt(store: Any, request: _CheckpointRequest, manifest:
     intent, intent_sha = store.get(request.folder + '/evaluation.intent.json')
     if (manifest['config_hash'] != request.config_sha256 or intent['config_sha256'] != request.config_sha256
             or intent['directory'] != directory or intent['checkpoint_receipt_sha256'] != request.receipt_sha256
+            or intent.get('evaluation_opponents') != link.get('baseline_opponents')
             or request.evaluation_id != link['evaluation_id'] or request.parent != link['left_parent']):
         raise ContractError('saved checkpoint panel differs from its original intent/config/checkpoint')
     if time.monotonic() >= request.wall_deadline:
@@ -1367,6 +1385,9 @@ def _read_checkpoint_panel(loaded: LoadedHPOConfig, receipt: Json, *, deadline: 
     from gf_training.group_pack_game_source import PackedSourceOwner
 
     link = receipt['linkage']
+    require_hpo_evaluation_opponent(link, loaded.base.config.actions,
+        checkpoint_evaluation_opponent(loaded.config.checkpoint_evaluation))
+    require_original_weighted_evaluation_panel(link, loaded.config.evaluation_game_seeds)
     directory = Path(receipt['directory'])
     root = Path(loaded.config.storage.originals_root or (
         loaded.base.config.storage.db_root if isinstance(loaded.base.config, GroupPackExperimentConfig) else '/mnt/d/godfield'))
@@ -1461,6 +1482,7 @@ def verify_checkpoint_evaluation_receipt(store: Any, loaded: LoadedHPOConfig, ca
     physical, physical_sha = store.get(folder + '/evaluation-gpu-termination.json')
     training_physical, training_physical_sha = store.get(folder + '/training-gpu-termination.json')
     link = receipt['linkage']
+    require_hpo_evaluation_opponent(link, loaded.base.config.actions, checkpoint_evaluation_opponent(schedule))
     parent = link['left_parent']
     if (receipt['schema_version'] != 1 or receipt['kind'] != 'hpo-checkpoint-evaluation'
             or receipt['status'] != 'complete' or boundary['kind'] != 'hpo-checkpoint-boundary'
@@ -1469,7 +1491,7 @@ def verify_checkpoint_evaluation_receipt(store: Any, loaded: LoadedHPOConfig, ca
             or boundary['generation'] != generation or boundary['training_seed'] != training_seed
             or boundary['decision_budget'] != loaded.config.decision_budget
             or not 0 <= boundary['used_decisions'] < loaded.config.decision_budget
-            or link['schema_version'] != 2 or link['purpose'] != 'checkpoint'
+            or link['purpose'] != 'checkpoint'
             or link['campaign_id'] != campaign['campaign_id'] or link['conditions_sha256'] != campaign['conditions_sha256']
             or link['game_seeds'] != list(loaded.config.evaluation_game_seeds) or link['gpu_ticket'] != physical['ticket']
             or parent['checkpoint_receipt_sha256'] != boundary_sha
@@ -1482,6 +1504,7 @@ def verify_checkpoint_evaluation_receipt(store: Any, loaded: LoadedHPOConfig, ca
             or receipt['gpu_termination_sha256'] != physical_sha or receipt['linkage_sha256'] != digest(link)
             or any(intent[key] != receipt[key] for key in ('directory', 'config_sha256', 'conditions_sha256',
                 'checkpoint_receipt_sha256', 'generation', 'inference_sha256', 'used_decisions', 'training_games'))
+            or intent.get('evaluation_opponents') != link.get('baseline_opponents')
             or intent['game_seeds'] != link['game_seeds'] or intent['evaluation_id'] != link['evaluation_id']):
         raise ContractError('checkpoint panel receipt differs from its immutable original boundary/intent')
     for name in ('pin_acquire_sha256', 'pin_release_sha256', 'manifest_sha256', 'originals_digest'):

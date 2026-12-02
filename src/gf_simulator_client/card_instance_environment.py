@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 
 from gf_common.artifacts import ArtifactSink, json_bound
-from gf_common.card_instance import ActionConfigV3, CardInstanceContract, require_ungrouped_producer
+from gf_common.card_instance import (
+    GROUPED_GENERATOR_V7,
+    ActionConfigV3,
+    CardInstanceContract,
+    require_ungrouped_producer,
+)
 from gf_common.card_instance_rules import card_instance_rules
 from gf_common.card_instance_runtime import require_corrected_contract
 from gf_common.card_instance_validation import decision_input, reconcile_replay, replay_closure
@@ -88,10 +93,16 @@ class CardInstanceSimulatorEnvironment(SimulatorEnvironment):
         resident_pool: Any = None,
         capture: HpoCapture | None = None,
         game_observer: Any = None,
+        _grouped_v7_evaluation: bool = False,
     ) -> None:
         if type(settings.actions) is not ActionConfigV3:
             raise ContractError("corrected environment requires exact actions3")
-        require_ungrouped_producer(settings.actions)
+        if _grouped_v7_evaluation:
+            if (settings.actions.generator != GROUPED_GENERATOR_V7 or resident_pool is not None
+                    or ledger.service is not None or capture is not None):
+                raise ContractError("grouped v7 evaluation requires fresh standalone workers")
+        else:
+            require_ungrouped_producer(settings.actions)
         require_corrected_contract(settings.actions.action_contract)
         if (
             settings.external_url is not None
@@ -125,6 +136,7 @@ class CardInstanceSimulatorEnvironment(SimulatorEnvironment):
         self.resident_pool = resident_pool
         self.capture = capture
         self.game_observer=game_observer
+        self._grouped_v7_evaluation = _grouped_v7_evaluation
         self._observed_terminal: set[str]=set()
         self.artifact_sink, self.server_output_root = artifact_sink, server_output_root
         self._managed_server: ManagedServer | None = None
@@ -158,6 +170,7 @@ class CardInstanceSimulatorEnvironment(SimulatorEnvironment):
             resident_pool=self.resident_pool,
             capture=getattr(self,'capture',None),
             game_observer=getattr(self,'game_observer',None),
+            _grouped_v7_evaluation=self._grouped_v7_evaluation,
         )
         if self.artifact_sink is not None:
             self._storage_group_owner = own

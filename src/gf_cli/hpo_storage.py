@@ -189,13 +189,17 @@ class CampaignStore:
         return owner
 
     def _require(self) -> None:
+        self._require_telemetry()
+        if self._control is not None and self._control._terminal:
+            raise ContractError('accepted terminal host may only close its campaign borrower and exit')
+
+    def _require_telemetry(self) -> None:
+        """Require the original owner even for a diagnostic snapshot after terminal ACK."""
         if (self._lock is None or self._lock.closed or self._poisoned
                 or os.getpid() != self._pid or threading.get_ident() != self._thread):
             raise ContractError('original held healthy campaign storage owner required')
         if self._control is not None:
             self._control._require_campaign_borrower(self._borrower, self)
-            if self._control._terminal:
-                raise ContractError('accepted terminal host may only close its campaign borrower and exit')
         _safe(self.directory)
         info = self.directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != self._identity:

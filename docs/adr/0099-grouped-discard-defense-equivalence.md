@@ -4,6 +4,8 @@
 - Date: 2026-12-02
 - Decision owner: root
 
+定期評価を明示した v7 のキャンペーンへの適用は [ADR0105](0105-grouped-v7-checkpoint-evaluation.md) を参照。
+
 ## 背景
 
 グループ探索v6では、手札の多い判断で6枚以上の捨て札候補が大量に生成された。

@@ -12,12 +12,14 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TextIO
 
 from gf_common.domain import ContractError, Json
 from gf_common.hpo_progress import PHASES, ActiveRate, ProgressCallback, finite_number
 
 if TYPE_CHECKING:
+    from gf_cli.hpo_storage import CampaignStore
     from gf_training.lineage import RunOwnership
     from gf_training.rust_player_supervision import HostControl
 
@@ -59,6 +61,15 @@ def _checked(value: Any) -> Json:
             if fields is not None and (type(fields) is not dict or
                     any(item is not None and not finite_number(item) for item in fields.values())):
                 raise ValueError('invalid standalone progress scalars')
+    if value.get('campaign') is True:
+        for name in ('evaluation_generation', 'evaluation_games_archived', 'evaluation_games_planned',
+                     'target_updates', 'batch_games_planned', 'batch_games_ended', 'committed_updates',
+                     'committed_used', 'committed_collected', 'decision_budget', 'seed'):
+            field = value.get(name)
+            if field is not None and (type(field) is not int or field < 0):
+                raise ValueError('invalid campaign progress counter')
+        if value.get('evaluation_kind') not in (None, 'checkpoint', 'final'):
+            raise ValueError('invalid campaign evaluation kind')
     return value
 
 
@@ -105,13 +116,30 @@ def render(value: Json) -> str:
     rate = snapshot.get('decisions_per_second')
     speed = f' rate={rate:.1f}/s eta={eta:.0f}s' if finite_number(rate) and finite_number(eta) else ''
     transient = f' collected-games={snapshot["transient_games"]}' if snapshot.get('transient_games') is not None else ''
+    message = value['message']
+    if snapshot.get('campaign') is True:
+        ended, planned = snapshot.get('batch_games_ended'), snapshot.get('batch_games_planned')
+        generation = snapshot.get('evaluation_generation')
+        if generation is not None:
+            kind = snapshot.get('evaluation_kind') or 'evaluation'
+            archived = snapshot.get('evaluation_games_archived')
+            transient = f' {kind} G{generation} archived={archived}/{snapshot.get("evaluation_games_planned")}'
+        elif ended is not None and planned is not None:
+            transient = f' batch ended={ended}/{planned}'
+        if committed and (target := snapshot.get('target_updates')) is not None:
+            committed += f'/{target}'
+        if run_status := snapshot.get('run_status'):
+            transient += f' run={run_status}'
+        if value.get('availability') == 'stale':
+            message = f'last observed {value["age_seconds"]:.1f}s ago'
     metrics = snapshot.get('latest_metrics')
     loss = f' loss={metrics["total_loss"]:.4g} entropy={metrics["entropy"]:.4g} KL={metrics["approx_kl"]:.4g}' if isinstance(metrics,dict) and all(finite_number(metrics.get(key)) for key in ('total_loss','entropy','approx_kl')) else ''
     model = snapshot.get('model') or ('/'.join(str(snapshot[key]) for key in ('left_model','right_model')) if snapshot.get('left_model') else 'model unavailable')
-    return (f'{model} {snapshot.get("proposal_kind") or "comparison"} '
+    fallback = 'campaign' if snapshot.get('campaign') is True else 'comparison'
+    return (f'{model} {snapshot.get("proposal_kind") or fallback} '
         f'seed={snapshot.get("seed") if snapshot.get("seed") is not None else snapshot.get("left_seed")} '
         f'{snapshot["phase"]} {snapshot["status"]}{committed}{transient}{speed}{loss}{pending} '
-        f'[{value["message"]}]')
+        f'[{message}]')
 
 
 def _standalone_running(live: Json | None, durable: Json | None, availability: str) -> bool:
@@ -279,6 +307,9 @@ class ProgressOwner:
             now = time.monotonic()
             phase = self.value['phase']
             changed = facts.get('phase',phase)!=phase or facts.get('status',self.value['status'])!=self.value['status']
+            if facts.get('campaign') is True:
+                changed |= any(key in facts and facts[key] != self.value.get(key)
+                               for key in ('run_id', 'committed_updates', 'evaluation_generation'))
             self._durations[phase] = self._durations.get(phase,0.) + now-self._phase_started
             self._phase_started = now
             self.value.update(facts)
@@ -291,8 +322,9 @@ class ProgressOwner:
                     self._write()
                 except Exception:  # noqa: BLE001 - never poison the campaign or alter learning
                     self.disabled = True
-                    with contextlib.suppress(Exception):
-                        print('HPO progress persistence disabled; training continues.',file=self.stream,flush=True)
+                    if self.mode != 'off' or self.value.get('campaign') is not True:
+                        with contextlib.suppress(Exception):
+                            print('HPO progress persistence disabled; training continues.',file=self.stream,flush=True)
             if self.mode == 'plain' or self.mode == 'auto' and self.stream.isatty():
                 print(render({'snapshot':self.value,'message':'diagnostic observation only'}),file=self.stream,flush=True)
         except Exception:  # noqa: BLE001, S110 - rendering is also optional
@@ -446,6 +478,33 @@ class _StandaloneTiming:
             snapshot['last_collection_actions_per_second'] = collection_rate(actions, seconds)
         snapshot['eta_seconds'] = None if self.estimated_end is None else max(0., self.estimated_end - now)
         self.emit(snapshot)
+
+
+def campaign_publisher(store: CampaignStore, *, mode: str, stream: TextIO | None = None) -> ProgressCallback:
+    """Publish diagnostics through the original store, including the logical terminal result."""
+    owner = ProgressOwner(SimpleNamespace(directory=store.directory, _require=store._require_telemetry),
+                          mode=mode, stream=stream)
+
+    def publish(facts: Json) -> None:
+        with contextlib.suppress(Exception):
+            fields: Json = {'campaign': True}
+            if 'run_id' in facts:
+                previous = owner.value
+                if previous.get('run_id') is None:
+                    previous = read_progress(store.directory)['snapshot'] or {}
+                same_commit = previous.get('campaign') is True and all(
+                    previous.get(key) == facts.get(key) for key in ('run_id', 'committed_updates', 'committed_used'))
+                # Diagnostic carry-over only. The new host supplies the actual committed counters.
+                fields.update({key: previous.get(key) if same_commit else None for key in (
+                    'latest_metrics', 'latest_durations', 'latest_actual_games', 'latest_actual_game_actions',
+                )})
+                fields.update(batch_games_ended=None, batch_games_planned=None, transient_games=None,
+                    transient_learner_decisions=None, transient_total_game_actions=None,
+                    evaluation_generation=None, evaluation_kind=None, evaluation_games_archived=None,
+                    evaluation_games_planned=None)
+            owner.emit({**fields, **facts})
+
+    return publish
 
 
 def standalone_publisher(control: HostControl, config: Any, ownership: RunOwnership) -> ProgressCallback:

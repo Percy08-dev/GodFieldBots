@@ -93,6 +93,9 @@ def test_enabled_options_fail_on_historical_campaign_schemas(stem: str | None, t
     ({"enabled": "false"}, "enabled"),
     ({"enabled": False, "unknown": 1}, "checkpoint_evaluation"),
     ({"enabled": False, "updates": [0]}, "checkpoint_evaluation"),
+    ({"enabled": False, "opponent": "heuristic"}, "checkpoint_evaluation"),
+    ({"enabled": True, "wall_seconds": 100, "opponent": "mlp"}, "opponent"),
+    ({"enabled": True, "wall_seconds": 100, "opponent": ["heuristic"]}, "opponent"),
     ({"enabled": True}, "wall_seconds"),
     ({"enabled": True, "wall_seconds": True}, "wall_seconds"),
     ({"enabled": True, "wall_seconds": float("inf")}, "wall_seconds"),
@@ -160,6 +163,79 @@ def test_rust_evaluation_width_is_bound_and_does_not_change_training_width(tmp_p
     path = tmp_path / "run.json"
     path.write_text(canonical(run.effective))
     assert load_rust_player_effective(path, expected_sha256=run.sha256).effective == run.effective
+
+
+@pytest.mark.parametrize("width", [{}, {"game_concurrency": 1}])
+def test_rust_checkpoint_opponent_is_canonical_and_persisted(tmp_path: Path, width: Json) -> None:
+    from gf_cli.rust_player_campaign import campaign_snapshot, load_campaign_snapshot
+
+    raw = rust_campaign() | {"encoder": "canonical-rust", "ppo_source": PPO_SOURCE}
+    raw["operating"]["post_host_seconds"] = 45
+    options = {"enabled": True, "wall_seconds": 100, **width}
+    default = campaign_config(_schedule(raw, options), origin=tmp_path)
+    explicit = campaign_config(_schedule(raw, options | {"opponent": "heuristic"}), origin=tmp_path)
+    assert explicit.effective == default.effective and explicit.sha256 == default.sha256
+    assert explicit.config.study_identity == default.config.study_identity
+    assert _run(explicit).sha256 == _run(default).sha256
+
+    refresh = campaign_config(_schedule(raw, options | {"opponent": "heuristic_refresh"}), origin=tmp_path)
+    assert refresh.config.study_identity != default.config.study_identity
+    assert load_campaign_snapshot(campaign_snapshot(refresh)).effective == refresh.effective
+    run = _run(refresh)
+    path = tmp_path / "run.json"
+    path.write_text(canonical(run.effective))
+    assert load_rust_player_effective(path, expected_sha256=run.sha256).effective == run.effective
+    assert run.effective["hpo_spec"]["operating"]["checkpoint_evaluation"]["opponent"] == "heuristic_refresh"
+
+
+@pytest.mark.parametrize("shares", [
+    {}, {"heuristic": 0}, {"heuristic": True}, {"heuristic": -0.1},
+    {"heuristic": 1.1}, {"heuristic": float("nan")}, {"heuristic": float("inf")},
+    {"heuristic": 1, "mlp": 0}, {"heuristic": "1"},
+    {"heuristic": 0.9, "heuristic_refresh": 0.09},
+    {"heuristic": 1, "heuristic_refresh": 1e-40},
+])
+def test_checkpoint_opponent_shares_reject_invalid_values(tmp_path: Path, shares: Json) -> None:
+    options = {"enabled": True, "wall_seconds": 100, "opponent": shares}
+    with pytest.raises(ContractError, match="opponent"):
+        campaign_config(_schedule(rust_campaign(), options), origin=tmp_path)
+
+
+@pytest.mark.parametrize("width", [{}, {"game_concurrency": 1}])
+def test_weighted_checkpoint_opponents_preserve_old_identities_and_roundtrip(tmp_path: Path, width: Json) -> None:
+    from gf_cli.rust_player_campaign import campaign_snapshot, load_campaign_snapshot
+
+    raw = rust_campaign() | {"encoder": "canonical-rust", "ppo_source": PPO_SOURCE}
+    raw["operating"]["post_host_seconds"] = 45
+    options = {"enabled": True, "wall_seconds": 100, **width}
+
+    def load(opponent: object) -> LoadedHPOConfig:
+        return campaign_config(_schedule(raw, options | {"opponent": opponent}), origin=tmp_path)
+
+    for name, other in (("heuristic", "heuristic_refresh"), ("heuristic_refresh", "heuristic")):
+        old, singleton = load(name), load({name: 1.0, other: 0})
+        assert singleton.effective == old.effective and singleton.sha256 == old.sha256
+        assert singleton.config.study_identity == old.config.study_identity
+        assert _run(singleton).sha256 == _run(old).sha256
+
+    shares = {"heuristic": 0.1, "heuristic_refresh": 0.9}
+    mix = load(shares)
+    assert mix.sha256 == load(dict(reversed(tuple(shares.items())))).sha256
+    assert mix.config.study_identity != load("heuristic").config.study_identity
+    assert mix.effective["operating"]["checkpoint_evaluation"]["opponent"] == shares
+    assert load_campaign_snapshot(campaign_snapshot(mix)).effective == mix.effective
+    run = _run(mix)
+    path = tmp_path / "weighted-run.json"
+    path.write_text(canonical(run.effective))
+    assert load_rust_player_effective(path, expected_sha256=run.sha256).effective == run.effective
+
+
+@pytest.mark.parametrize("stem", ["owned-mlp-smoke", "mlp-shared-inference"])
+def test_checkpoint_opponent_requires_native_campaign(stem: str, tmp_path: Path) -> None:
+    with pytest.raises(ContractError, match="unknown checkpoint_evaluation setting"):
+        campaign_config(_schedule(_campaign_file(stem), {
+            "enabled": True, "wall_seconds": 100, "opponent": "heuristic_refresh",
+        }), origin=tmp_path)
 
 
 @pytest.mark.parametrize("concurrency", [0, True, 3])

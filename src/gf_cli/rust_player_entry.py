@@ -76,12 +76,17 @@ def _startup_geometry(model: Any, inference: Any, *, learner: str, global_bytes:
 
 def campaign_startup_preview(loaded: Any, *, settings: Any = None) -> Json:
     """Native6 proposal/validation DATA bound to the original campaign CONFIG."""
-    from gf_cli.hpo_config import LoadedHPOConfig, RustPlayerHPOCampaignConfig, materialize_hpo_run
+    from gf_cli.hpo_config import (
+        LoadedHPOConfig,
+        RustPlayerHPOCampaignConfig,
+        materialize_hpo_run,
+        require_hpo_campaign_action_profile,
+    )
     from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as layout
     from gf_training.hpo_config import effective_settings
     if type(loaded) is not LoadedHPOConfig:
         raise ContractError('actual loaded native6 campaign CONFIG required for materialization')
-    require_ungrouped_producer(loaded.base.config.actions)
+    require_hpo_campaign_action_profile(loaded)
     config = loaded.config
     if (not isinstance(config, RustPlayerHPOCampaignConfig) or not hasattr(config.operating, 'post_host_seconds')
             or canonical(asdict(config)) != canonical(loaded.effective)
@@ -542,7 +547,7 @@ def require_native_hpo_action_profile(actions: object, build: Json) -> None:
 def prepare_hpo_operation(loaded: LoadedConfig, context: Any, namespace: Path, *, mode: str,
                           pause_after_update: int | None = None) -> Iterator[PreparedHpoOperation]:
     """Fixed hpo-train launch owning BOTH actual OFDs inside original clocks."""
-    from gf_cli.hpo_config import require_grouped_standalone_profile, sealed_storage
+    from gf_cli.hpo_config import require_grouped_hpo_profile, sealed_storage
     from gf_cli.hpo_storage import check_storage
     from gf_cli.rust_player_campaign import _store_mapping
     from gf_common.domain import integer
@@ -561,7 +566,7 @@ def prepare_hpo_operation(loaded: LoadedConfig, context: Any, namespace: Path, *
     cfg, hpo, p = _config(loaded)
     if not hpo or mode not in ('fresh', 'resume'):
         raise ContractError('explicit materialized HPO6 fresh/resume factory required')
-    require_grouped_standalone_profile(cfg)
+    require_grouped_hpo_profile(cfg, standalone=True)
     if pause_after_update is not None:
         integer(pause_after_update, 1)
     namespace = Path(namespace).absolute()

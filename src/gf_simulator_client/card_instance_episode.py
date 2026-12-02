@@ -1,6 +1,7 @@
 """Participant-only protocol3 session shared by fresh and resident transports."""
 from __future__ import annotations
 
+import json
 import os
 import random
 import time
@@ -8,15 +9,28 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from gf_common.card_instance import action_config_v3
-from gf_common.card_instance_rules import parse_card_instance_rules, rule_signature
+from gf_common.card_instance import GROUPED_GENERATOR_V7, ActionConfigV3, action_config_v3
+from gf_common.card_instance_rules import (
+    CardInstanceRules,
+    parse_card_instance_rules,
+    rule_signature,
+)
 from gf_common.card_instance_runtime import check_game_binding, game_binding
-from gf_common.diverse_actions import PublicCandidateGeneratorV3
-from gf_common.domain import ContractError, closed, digest, integer
+from gf_common.diverse_actions import (
+    GameGeneratedCandidatesV3,
+    NumericCosts,
+    PublicCandidateGeneratorV3,
+)
+from gf_common.domain import ContractError, Json, canonical, closed, digest, integer
 from gf_common.refresh_heuristic import parse_refresh_options
-from gf_common.structured import DecisionFrame, EventBank
+from gf_common.structured import DecisionFrame, EventBank, EventBankView
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT
-from gf_common.structured_wire import game_generated_dict_v3, parse_delta, parse_frame
+from gf_common.structured_wire import (
+    game_generated_dict_v3,
+    parse_delta,
+    parse_frame,
+    parse_game_generated_v3,
+)
 from gf_models.card_instance_baselines import CardInstanceBaseline
 from gf_models.structured_binding import (
     child_cuda_visibility,
@@ -24,6 +38,31 @@ from gf_models.structured_binding import (
     safe_options_game_v3,
 )
 from gf_models.structured_runtime import own_game_worker_settings_v3
+
+
+class _GroupedV7Search:
+    def __init__(self, actions: ActionConfigV3, rules: CardInstanceRules, costs: NumericCosts) -> None:
+        from gf_native import player_search_v5
+
+        self._search = player_search_v5
+        self._contract, self._rules = actions.action_contract, rules
+        self._request = {"actions": asdict(actions), "rules": asdict(rules),
+                         "numeric_costs": asdict(costs), "clock": None}
+
+    def generate(self, frame: Json, view: EventBankView,
+                 rng: random.Random) -> GameGeneratedCandidatesV3:
+        before = rng.getstate()
+        # Native checks the full prefix against the frame. Null selects its monotonic clock.
+        request = canonical(self._request | {"frame": frame, "events": view.events(),
+                                             "rng_state": before}).encode()
+        result = json.loads(self._search(request))
+        generated = parse_game_generated_v3(result["generated"], action_contract=self._contract,
+                                              rules=self._rules)
+        report = generated.report
+        if report.generator_version != GROUPED_GENERATOR_V7 or report.rng_before != before:
+            raise ContractError("grouped v7 search reply differs from its evaluation request")
+        rng.setstate(report.rng_after)
+        return generated
 
 
 class CardInstanceEpisode:
@@ -140,7 +179,13 @@ class CardInstanceEpisode:
                 16,
             )
         )
-        generator = PublicCandidateGeneratorV3(actions, rules=rules)
+        if actions.generator == GROUPED_GENERATOR_V7 and policy_loader is None and (
+            model_id in ("heuristic", "heuristic_refresh") or model_id == "mlp" and options is not None
+            and options["version"] == "5"
+        ):
+            generator: _GroupedV7Search | PublicCandidateGeneratorV3 = _GroupedV7Search(actions, rules, costs)
+        else:
+            generator = PublicCandidateGeneratorV3(actions, rules=rules)
         ready = {
                 "protocol_version": 3,
                 "kind": "ready",
@@ -218,7 +263,10 @@ class CardInstanceEpisode:
             raise ContractError("protocol3 child exact prefix boundary mismatch")
         view = frame.bank_view(bank.view())
         generation_started = time.perf_counter()
-        generated = generator.generate_game(frame, view, search_rng, costs)
+        if isinstance(generator, _GroupedV7Search):
+            generated = generator.generate(message["frame"], view, search_rng)
+        else:
+            generated = generator.generate_game(frame, view, search_rng, costs)
         policy_started = time.perf_counter()
         selected = policy.select_frame(frame, view, generated)
         selected.validate(generated.table, frame)

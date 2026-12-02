@@ -27,10 +27,12 @@ from gf_cli.config import (
     load_config,
 )
 from gf_common.card_instance import (
+    GROUPED_GENERATOR_V7,
     ActionConfigV3,
     is_corrected_contract,
     is_grouped_generator,
     is_shared_contract,
+    require_ungrouped_producer,
 )
 from gf_common.domain import ContractError, Json, canonical, clone, closed, digest, integer
 from gf_common.hpo_checkpoint_evaluation import (
@@ -310,15 +312,25 @@ class HPOExperimentConfig(GroupPackExperimentConfig):
     hpo_spec: Json = field(default_factory=dict)
 
 
-def require_grouped_standalone_profile(config: HPOExperimentConfig) -> None:
+def require_hpo_campaign_action_profile(loaded: LoadedHPOConfig) -> None:
+    actions = loaded.base.config.actions
+    if (type(actions) is ActionConfigV3 and actions.generator == GROUPED_GENERATOR_V7
+            and isinstance(loaded.config, RustPlayerHPOCampaignConfig)
+            and loaded.config.checkpoint_evaluation is not None):
+        return  # The per-run projection still validates the original grouped collection geometry.
+    require_ungrouped_producer(actions)
+
+
+def require_grouped_hpo_profile(config: HPOExperimentConfig, *, standalone: bool = False) -> None:
     if not isinstance(config.actions, ActionConfigV3) or not is_grouped_generator(config.actions.generator):
         return
     spec = config.hpo_spec
+    checkpoint = spec["operating"].get("checkpoint_evaluation")
     shared_capacity = getattr(config.server, "shared_max_active_games", 0)
     if (
         spec.get("schema_version") != 6
         or spec.get("encoder") != "canonical-rust"
-        or spec["operating"].get("checkpoint_evaluation") is not None
+        or checkpoint is not None and config.actions.generator != GROUPED_GENERATOR_V7
         or not isinstance(config.storage, StagedGroupPackStorageConfig)
         or not actor_owned_journal_profile(spec["runtime"], config.server, config.model)
         or not 0 < spec["training_recipe"]["collection_games"] <= min(
@@ -326,9 +338,11 @@ def require_grouped_standalone_profile(config: HPOExperimentConfig) -> None:
         )
     ):
         raise ContractError(
-            "grouped search requires standalone native HPO6 Model5 W8 with one staged "
-            "actor-owned Journal wave on the pinned shared TestServer and checkpoint evaluation disabled"
+            "grouped search requires native HPO6 Model5 W8 with one staged actor-owned Journal wave "
+            "on the pinned shared TestServer, and v7 for checkpoint evaluation"
         )
+    if standalone and checkpoint is not None:
+        raise ContractError("scheduled grouped v7 checkpoint evaluation requires hpo run")
 
 
 def materialize_hpo_run(loaded_campaign: LoadedHPOConfig, settings: Any, *, learning_seed: int,
@@ -432,7 +446,7 @@ def materialize_hpo_run(loaded_campaign: LoadedHPOConfig, settings: Any, *, lear
             origin=campaign.origin, encoder=campaign.encoder)
     config=HPOExperimentConfig(run=run,server=base.server,actions=base.actions,model=model,opponent=base.opponent,
         evaluation=base.evaluation,training=training,preprocessing=preprocessing,storage=pack,hpo_spec=spec)
-    require_grouped_standalone_profile(config)
+    require_grouped_hpo_profile(config)
     raw=clone(asdict(config))
     return LoadedConfig(config,raw,digest(raw),loaded_campaign.inputs)
 
@@ -535,7 +549,7 @@ def normalized_rust_player_hpo(effective: Json, *, inputs: tuple[Json, ...]) -> 
         evaluation=EvaluationConfig(**effective["evaluation"]), training=training,
         preprocessing=preprocessing,
         storage=group_pack_storage(effective["storage"]), hpo_spec=clone(spec))
-    require_grouped_standalone_profile(config)
+    require_grouped_hpo_profile(config)
     return LoadedConfig(config, clone(asdict(config)), digest(asdict(config)), inputs)
 
 

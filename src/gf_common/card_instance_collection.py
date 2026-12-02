@@ -4,11 +4,13 @@ from __future__ import annotations
 import math
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from gf_common.card_instance import ActionConfigV3, action_config_v3
 from gf_common.domain import (
+    ActionConfig,
     ContractError,
     EpisodeGroup,
     EpisodeSpec,
@@ -19,6 +21,16 @@ from gf_common.domain import (
     digest,
     integer,
 )
+from gf_common.hpo_checkpoint_evaluation import (
+    EvaluationOpponent,
+    evaluation_opponent_binding,
+    evaluation_opponent_pair_ids,
+    normalize_evaluation_opponent,
+)
+from gf_common.refresh_heuristic import parse_refresh_options
+
+if TYPE_CHECKING:
+    from gf_common.structured import ActionConfigV2
 
 
 @dataclass(frozen=True)
@@ -54,6 +66,7 @@ HPO_EVALUATION_LINKAGE_KEYS = frozenset({'schema_version', 'kind', 'campaign_id'
 HPO_EVALUATION_PARENT_KEYS = {'run_id', 'run_path', 'training_seed', 'generation',
     'generation_sha256', 'inference_sha256', 'source_receipt_sha256', 'policy_label'}
 HPO_CHECKPOINT_PARENT_KEYS = HPO_EVALUATION_PARENT_KEYS - {'source_receipt_sha256'} | {'checkpoint_receipt_sha256'}
+_DEFAULT_BASELINE = 'heuristic-card-instance-v2'
 HPO_EVALUATION_CORE_FIELDS = frozenset({'schema_version', 'action_contract', 'rule_signature',
     'layout_signature', 'purpose', 'synthetic_capacity', 'config', 'config_hash', 'action_config_hash',
     'bots_revision', 'simulator_revision', 'runtime_evidence', 'schedule', 'files', 'policies',
@@ -192,10 +205,44 @@ def _checked_evaluation_parent(value: Any, keys: set[str], receipt: str) -> Json
     return raw
 
 
+def _checked_refresh_baseline(baseline: Json) -> None:
+    if (baseline['model_id'] != 'heuristic_refresh'
+            or re.fullmatch('heuristic_refresh-card-instance-v2-[0-9a-f]{64}',
+                            _evaluation_text(baseline['policy_label'])) is None):
+        raise ContractError('evaluation requires an explicit refresh baseline identity')
+    parse_refresh_options(baseline['policy_options'])
+
+
+def _weighted_opponent_shares(baselines: Json) -> dict[str, float]:
+    return {name: row['weight'] for name, row in baselines.items()}
+
+
+def _check_weighted_baselines(baselines: Any) -> None:
+    if type(baselines) is not dict:
+        raise ContractError('weighted evaluation requires an opponent dictionary')
+    for row in baselines.values():
+        closed(row, {'weight', 'policy_label', 'model_id', 'policy_options'})
+    opponent = normalize_evaluation_opponent(_weighted_opponent_shares(baselines))
+    if not isinstance(opponent, dict):
+        raise ContractError('weighted evaluation linkage requires multiple positive opponent shares')
+    for name, row in baselines.items():
+        if name == 'heuristic_refresh':
+            _checked_refresh_baseline(row)
+        elif (row['policy_label'] != _DEFAULT_BASELINE or row['model_id'] != name
+                or row['policy_options'] is not None):
+            raise ContractError('weighted evaluation requires the canonical heuristic baseline')
+
+
 def _evaluation_context(value: Any) -> Json:
-    raw = closed(value, set(HPO_EVALUATION_LINKAGE_KEYS))
-    version = integer(raw['schema_version'], 1, 2)
-    purposes = ('objective', 'comparison') if version == 1 else ('checkpoint',)
+    version = integer(value.get('schema_version') if type(value) is dict else None, 1, 4)
+    keys = set(HPO_EVALUATION_LINKAGE_KEYS)
+    if version == 3:
+        keys.add('baseline_opponent')
+    elif version == 4:
+        keys.add('baseline_opponents')
+    raw = closed(value, keys)
+    purposes = (('objective', 'comparison') if version == 1 else
+                ('checkpoint',) if version == 2 else ('objective', 'checkpoint'))
     if raw['kind'] != 'hpo-evaluation-linkage' or raw['purpose'] not in purposes:
         raise ContractError('explicit exploratory evaluation linkage required')
     for key in ('campaign_id', 'evaluation_id'):
@@ -204,7 +251,12 @@ def _evaluation_context(value: Any) -> Json:
         raise ContractError('original GPU admission ticket required')
     for key in ('conditions_sha256', 'schedule_digest', 'policy_registry_digest'):
         _sha(raw[key])
-    (checked_hpo_evaluation_parent if version == 1 else checked_hpo_checkpoint_parent)(raw['left_parent'])
+    (checked_hpo_checkpoint_parent if raw['purpose'] == 'checkpoint' else checked_hpo_evaluation_parent)(
+        raw['left_parent'])
+    if version == 3:
+        _checked_refresh_baseline(closed(raw['baseline_opponent'], {'policy_label', 'model_id', 'policy_options'}))
+    elif version == 4:
+        _check_weighted_baselines(raw['baseline_opponents'])
     if raw['purpose'] in ('objective', 'checkpoint'):
         if raw['right_parent'] is not None:
             raise ContractError('heuristic evaluation requires the fixed heuristic opponent')
@@ -224,13 +276,64 @@ def _evaluation_context(value: Any) -> Json:
     return raw
 
 
+def _evaluation_baseline(actions: ActionConfig | ActionConfigV2 | ActionConfigV3, name: str) -> Json:
+    label, binding = evaluation_opponent_binding(actions, name)
+    return {'policy_label': label, **asdict(binding)}
+
+
+def hpo_evaluation_baseline_fields(actions: ActionConfig | ActionConfigV2 | ActionConfigV3,
+                                   opponent: EvaluationOpponent, *, checkpoint: bool) -> Json:
+    if isinstance(opponent, dict):
+        return {'schema_version': 4, 'baseline_opponents': {
+            name: {'weight': weight, **_evaluation_baseline(actions, name)}
+            for name, weight in opponent.items()}}
+    if opponent != 'heuristic':
+        return {'schema_version': 3, 'baseline_opponent': _evaluation_baseline(actions, opponent)}
+    return {'schema_version': 2 if checkpoint else 1}
+
+
+def require_hpo_evaluation_opponent(linkage: Json, actions: ActionConfig | ActionConfigV2 | ActionConfigV3,
+                                    opponent: EvaluationOpponent) -> None:
+    """Bind a validated baseline linkage to the original campaign's resolved opponent."""
+    purpose = linkage['purpose']
+    if purpose == 'comparison':
+        if opponent != 'heuristic':
+            raise ContractError('selectable checkpoint opponent requires a baseline evaluation panel')
+        return
+    expected = hpo_evaluation_baseline_fields(actions, opponent, checkpoint=purpose == 'checkpoint')
+    actual = {key: linkage[key] for key in ('schema_version', 'baseline_opponent', 'baseline_opponents')
+              if key in linkage}
+    if actual != expected:
+        raise ContractError('evaluation baseline differs from its original checkpoint configuration')
+
+
+def require_original_weighted_evaluation_panel(linkage: Json, original: tuple[str, ...] | str | None) -> None:
+    """Compare v4's ordered panel with the campaign seeds or their saved digest."""
+    if linkage.get('schema_version') != 4:
+        return
+    seeds = linkage['game_seeds']
+    matches = tuple(seeds) == original if isinstance(original, tuple) else digest(seeds) == original
+    if not matches:
+        raise ContractError('weighted evaluation differs from the original ordered GameSeed panel')
+
+
+def _paired_baseline_labels(raw: Json) -> tuple[str, ...]:
+    pair_count = len(raw['game_seeds'])
+    if raw['schema_version'] == 4:
+        baselines = raw['baseline_opponents']
+        names = evaluation_opponent_pair_ids(_weighted_opponent_shares(baselines), pair_count)
+        return tuple(baselines[name]['policy_label'] for name in names)
+    label = (raw['right_parent']['policy_label'] if raw['right_parent'] is not None else
+             raw.get('baseline_opponent', {}).get('policy_label', _DEFAULT_BASELINE))
+    return (label,) * pair_count
+
+
 def hpo_evaluation_groups(linkage: Json) -> tuple[EpisodeGroup, ...]:
     """GameSeeds go only to Simulator groups; policy streams use separate inputs."""
     raw = _evaluation_context(linkage)
     left, right = raw['left_parent'], raw['right_parent']
-    opponent = 'heuristic-card-instance-v2' if right is None else right['policy_label']
     groups = []
-    for index, seed in enumerate(raw['game_seeds']):
+    for index, (seed, opponent) in enumerate(zip(raw['game_seeds'], _paired_baseline_labels(raw), strict=True)):
         pair = f'eval-p{index:06}'
         streams = tuple(int(digest({'recipe': HPO_EVALUATION_STREAM_VERSION,
             'training_seed': (left if side == 'left' or right is None else right)['training_seed'],
@@ -256,8 +359,16 @@ def checked_hpo_evaluation_linkage(value: Any, *, role: HpoEvaluationRole, sched
         raise ContractError('evaluation LEFT learner seats differ from the complete panel')
     parents = [raw['left_parent']] + ([] if raw['right_parent'] is None else [raw['right_parent']])
     labels = {parent['policy_label'] for parent in parents}
-    if raw['right_parent'] is None:
-        labels.add('heuristic-card-instance-v2')
+    baselines: dict[str, Json] = {}
+    if raw['schema_version'] == 4:
+        assigned = {group['episodes'][0]['policies'][1] for group in expected}
+        baselines = {row['policy_label']: {key: row[key] for key in ('model_id', 'policy_options')}
+                     for row in raw['baseline_opponents'].values() if row['policy_label'] in assigned}
+    elif raw['right_parent'] is None:
+        baseline = raw.get('baseline_opponent')
+        baselines = ({_DEFAULT_BASELINE: {'model_id': 'heuristic', 'policy_options': None}} if baseline is None else
+                     {baseline['policy_label']: {key: baseline[key] for key in ('model_id', 'policy_options')}})
+    labels.update(baselines)
     if type(registry) is not dict or set(registry) != labels:
         raise ContractError('evaluation requires the exact frozen policy registry')
     for parent in parents:
@@ -268,8 +379,8 @@ def checked_hpo_evaluation_linkage(value: Any, *, role: HpoEvaluationRole, sched
                 or options.get('version') == '5' and options.get('model', {}).get('version') != '5'
                 or options.get('expected_manifest_digest') != parent['inference_sha256']):
             raise ContractError('evaluation parent differs from explicit HPO inference identity')
-    if raw['right_parent'] is None and registry['heuristic-card-instance-v2'] != {'model_id': 'heuristic', 'policy_options': None}:
-        raise ContractError('evaluation requires the canonical fixed heuristic')
+    if any(registry[label] != binding for label, binding in baselines.items()):
+        raise ContractError('evaluation requires the original frozen heuristic baseline')
     return raw
 
 
@@ -285,8 +396,17 @@ def _checked_evaluation_metadata(value: Json) -> Json:
     raw = _evaluation_context(value['linkage'])
     checked_linkage(raw, role=hpo_evaluation_role(2 * len(raw['game_seeds'])),
         schedule=value['schedule'], registry=value['policy_bindings'])
+    config = value['config']
+    spec = config.get('hpo_spec', {})
+    checkpoint = spec.get('operating', {}).get('checkpoint_evaluation', {})
+    opponent = checkpoint.get('opponent', 'heuristic')
+    if raw['schema_version'] >= 3 or opponent != 'heuristic':
+        if resident or spec.get('schema_version') != 6 or checkpoint.get('enabled') is not True:
+            raise ContractError('selectable evaluation baseline requires its active Fresh HPO6 configuration')
+        require_hpo_evaluation_opponent(raw, action_config_v3(config['actions']), opponent)
+        require_original_weighted_evaluation_panel(raw, checkpoint.get('evaluation_game_seeds_sha256'))
     versions = [binding['policy_options']['version'] for binding in value['policy_bindings'].values()
-                if binding['policy_options'] is not None]
+                if binding['model_id'] in ('mlp', 'gru', 'transformer')]
     if value['model_version'] != max(versions):
         raise ContractError('Eval6 model version differs from its frozen neural policies')
     if resident:

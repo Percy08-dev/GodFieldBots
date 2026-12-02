@@ -4,18 +4,20 @@ Decoded historical records are DATA; actual current owners perform every audit.
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from gf_cli.hpo_config import LoadedHPOConfig
 from gf_common.domain import ContractError, Json, canonical, clone, closed, digest, integer
+from gf_common.hpo_progress import ProgressCallback, observe
 
 
 class _ScheduledSeedDoesNotFit(TimeoutError):
@@ -378,7 +380,7 @@ def prepare_campaign(loaded: LoadedHPOConfig, directory: Path, *, mode: str,
                      seed_paths: tuple[Path, ...] = (), progress: str = 'auto') -> Iterator[PreparedCampaign]:
     from gf_cli import hpo
     from gf_cli.hpo_campaign import initialize_campaign
-    from gf_cli.hpo_config import RustPlayerHPOCampaignConfig
+    from gf_cli.hpo_config import RustPlayerHPOCampaignConfig, require_hpo_campaign_action_profile
     from gf_cli.hpo_storage import CampaignStore
     from gf_cli.rust_player_entry import (
         _capture_clock,
@@ -387,7 +389,6 @@ def prepare_campaign(loaded: LoadedHPOConfig, directory: Path, *, mode: str,
         require_native_hpo_model,
         require_native_hpo_storage,
     )
-    from gf_common.card_instance import require_ungrouped_producer
     from gf_common.rust_player import BUILD_KEYS, runtime_binding, validate_campaign_bootstrap
     from gf_models.rust_player import sampling_runtime_identity
     from gf_simulator_client.rust_player_companion import discover_companion
@@ -395,7 +396,7 @@ def prepare_campaign(loaded: LoadedHPOConfig, directory: Path, *, mode: str,
     from gf_training.rust_player_supervision import runtime_producer
     if mode not in ('fresh', 'resume') or mode == 'resume' and seed_paths or progress not in ('auto', 'plain', 'off'):
         raise ContractError('explicit campaign mode/progress; seed settings are fresh-only')
-    require_ungrouped_producer(loaded.base.config.actions)
+    require_hpo_campaign_action_profile(loaded)
     snapshot = campaign_snapshot(loaded)
     load_campaign_snapshot(snapshot)
     config = loaded.config
@@ -603,8 +604,49 @@ def _admission_cursor(control: Any, store: Any, packet: Json, admission: Any) ->
         'current_invocation_id': observation['invocation_id']}, expected_sha256=checksum)
 
 
+class _ProgressArgs(TypedDict, total=False):
+    progress: ProgressCallback
+
+
+def _progress_args(progress: ProgressCallback | None) -> _ProgressArgs:
+    return {} if progress is None else {'progress': progress}
+
+
+def _observe_campaign_run(progress: ProgressCallback | None, config: Any, *, run_id: str,
+                          seed: int, proposal_no: int, state: Json | None, phase: str, run_status: str,
+                          generation: int | None = None, evaluation_kind: str | None = None) -> None:
+    if progress is None or state is None:
+        return
+    with suppress(Exception):  # Optional observation must not affect original custody or execution.
+        facts = {'run_id': run_id, 'model': config.model_id, 'seed': seed, 'proposal_no': proposal_no,
+            'phase': phase, 'run_status': run_status, 'target_updates': config.operating.max_updates,
+            'decision_budget': config.decision_budget,
+            'committed_updates': state.get('updates', state.get('generation', 0)),
+            'committed_used': state.get('used_decisions', 0), 'committed_collected': state.get('collected_decisions')}
+        if evaluation_kind is not None:
+            facts.update(evaluation_generation=generation, evaluation_kind=evaluation_kind,
+                evaluation_games_planned=2 * len(config.evaluation_game_seeds), evaluation_games_archived=0)
+        observe(progress, facts)
+
+
+def _evaluation_progress_args(progress: ProgressCallback | None) -> _ProgressArgs:
+    if progress is None:
+        return {}
+
+    def archived(facts: Json) -> None:
+        if 'game_lifecycle' in facts:
+            return  # Campaign telemetry is aggregate-only.
+        value = dict(facts)
+        if 'transient_games' in value:
+            value['evaluation_games_archived'] = value.pop('transient_games')
+        observe(progress, value)
+
+    return {'progress': archived}
+
+
 def dispatch_campaign_training(control: Any, store: Any, study: Any, proposal: Any,
-                               *, learning_seed: int, materialized: Any, resume: bool = False) -> Json:
+                               *, learning_seed: int, materialized: Any, resume: bool = False,
+                               progress: ProgressCallback | None = None) -> Json:
     """One real bind→OFD transfer→admit→cursor CAS→existing training, no controller."""
     import hashlib
     from types import SimpleNamespace
@@ -660,6 +702,7 @@ def dispatch_campaign_training(control: Any, store: Any, study: Any, proposal: A
             'kind': 'training', 'run_id': materialized.config.run.name, 'evaluation_id': None}
         current = -1
         original_deadlines = None
+        paused: Json = {}
         if resume:
             paused = _paused_run(owner, hpo=True)
             origin, clock = _resume_origin(materialized, owner, bound, hpo_context=context, state=paused,
@@ -677,9 +720,12 @@ def dispatch_campaign_training(control: Any, store: Any, study: Any, proposal: A
         control.bind_operation(packet['operation_path'])  # MUST precede SAME-OFD transfer inside run_hpo.
         if control.operation_sha256 != packet['operation_sha256']:
             raise ContractError('actual bound operation ACK differs from published training')
+        _observe_campaign_run(progress, study.loaded.config, run_id=context['run_id'], seed=learning_seed,
+            proposal_no=actual.number, state=paused, phase='startup', run_status='running')
         return run_hpo(control, control.operation, loaded=packet['loaded'],
             _campaign_parent_scope=scope, _campaign_owner=owner,
-            _campaign_admitted=lambda admission: _admission_cursor(control, store, packet, admission))
+            _campaign_admitted=lambda admission: _admission_cursor(control, store, packet, admission),
+            _progress_factory=None if progress is None else lambda _ownership: progress)
     except BaseException as error:
         try:
             scope.close()
@@ -1211,7 +1257,7 @@ def _finish_campaign_result(control: Any, store: Any, study: Any, *, status: str
 
 
 def _drive_campaign(control: Any, store: Any, study: Any, imports: tuple[Any, ...], *,
-                    soft_finish: float, hard_finish: float) -> str | None:
+                    soft_finish: float, hard_finish: float, progress: ProgressCallback | None = None) -> str | None:
     import asyncio
 
     from gf_cli.hpo import _storage_boundary, next_seed_operation
@@ -1255,7 +1301,7 @@ def _drive_campaign(control: Any, store: Any, study: Any, imports: tuple[Any, ..
                 materialized = materialize_hpo_run(loaded, proposal.settings, learning_seed=seed, run_id=str(uuid.uuid4()))
                 try:
                     dispatch_campaign_training(control, store, study, proposal,
-                        learning_seed=seed, materialized=materialized)
+                        learning_seed=seed, materialized=materialized, **_progress_args(progress))
                 except _ScheduledSeedDoesNotFit:
                     return _finish_campaign_result(control, store, study, status='session_boundary')
                 return None  # Prepared: only Native reap followed by a NEW cold host may continue.
@@ -1263,8 +1309,13 @@ def _drive_campaign(control: Any, store: Any, study: Any, imports: tuple[Any, ..
                 deadline=_audit_deadline(loaded, hard_finish))
             if time.monotonic() >= soft_finish:
                 return _finish_campaign_result(control, store, study, status='session_boundary')
+            if progress is not None:
+                _observe_campaign_run(progress, loaded.config, run_id=training['run_id'], seed=seed,
+                    proposal_no=proposal.number, state=training, phase='evaluate', run_status='complete',
+                    generation=training['generation'], evaluation_kind='final')
             evaluation = asyncio.run(evaluate_rust_seed(store, loaded, campaign, proposal, training, control=control,
-                output=store.directory / 'evaluations' / str(uuid.uuid4()), soft_finish=soft_finish, hard_finish=hard_finish))
+                output=store.directory / 'evaluations' / str(uuid.uuid4()), soft_finish=soft_finish, hard_finish=hard_finish,
+                **_evaluation_progress_args(progress)))
             _index_final_checkpoint(store, loaded, campaign, proposal, training, evaluation, hard_finish=hard_finish)
         aggregate = aggregate_trial_evaluation(store, loaded, campaign, proposal,
             deadline=_audit_deadline(loaded, hard_finish), control=control)
@@ -1285,7 +1336,8 @@ def _index_final_checkpoint(store: Any, loaded: LoadedHPOConfig, campaign: Json,
 
 
 def _evaluate_closed_checkpoint(control: Any, store: Any, study: Any, proposal: Any,
-                                result: Any, awaiting: Json, *, hard_finish: float) -> None:
+                                result: Any, awaiting: Json, *, hard_finish: float,
+                                progress: ProgressCallback | None = None) -> None:
     import asyncio
 
     from gf_cli.hpo import _record_checkpoint_evaluation_error
@@ -1299,17 +1351,22 @@ def _evaluate_closed_checkpoint(control: Any, store: Any, study: Any, proposal: 
     seed = awaiting['learning_seed']
     generation_folder = f'proposals/{proposal.number:06}/seeds/{seed}/checkpoint-evaluations/{generation}'
     start = time.monotonic()
+    if progress is not None:
+        _observe_campaign_run(progress, study.loaded.config, run_id=awaiting['run_id'], seed=seed,
+            proposal_no=proposal.number, state=result._validated_state, phase='evaluate',
+            run_status=result.completion['state'], generation=generation, evaluation_kind='checkpoint')
     try:
         asyncio.run(evaluate_checkpoint(store, study.loaded, study.manifest, proposal,
             directory=Path(awaiting['run_path']), generation=generation,
             output=store.directory / 'evaluations' / str(uuid.uuid4()), deadline=deadline,
-            rust_invocation=result, control=control))
+            rust_invocation=result, control=control, **_evaluation_progress_args(progress)))
     except Exception as error:  # noqa: BLE001 - only a verified diagnostic failure can continue
         _record_checkpoint_evaluation_error(store, study.manifest, path=generation_folder,
             run_id=awaiting['run_id'], generation=generation, started=start, error=error)
 
 
-def _continue_cold_campaign(control: Any, store: Any, study: Any, *, soft_finish: float, hard_finish: float) -> bool:
+def _continue_cold_campaign(control: Any, store: Any, study: Any, *, soft_finish: float, hard_finish: float,
+                            progress: ProgressCallback | None = None) -> bool:
     import asyncio
 
     from gf_cli.config import load_rust_player_effective
@@ -1333,7 +1390,8 @@ def _continue_cold_campaign(control: Any, store: Any, study: Any, *, soft_finish
                 operation = control.operation
                 _record_checkpoint_pause(control, store, result=result,
                     awaiting_sha256=checksum, generation=generation)
-                _evaluate_closed_checkpoint(control, store, study, proposal, result, awaiting, hard_finish=hard_finish)
+                _evaluate_closed_checkpoint(control, store, study, proposal, result, awaiting, hard_finish=hard_finish,
+                    **_progress_args(progress))
                 result.close()
                 if 'parent' in control._borrowed:
                     control.release_parent()
@@ -1343,7 +1401,8 @@ def _continue_cold_campaign(control: Any, store: Any, study: Any, *, soft_finish
                 if now < cutoff:
                     try:
                         dispatch_campaign_training(control, store, study, proposal,
-                            learning_seed=awaiting['learning_seed'], materialized=loaded, resume=True)
+                            learning_seed=awaiting['learning_seed'], materialized=loaded, resume=True,
+                            **_progress_args(progress))
                     except TimeoutError:
                         now = time.monotonic()
                         if now < cutoff or control._phase != 'session' or store.get('supervision/current.json')[0]['phase'] != 'control':
@@ -1359,7 +1418,12 @@ def _continue_cold_campaign(control: Any, store: Any, study: Any, *, soft_finish
                     'kind': 'hpo-proposal-failure', 'proposal_sha256': proposal.sha256, 'reason': reason,
                     'boundary': _checkpoint_time_cap_boundary(checksum, operation, now)})
                 study.fail(proposal, reason)
+                observe(progress, {'phase': 'cleanup', 'run_status': 'incomplete'})
                 return False
+            if progress is not None:
+                _observe_campaign_run(progress, study.loaded.config, run_id=awaiting['run_id'],
+                    seed=awaiting['learning_seed'], proposal_no=proposal.number, state=result._validated_state,
+                    phase='cleanup', run_status=result.completion['state'])
             after_ack = None
             if checkpoint is not None and checkpoint.enabled:
                 from gf_cli.hpo_evaluation import persist_best_checkpoint
@@ -1368,7 +1432,8 @@ def _continue_cold_campaign(control: Any, store: Any, study: Any, *, soft_finish
                     if (generation in checkpoint.updates
                             and result._validated_state is not None
                             and result._validated_state['stop_reason'] == 'update_cap'):
-                        _evaluate_closed_checkpoint(control, store, study, proposal, result, awaiting, hard_finish=hard_finish)
+                        _evaluate_closed_checkpoint(control, store, study, proposal, result, awaiting,
+                            hard_finish=hard_finish, **_progress_args(progress))
                     persist_best_checkpoint(store, study.loaded, study.manifest, proposal,
                         awaiting['learning_seed'], terminal_generation=generation, deadline=hard_finish)
 
@@ -1385,11 +1450,19 @@ def _continue_cold_campaign(control: Any, store: Any, study: Any, *, soft_finish
             training_seed=awaiting['learning_seed'], run_id=awaiting['run_id'], directory=Path(awaiting['run_path']),
             termination=control.cold.physical_termination, deadline=_audit_deadline(study.loaded, hard_finish), completion=result)
         if time.monotonic() < soft_finish:
+            if progress is not None:
+                _observe_campaign_run(progress, study.loaded.config, run_id=training['run_id'],
+                    seed=training['training_seed'], proposal_no=proposal.number, state=training,
+                    phase='evaluate', run_status='complete', generation=training['generation'], evaluation_kind='final')
             evaluation = asyncio.run(evaluate_rust_seed(store, study.loaded, study.manifest, proposal, training, control=control,
                 output=store.directory / 'evaluations' / str(uuid.uuid4()), soft_finish=soft_finish,
-                hard_finish=hard_finish, completion=result))
+                hard_finish=hard_finish, completion=result, **_evaluation_progress_args(progress)))
             _index_final_checkpoint(store, study.loaded, study.manifest, proposal, training, evaluation, hard_finish=hard_finish)
         else:
+            if progress is not None:
+                _observe_campaign_run(progress, study.loaded.config, run_id=training['run_id'],
+                    seed=training['training_seed'], proposal_no=proposal.number, state=training,
+                    phase='cleanup', run_status='complete')
             result.close()
             control.release_parent()
         _clear_success_cursor(control, store, study, cursor, cursor_sha)
@@ -1419,6 +1492,11 @@ def run_campaign(control: Any, operation: Json) -> str | None:
         raise ContractError('actual immutable campaign CONFIG snapshot differs')
     loaded = load_campaign_snapshot(snapshot)
     store = CampaignStore.borrow(control, max_owned_bytes=loaded.config.operating.parent_budget_bytes)
+    progress = None
+    with suppress(Exception):
+        from gf_cli.hpo_progress import campaign_publisher
+
+        progress = campaign_publisher(store, mode=bootstrap['progress'])
     try:
         campaign, _ = store.get('campaign.json')
         study = CampaignStudy(store, loaded, campaign, _control=control)
@@ -1430,9 +1508,11 @@ def run_campaign(control: Any, operation: Json) -> str | None:
         soft, hard = (deadline_seconds(session[key]) for key in ('soft_dispatch_finish_bits', 'hard_session_finish_bits'))
         dispatched = False
         if control._phase == 'cold':
-            dispatched = _continue_cold_campaign(control, store, study, soft_finish=soft, hard_finish=hard)
+            dispatched = _continue_cold_campaign(control, store, study, soft_finish=soft, hard_finish=hard,
+                **_progress_args(progress))
         elif control._phase == 'campaign-return':
             settle_failed_campaign_training(control, store, study)
+            observe(progress, {'phase': 'cleanup', 'run_status': 'failed'})
         elif control._phase == 'session' and control.operation['operation_type'] == 'campaign-continue':
             _adopt_campaign_cursor(control, store, study, session=session, bootstrap=bootstrap, hard_finish=hard)
         else:
@@ -1442,14 +1522,19 @@ def run_campaign(control: Any, operation: Json) -> str | None:
         if not dispatched:
             if control.operation['operation_type'] != 'campaign-continue':
                 _verify_campaign_history(control, store, study, hard_finish=hard)
-            output = _drive_campaign(control, store, study, imports, soft_finish=soft, hard_finish=hard)
+            output = _drive_campaign(control, store, study, imports, soft_finish=soft, hard_finish=hard,
+                **_progress_args(progress))
     except BaseException as error:
+        observe(progress, {'phase': 'cleanup', 'status': 'failed'})
         try:
             store.close()
         except BaseException as cleanup:  # noqa: BLE001 -- retain original error and actual borrower on uncertain close
             vars(error)['rust_player_campaign_store_cleanup_error'] = cleanup
         vars(error)['rust_player_campaign_store'] = store
         raise
+    if output is not None and progress is not None:
+        with suppress(Exception):
+            observe(progress, {'phase': 'cleanup', 'status': json.loads(output)['status']})
     try:
         store.close()  # Positive borrower close before host control close/stdout.
     except BaseException as error:

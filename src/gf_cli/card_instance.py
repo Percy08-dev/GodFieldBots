@@ -22,8 +22,11 @@ from gf_cli.config import (
 )
 from gf_common.artifacts import ArtifactReader
 from gf_common.card_instance import (
+    GROUPED_GENERATOR_V7,
     ActionConfigV3,
     is_corrected_contract,
+    is_grouped_generator,
+    require_ungrouped_producer,
 )
 from gf_common.card_instance_validation import reconcile_replay, replay_closure
 from gf_common.domain import (
@@ -355,13 +358,16 @@ async def _run_corrected(loaded: LoadedConfig, command: str,
     ledger = (ReservationLedger(config.run.global_cuda_budget_bytes, config.run.max_participant_workers)
               if owned_ledger is None else owned_ledger)
     extra: dict[str, Any] = {} if artifact_inputs is None else {"artifact_inputs": artifact_inputs}
+    if _rust_evaluation_data is not None and config.actions.generator == GROUPED_GENERATOR_V7:
+        extra["_grouped_v7_evaluation"] = True
     game_events: list[Json]=[]
     from gf_common.hpo_progress import observe
     def game_observer(value: Json) -> None:
         game_events.append(value)
         observe(progress,{'game_lifecycle':value})
     from gf_common.card_instance import SHARED_SIMULATOR_REVISION
-    diagnose_games=progress is not None or config.actions.action_contract.simulator_revision==SHARED_SIMULATOR_REVISION
+    diagnose_games=((progress is not None and _rust_evaluation_data is None)
+                    or config.actions.action_contract.simulator_revision==SHARED_SIMULATOR_REVISION)
     if diagnose_games:extra['game_observer']=game_observer
     service=None if ledger.service is None else ledger.service.owner
     if service is not None:service._exchange({'command':'METRICS_RESET'})
@@ -903,8 +909,9 @@ def hpo_artifact_budget(loaded: LoadedConfig,bindings: dict[str,RuntimePolicyBin
 def _require_rust_evaluation_storage(loaded: LoadedConfig, plan: Any, job: Any,
                                      artifacts: Any, data: Any) -> None:
     from gf_cli.config import _require_hpo_model4_storage
-    from gf_cli.hpo_config import HPOExperimentConfig
+    from gf_cli.hpo_config import HPOExperimentConfig, require_grouped_hpo_profile
     from gf_cli.hpo_evaluation import HpoEvaluationPlan
+    from gf_common.card_instance_collection import require_original_weighted_evaluation_panel
     from gf_models.card_instance_artifacts import RetainedGameArtifacts
     from gf_training.hpo_gpu_lease import GpuJob
     from gf_training.rust_player_evaluation import RustEvaluationData
@@ -919,8 +926,23 @@ def _require_rust_evaluation_storage(loaded: LoadedConfig, plan: Any, job: Any,
         raise ContractError('explicit schema6 Fresh validation storage required')
     _require_hpo_model4_storage(config, 'evaluate', standalone=False)
     state = json.loads(data._state)
+    original = state['effective_config']
+    checkpoint = config.hpo_spec['operating'].get('checkpoint_evaluation')
+    original_checkpoint = original['hpo_spec']['operating'].get('checkpoint_evaluation')
+    if ('opponent' in (checkpoint or {}) or 'opponent' in (original_checkpoint or {})) and (
+            canonical(checkpoint) != canonical(original_checkpoint)
+            or canonical(asdict(config.actions)) != canonical(original['actions'])):
+        raise ContractError('Fresh evaluation differs from the original scheduled opponent and actions')
+    if isinstance(config.actions, ActionConfigV3) and is_grouped_generator(config.actions.generator):
+        require_grouped_hpo_profile(config)
+        if (config.actions.generator != GROUPED_GENERATOR_V7 or checkpoint is None
+                or checkpoint['enabled'] is not True
+                or canonical(checkpoint) != canonical(original_checkpoint)
+                or canonical(asdict(config.actions)) != canonical(original['actions'])):
+            raise ContractError('grouped evaluation requires its original scheduled v7 actions')
     label, binding = data.policy_binding()
     link = plan.linkage
+    require_original_weighted_evaluation_panel(link, (original_checkpoint or {}).get('evaluation_game_seeds_sha256'))
     parent = link['left_parent']
     if data.checkpoint_receipt_sha256 is None:
         proof_ok = (link['purpose'] == 'objective'
@@ -963,9 +985,9 @@ async def collect_hpo_evaluation(loaded: LoadedConfig, plan: HpoEvaluationPlan, 
                                _cleanup_observation: _HpoEvaluationCleanupObservation, progress: Any = None,
                                _rust_evaluation_data: Any = None) -> PackedRunResult:
     from gf_cli.hpo_evaluation import _HpoEvaluationCleanupObservation
-    from gf_common.card_instance import require_ungrouped_producer
 
-    require_ungrouped_producer(loaded.config.actions)
+    if _rust_evaluation_data is None:
+        require_ungrouped_producer(loaded.config.actions)
     if type(_cleanup_observation) is not _HpoEvaluationCleanupObservation:
         raise ContractError('actual invocation-bound evaluation cleanup observation required')
     observation = _cleanup_observation
@@ -1021,11 +1043,13 @@ async def _collect_hpo_evaluation(loaded: LoadedConfig,plan: HpoEvaluationPlan,*
             or config.storage.budget_mib*1024**2>op['collector_budget_bytes']):
         raise ContractError('evaluation actual resource/storage limits differ from sole HPO spec')
     bindings=plan.bindings
-    neural={name for name,value in bindings.items() if value.policy_options is not None}
-    for value in bindings.values():
-        if value.policy_options is not None:
-            artifact_inputs.require_options(value.model_id,value.policy_options)
+    neural: set[str] = set()
+    for name, value in bindings.items():
+        if value.model_id in ('mlp', 'gru', 'transformer'):
             _require_hpo_evaluation_policy(value)
+            assert value.policy_options is not None
+            artifact_inputs.require_options(value.model_id,value.policy_options)
+            neural.add(name)
     owned=artifact_inputs.finalize(deadline=min(plan.execution_deadline,plan.work_deadline))
     if set(owned['policies'])!=neural:
         raise ContractError('evaluation borrowed owner differs from exact frozen role bindings')

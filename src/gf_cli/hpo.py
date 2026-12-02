@@ -116,7 +116,9 @@ def validate(loaded: LoadedHPOConfig, *, storage_probe: bool = True) -> Json:
 def _conditions(loaded: LoadedHPOConfig) -> Json:
     """Measure source/binary facts without Torch/device allocation or gameplay."""
     from gf_common.card_instance import reviewed_specs
+    from gf_common.card_instance_collection import hpo_evaluation_baseline_fields
     from gf_common.card_instance_rules import card_instance_rules, rule_signature
+    from gf_common.hpo_checkpoint_evaluation import checkpoint_evaluation_opponent
     from gf_models.arrays import sha256
     from gf_models.structured_binding import child_cuda_visibility
     from gf_simulator_client.card_instance_runtime import CardInstanceRuntimeEvidence
@@ -146,6 +148,12 @@ def _conditions(loaded: LoadedHPOConfig) -> Json:
     if measured['schema_version']==2:value['integration_identity']['source_dirty']=measured['source']['dirty']
     if loaded.config.schema_version == 6:
         value['evaluation_runtime'] = None  # Explicit existing legacy-fresh evaluation, not Rust training runtime.
+        baseline = hpo_evaluation_baseline_fields(config.actions,
+            checkpoint_evaluation_opponent(loaded.config.checkpoint_evaluation), checkpoint=False)
+        if 'baseline_opponent' in baseline:
+            value['evaluation_opponent'] = baseline['baseline_opponent']
+        if 'baseline_opponents' in baseline:
+            value['evaluation_opponents'] = baseline['baseline_opponents']
     elif hasattr(loaded.config,'runtime'):
         value['evaluation_runtime'] = evaluation_runtime(loaded.config)
     if loaded.config.schema_version==5:

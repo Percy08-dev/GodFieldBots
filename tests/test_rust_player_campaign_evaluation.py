@@ -1,5 +1,7 @@
 """Fresh schema6 composition DATA tests; no jobs, gameplay or native authority."""
 import asyncio
+import uuid
+from collections import Counter
 from dataclasses import asdict, replace
 
 import pytest
@@ -7,12 +9,19 @@ import pytest
 from gf_common.domain import ContractError, RuntimePolicyBinding, digest
 
 
-def campaign_inputs(tmp_path):
+def campaign_inputs(tmp_path, *, refresh=False, shares=None, pair_count=None):
     from gf_cli.hpo_config import campaign_config
     from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT
     from gf_training.hpo_config import effective_settings
     from tests.test_rust_player_config import RUN_ID, campaign_raw
-    loaded = campaign_config(campaign_raw(), origin=tmp_path)
+    raw = campaign_raw()
+    if refresh or shares is not None:
+        raw['operating']['checkpoint_evaluation'] = {
+            'enabled': True, 'wall_seconds': 100,
+            'opponent': shares if shares is not None else 'heuristic_refresh'}
+    if pair_count is not None:
+        raw['evaluation_game_seeds'] = [str(uuid.UUID(int=i + 1)) for i in range(pair_count)]
+    loaded = campaign_config(raw, origin=tmp_path)
     settings = effective_settings(loaded.config.model, loaded.config.training, {}, layout=CORRECTED_CARD_INSTANCE_LAYOUT)
     training = {'run_id': RUN_ID, 'training_seed': 17, 'run_path': '/parents/' + RUN_ID,
         'generation': 2, 'generation_sha256': 'a' * 64, 'inference_sha256': 'b' * 64,
@@ -41,6 +50,243 @@ def test_schema6_fresh_plan_uses_original_schedule_and_unextended_durations(tmp_
     assert len(plan.groups) == len(loaded.config.evaluation_game_seeds)
     assert plan.bindings[parent['policy_label']] == binding
     assert projected.sha256 == digest(asdict(projected.config))
+
+
+@pytest.mark.parametrize('checkpoint', [True, False])
+def test_schema6_refresh_binds_both_seats_and_the_saved_parent_purpose(tmp_path, checkpoint):
+    from gf_cli.hpo_config import materialize_hpo_run
+    from gf_cli.hpo_evaluation import _checkpoint_projection_config
+    from gf_cli.rust_player_evaluation import (
+        _expected_fresh_linkage,
+        _fresh_evaluation_plan,
+        _project_fresh_config,
+    )
+    from gf_common.card_instance_collection import (
+        HPO_EVALUATION_CORE_FIELDS,
+        checked_hpo_evaluation_metadata,
+        hpo_evaluation_groups,
+    )
+    from gf_common.card_instance_rules import card_instance_rules
+    from gf_common.domain import clone
+    from gf_common.refresh_heuristic import RefreshOptions, refresh_policy_label
+    from gf_common.schedule import serialize_schedule
+
+    loaded, settings, training, parent, binding = campaign_inputs(tmp_path, refresh=True)
+    output = tmp_path / 'panel'
+    if checkpoint:
+        parent['checkpoint_receipt_sha256'] = parent.pop('source_receipt_sha256')
+        base = materialize_hpo_run(loaded, settings, learning_seed=17, run_id=training['run_id'])
+        projected = _checkpoint_projection_config(
+            base, loaded, output=output, evaluation_id='evaluation', wall_seconds=100)
+    else:
+        projected = _project_fresh_config(loaded, settings, training, output=output,
+            evaluation_id='evaluation', started=100., hard_finish=100. + loaded.config.run_wall_seconds)
+    plan = _fresh_evaluation_plan(loaded, {'campaign_id': 'campaign', 'conditions_sha256': 'd' * 64},
+        parent, binding, projected, output=output, evaluation_id='evaluation', ticket='e' * 32, started=100.)
+    link = plan.linkage
+    options = RefreshOptions(version='1', attack_threshold=12)
+    actions = loaded.base.config.actions
+    label = refresh_policy_label(actions, card_instance_rules(), options)
+    opponent = RuntimePolicyBinding('heuristic_refresh', asdict(options))
+    assert plan.bindings[label] == opponent
+    assert link['schema_version'] == 3
+    assert link['purpose'] == ('checkpoint' if checkpoint else 'objective')
+    assert link['baseline_opponent'] == {'policy_label': label, **asdict(opponent)}
+    assert tuple(group.seed for group in plan.groups) == loaded.config.evaluation_game_seeds
+    for group in plan.groups:
+        left, right = group.episodes
+        assert left.policies == (parent['policy_label'], label)
+        assert right.policies == left.policies[::-1]
+        assert right.sampling_seeds == left.sampling_seeds[::-1]
+
+    receipt = 'checkpoint_receipt_sha256' if checkpoint else 'source_receipt_sha256'
+    facts = (link['campaign_id'], link['evaluation_id'], link['gpu_ticket'], link['conditions_sha256'],
+        tuple(parent[key] for key in ('run_id', 'run_path', 'training_seed', 'generation',
+              'generation_sha256', 'inference_sha256', receipt, 'policy_label')),
+        link['policy_registry_digest'], link['schedule_digest'])
+    assert _expected_fresh_linkage(loaded, facts, checkpoint=checkpoint) == link
+    wrong_parent = {**parent}
+    wrong_parent['source_receipt_sha256' if checkpoint else 'checkpoint_receipt_sha256'] = wrong_parent.pop(receipt)
+    with pytest.raises(ContractError):
+        hpo_evaluation_groups({**link, 'left_parent': wrong_parent})
+
+    metadata = dict.fromkeys(HPO_EVALUATION_CORE_FIELDS)
+    metadata.update(schema_version=6, model_version='4', collection_role='hpo-evaluation',
+        source_eligibility='not-authorized-by-collection-metadata', config=projected.effective,
+        config_hash=projected.sha256, linkage=link, journal_schema_version=6,
+        derived_schema_version=6, participant_protocol_version=3, candidate_codec='candidate-columns-v2',
+        schedule=serialize_schedule(plan.groups, 4), policy_bindings={
+            label: asdict(role) for label, role in plan.bindings.items()})
+    assert checked_hpo_evaluation_metadata(metadata) is metadata
+    changed = clone(projected.effective)
+    del changed['hpo_spec']['operating']['checkpoint_evaluation']['opponent']
+    with pytest.raises(ContractError, match='baseline differs'):
+        checked_hpo_evaluation_metadata({**metadata, 'config': changed, 'config_hash': digest(changed)})
+
+
+@pytest.mark.parametrize(('refresh', 'shares', 'other_shares', 'panel_change'), [
+    (True, None, None, None), (False, None, None, None),
+    (False, {'heuristic': 0.75, 'heuristic_refresh': 0.25}, {'heuristic': 0.5, 'heuristic_refresh': 0.5}, None),
+    (False, {'heuristic': 0.75, 'heuristic_refresh': 0.25}, None, 'reorder'),
+    (False, {'heuristic': 0.75, 'heuristic_refresh': 0.25}, None, 'reduce'),
+])
+def test_fresh_collector_binds_opponent_to_actual_parent_configuration(
+        tmp_path, monkeypatch, refresh, shares, other_shares, panel_change):
+    import time
+    from pathlib import Path
+
+    from gf_cli.card_instance import _require_rust_evaluation_storage
+    from gf_cli.hpo_config import materialize_hpo_run
+    from gf_cli.hpo_evaluation import _checkpoint_projection_config
+    from gf_cli.rust_player_evaluation import _fresh_evaluation_plan
+    from gf_common.domain import canonical
+    from gf_models.card_instance_artifacts import RetainedGameArtifacts
+    from gf_simulator_client.structured_resources import ReservationLedger
+    from gf_training.hpo_gpu_lease import GpuJob
+    from gf_training.rust_player_evaluation import RustEvaluationData
+
+    loaded, settings, training, parent, binding = campaign_inputs(
+        tmp_path, refresh=refresh, shares=shares, pair_count=4 if panel_change else None)
+    parent['checkpoint_receipt_sha256'] = parent.pop('source_receipt_sha256')
+    original = materialize_hpo_run(loaded, settings, learning_seed=17, run_id=training['run_id'])
+    output = tmp_path / 'panel'
+    projected = _checkpoint_projection_config(
+        original, loaded, output=output, evaluation_id='evaluation', wall_seconds=100)
+    plan = _fresh_evaluation_plan(loaded, {'campaign_id': 'campaign', 'conditions_sha256': 'd' * 64},
+        parent, binding, projected, output=output, evaluation_id='evaluation', ticket='e' * 32,
+        started=time.monotonic())
+    job = GpuJob.__new__(GpuJob)
+    job._admission = {'ticket': 'e' * 32, 'context': {'campaign_id': 'campaign', 'operation_id': 'evaluation',
+        'kind': 'evaluation', 'run_id': parent['run_id'], 'evaluation_id': 'evaluation'}}
+    job._ledger = ReservationLedger(global_cuda_bytes=1024, max_workers=4)
+    monkeypatch.setattr(GpuJob, '_require_open', lambda self: None)
+
+    artifacts = RetainedGameArtifacts.__new__(RetainedGameArtifacts)
+    data = RustEvaluationData.__new__(RustEvaluationData)
+    data.job, data.provider = job, artifacts
+    data.directory = Path(parent['run_path'])
+    data.binding = {**parent, 'token': job.ticket}
+    data.checkpoint_receipt_sha256 = parent['checkpoint_receipt_sha256']
+    data._state = canonical({'seed': 17, 'effective_config': original.effective}).encode()
+    monkeypatch.setattr(RustEvaluationData, 'require', lambda self: None)
+    monkeypatch.setattr(RustEvaluationData, 'policy_binding', lambda self: (parent['policy_label'], binding))
+    _require_rust_evaluation_storage(projected, plan, job, artifacts, data)
+
+    if panel_change:
+        seeds = loaded.config.evaluation_game_seeds
+        changed = seeds[::-1] if panel_change == 'reorder' else seeds[:1]
+        alternate = replace(loaded, config=replace(loaded.config, evaluation_game_seeds=changed))
+        forged_projection = _checkpoint_projection_config(
+            original, alternate, output=output, evaluation_id='evaluation', wall_seconds=100)
+        forged_plan = _fresh_evaluation_plan(alternate, {'campaign_id': 'campaign', 'conditions_sha256': 'd' * 64},
+            parent, binding, forged_projection, output=output, evaluation_id='evaluation', ticket='e' * 32,
+            started=time.monotonic())
+        assert tuple(group.seed for group in forged_plan.groups) == changed
+        with pytest.raises(ContractError, match='original.*GameSeed panel'):
+            _require_rust_evaluation_storage(forged_projection, forged_plan, job, artifacts, data)
+        return
+
+    other, other_settings, *_ = campaign_inputs(tmp_path, refresh=not refresh, shares=other_shares)
+    change = materialize_hpo_run(other, other_settings, learning_seed=17, run_id=training['run_id'])
+    data._state = canonical({'seed': 17, 'effective_config': change.effective}).encode()
+    with pytest.raises(ContractError, match='original.*opponent'):
+        _require_rust_evaluation_storage(projected, plan, job, artifacts, data)
+
+
+@pytest.mark.parametrize(('pair_count', 'shares', 'expected'), [
+    (4, {'heuristic': 0.75, 'heuristic_refresh': 0.25}, {'heuristic': 3, 'heuristic_refresh': 1}),
+    (3, {'heuristic_refresh': 0.5, 'heuristic': 0.5}, {'heuristic': 2, 'heuristic_refresh': 1}),
+    (1, {'heuristic': 0.1, 'heuristic_refresh': 0.9}, {'heuristic_refresh': 1}),
+])
+def test_weighted_fresh_pairs_are_stable_and_bind_only_scheduled_roles(tmp_path, pair_count, shares, expected):
+    from gf_cli.hpo_config import materialize_hpo_run
+    from gf_cli.hpo_evaluation import (
+        _checkpoint_projection_config,
+        _read_checkpoint_panel,
+        verify_saved_evaluation,
+    )
+    from gf_cli.rust_player_evaluation import (
+        _expected_fresh_linkage,
+        _fresh_evaluation_plan,
+        _project_fresh_config,
+    )
+    from gf_common.card_instance_collection import (
+        HPO_EVALUATION_CORE_FIELDS,
+        checked_hpo_evaluation_metadata,
+        hpo_evaluation_groups,
+    )
+    from gf_common.domain import clone
+    from gf_common.schedule import serialize_schedule
+
+    loaded, settings, training, parent, binding = campaign_inputs(tmp_path, shares=shares, pair_count=pair_count)
+    base = materialize_hpo_run(loaded, settings, learning_seed=17, run_id=training['run_id'])
+    plans = []
+    for checkpoint in (False, True):
+        output = tmp_path / 'panel'
+        evaluation_id = 'checkpoint' if checkpoint else 'objective'
+        if checkpoint:
+            parent['checkpoint_receipt_sha256'] = parent.pop('source_receipt_sha256')
+            projected = _checkpoint_projection_config(
+                base, loaded, output=output, evaluation_id=evaluation_id, wall_seconds=100)
+        else:
+            projected = _project_fresh_config(loaded, settings, training, output=output,
+                evaluation_id=evaluation_id, started=100., hard_finish=100. + loaded.config.run_wall_seconds)
+        plan = _fresh_evaluation_plan(loaded, {'campaign_id': 'campaign', 'conditions_sha256': 'd' * 64},
+            parent, binding, projected, output=output, evaluation_id=evaluation_id, ticket='e' * 32, started=100.)
+        plans.append(plan)
+        link = plan.linkage
+        assert link['schema_version'] == 4 and link['purpose'] == evaluation_id
+        assert {name: row['weight'] for name, row in link['baseline_opponents'].items()} == shares
+        reordered = dict(reversed(tuple(link['baseline_opponents'].items())))
+        assert hpo_evaluation_groups({**link, 'baseline_opponents': reordered}) == plan.groups
+        assert tuple(group.seed for group in plan.groups) == loaded.config.evaluation_game_seeds
+        counts = Counter()
+        used_labels = {parent['policy_label']}
+        for group in plan.groups:
+            left, right = group.episodes
+            assert right.policies == left.policies[::-1]
+            assert right.sampling_seeds == left.sampling_seeds[::-1]
+            label = left.policies[1]
+            counts[plan.bindings[label].model_id] += 1
+            used_labels.add(label)
+        assert counts == expected and set(plan.bindings) == used_labels
+        receipt = 'checkpoint_receipt_sha256' if checkpoint else 'source_receipt_sha256'
+        facts = (link['campaign_id'], link['evaluation_id'], link['gpu_ticket'], link['conditions_sha256'],
+            tuple(parent[key] for key in ('run_id', 'run_path', 'training_seed', 'generation',
+                  'generation_sha256', 'inference_sha256', receipt, 'policy_label')),
+            link['policy_registry_digest'], link['schedule_digest'])
+        assert _expected_fresh_linkage(loaded, facts, checkpoint=checkpoint) == link
+
+        metadata = dict.fromkeys(HPO_EVALUATION_CORE_FIELDS)
+        metadata.update(schema_version=6, model_version='4', collection_role='hpo-evaluation',
+            source_eligibility='not-authorized-by-collection-metadata', config=projected.effective,
+            config_hash=projected.sha256, linkage=link, journal_schema_version=6,
+            derived_schema_version=6, participant_protocol_version=3, candidate_codec='candidate-columns-v2',
+            schedule=serialize_schedule(plan.groups, 4), policy_bindings={
+                label: asdict(role) for label, role in plan.bindings.items()})
+        assert checked_hpo_evaluation_metadata(metadata) is metadata
+        if pair_count == 4:
+            reordered_panel = {**link, 'game_seeds': link['game_seeds'][::-1]}
+            schedule = serialize_schedule(hpo_evaluation_groups(reordered_panel), 4)
+            reordered_panel['schedule_digest'] = digest(schedule)
+            with pytest.raises(ContractError, match='original.*GameSeed panel'):
+                checked_hpo_evaluation_metadata({**metadata, 'linkage': reordered_panel, 'schedule': schedule})
+            with pytest.raises(ContractError, match='original.*GameSeed panel'):
+                verify_saved_evaluation(tmp_path / 'missing', loaded, reordered_panel, deadline=200.)
+            with pytest.raises(ContractError, match='original.*GameSeed panel'):
+                _read_checkpoint_panel(loaded, {'linkage': reordered_panel}, deadline=200.)
+        if pair_count == 1:
+            alternate = clone(link)
+            alternate['baseline_opponents']['heuristic']['weight'] = 0.2
+            alternate['baseline_opponents']['heuristic_refresh']['weight'] = 0.8
+            assert hpo_evaluation_groups(alternate) == plan.groups
+            with pytest.raises(ContractError, match='baseline differs'):
+                checked_hpo_evaluation_metadata({**metadata, 'linkage': alternate})
+        altered = clone(projected.effective)
+        del altered['hpo_spec']['operating']['checkpoint_evaluation']['opponent']
+        with pytest.raises(ContractError, match='baseline differs'):
+            checked_hpo_evaluation_metadata({**metadata, 'config': altered, 'config_hash': digest(altered)})
+    assert plans[0].groups == plans[1].groups
 
 
 @pytest.mark.parametrize('finish', [99., 101., float('nan'), float('inf')])

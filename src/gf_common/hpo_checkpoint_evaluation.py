@@ -5,14 +5,33 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import asdict, dataclass, field
+from fractions import Fraction
 from itertools import pairwise
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
-from gf_common.domain import ContractError, canonical, closed, integer
+from gf_common.card_instance import ActionConfigV3
+from gf_common.card_instance_rules import card_instance_rules
+from gf_common.domain import (
+    ActionConfig,
+    ContractError,
+    RuntimePolicyBinding,
+    canonical,
+    closed,
+    digest,
+    integer,
+)
+from gf_common.refresh_heuristic import RefreshOptions, refresh_policy_label
+
+if TYPE_CHECKING:
+    from gf_common.structured import ActionConfigV2
 
 _DEFAULT_UPDATES = (0, 100, 250, 500, 1000, 2000, 3000, 5000, 7500, 10000)
 _OPTIONAL_FIELDS = {"updates", "retain_updates", "final_test_game_seeds"}
+_HPO6_OPTIONAL_FIELDS = {"game_concurrency", "opponent"}
 _PANEL_DIGEST = "evaluation_game_seeds_sha256"
+_EVALUATION_REFRESH = RefreshOptions(version="1", attack_threshold=12)
+_OPPONENT_IDS = {"heuristic", "heuristic_refresh"}
+type EvaluationOpponent = str | dict[str, float]
 
 
 @dataclass(frozen=True)
@@ -27,6 +46,84 @@ class HPOCheckpointEvaluationConfig:
 @dataclass(frozen=True)
 class BoundedHPOCheckpointEvaluationConfig(HPOCheckpointEvaluationConfig):
     game_concurrency: int
+
+
+@dataclass(frozen=True)
+class RefreshHPOCheckpointEvaluationConfig(HPOCheckpointEvaluationConfig):
+    opponent: Literal["heuristic_refresh"] = field(default="heuristic_refresh", init=False)
+
+
+@dataclass(frozen=True)
+class BoundedRefreshHPOCheckpointEvaluationConfig(
+    BoundedHPOCheckpointEvaluationConfig, RefreshHPOCheckpointEvaluationConfig
+):
+    pass
+
+
+@dataclass(frozen=True)
+class WeightedHPOCheckpointEvaluationConfig(HPOCheckpointEvaluationConfig):
+    opponent: dict[str, float]
+
+
+@dataclass(frozen=True)
+class BoundedWeightedHPOCheckpointEvaluationConfig(
+    BoundedHPOCheckpointEvaluationConfig, WeightedHPOCheckpointEvaluationConfig
+):
+    pass
+
+
+def normalize_evaluation_opponent(value: Any) -> EvaluationOpponent:
+    if type(value) is str and value in _OPPONENT_IDS:
+        return value
+    if type(value) is not dict or not value or not value.keys() <= _OPPONENT_IDS:
+        raise ContractError("checkpoint_evaluation.opponent requires heuristic or heuristic_refresh shares")
+    if any(type(weight) not in (int, float) or not 0 <= weight <= 1 for weight in value.values()):
+        raise ContractError("checkpoint_evaluation.opponent weights must be numbers between 0 and 1")
+    if sum(Fraction(str(weight)) for weight in value.values()) != 1:
+        raise ContractError("checkpoint_evaluation.opponent weights must sum to 1")
+    positive = {name: float(weight) for name, weight in sorted(value.items()) if weight > 0}
+    return next(iter(positive)) if len(positive) == 1 else positive
+
+
+def checkpoint_evaluation_opponent(config: HPOCheckpointEvaluationConfig | None) -> EvaluationOpponent:
+    if isinstance(config, (RefreshHPOCheckpointEvaluationConfig, WeightedHPOCheckpointEvaluationConfig)):
+        return config.opponent
+    return "heuristic"
+
+
+def evaluation_opponent_pair_ids(opponent: EvaluationOpponent, pair_count: int) -> tuple[str, ...]:
+    """Allocate whole seat-swap pairs to the frozen comparator selection."""
+    if isinstance(opponent, str):
+        return (opponent,) * pair_count
+    quotas = {name: Fraction(str(weight)) * pair_count for name, weight in opponent.items()}
+    counts = {name: int(quota) for name, quota in quotas.items()}
+    remainders = sorted(quotas, key=lambda name: (counts[name] - quotas[name], name))
+    for name in remainders[:pair_count - sum(counts.values())]:
+        counts[name] += 1
+    positions = sorted(range(pair_count), key=lambda index: digest({
+        "recipe": "hpo-evaluation-opponent-allocation-v1", "panel_index": index,
+    }))
+    by_index = dict(zip(positions, (name for name in sorted(counts) for _ in range(counts[name])), strict=True))
+    return tuple(by_index[index] for index in range(pair_count))
+
+
+def scheduled_evaluation_opponent_bindings(actions: ActionConfig | ActionConfigV2 | ActionConfigV3,
+                                           opponent: EvaluationOpponent,
+                                           pair_count: int) -> dict[str, RuntimePolicyBinding]:
+    names = sorted(set(evaluation_opponent_pair_ids(opponent, pair_count)))
+    return dict(evaluation_opponent_binding(actions, name) for name in names)
+
+
+def evaluation_opponent_binding(actions: ActionConfig | ActionConfigV2 | ActionConfigV3,
+                                opponent: str) -> tuple[str, RuntimePolicyBinding]:
+    if opponent == "heuristic":
+        return "heuristic-card-instance-v2", RuntimePolicyBinding("heuristic")
+    if opponent == "heuristic_refresh":
+        options = _EVALUATION_REFRESH
+        # The refresh identity function checks the exact corrected action configuration.
+        return (refresh_policy_label(cast(ActionConfigV3, actions), card_instance_rules(), options),
+                RuntimePolicyBinding("heuristic_refresh", asdict(options)))
+    raise ContractError("checkpoint_evaluation.opponent requires heuristic or heuristic_refresh")
 
 
 def checkpoint_evaluation_concurrency(config: HPOCheckpointEvaluationConfig | None,
@@ -79,9 +176,10 @@ def checkpoint_evaluation_config(value: Any, *, schema_version: int, max_updates
         return None
     if schema_version not in (4, 5, 6):
         raise ContractError("checkpoint_evaluation requires HPO campaign schema 4, 5 or 6")
-    optional = _OPTIONAL_FIELDS | ({"game_concurrency"} if schema_version == 6 else set())
+    optional = _OPTIONAL_FIELDS | (_HPO6_OPTIONAL_FIELDS if schema_version == 6 else set())
     if set(value) - {"enabled", "wall_seconds"} - optional:
         raise ContractError("unknown checkpoint_evaluation setting")
+    opponent = normalize_evaluation_opponent(value.get("opponent", "heuristic"))
     wall: Any = value.get("wall_seconds")
     if type(wall) not in (int, float) or not 0 < wall <= run_wall_seconds:
         raise ContractError("checkpoint_evaluation.wall_seconds must be positive and within run_wall_seconds")
@@ -97,8 +195,17 @@ def checkpoint_evaluation_config(value: Any, *, schema_version: int, max_updates
         if training_concurrency is None:
             raise ContractError("evaluation game_concurrency requires the original training width")
         width = integer(value["game_concurrency"], 1, training_concurrency)
-        return BoundedHPOCheckpointEvaluationConfig(float(wall), updates, retained, holdout, width)
-    return HPOCheckpointEvaluationConfig(float(wall), updates, retained, holdout)
+        if isinstance(opponent, dict):
+            return BoundedWeightedHPOCheckpointEvaluationConfig(
+                float(wall), updates, retained, holdout, opponent=opponent, game_concurrency=width)
+        bounded = (BoundedRefreshHPOCheckpointEvaluationConfig if opponent == "heuristic_refresh"
+                   else BoundedHPOCheckpointEvaluationConfig)
+        return bounded(float(wall), updates, retained, holdout, width)
+    if isinstance(opponent, dict):
+        return WeightedHPOCheckpointEvaluationConfig(float(wall), updates, retained, holdout, opponent)
+    normalized = (RefreshHPOCheckpointEvaluationConfig if opponent == "heuristic_refresh"
+                  else HPOCheckpointEvaluationConfig)
+    return normalized(float(wall), updates, retained, holdout)
 
 
 def require_checkpoint_evaluation_room(config: HPOCheckpointEvaluationConfig, *, finalization_seconds: float) -> None:
@@ -111,7 +218,7 @@ def persisted_checkpoint_evaluation(value: Any, *, schema_version: int, max_upda
                                     training_concurrency: int | None = None) -> HPOCheckpointEvaluationConfig:
     """Read an active effective-run block, which binds the campaign panel by digest."""
     raw = closed(value, {"enabled", "wall_seconds", _PANEL_DIGEST} | _OPTIONAL_FIELDS,
-                 {"game_concurrency"} if schema_version == 6 else set())
+                 _HPO6_OPTIONAL_FIELDS if schema_version == 6 else set())
     panel = raw[_PANEL_DIGEST]
     if type(panel) is not str or re.fullmatch(r"[0-9a-f]{64}", panel) is None:
         raise ContractError("checkpoint_evaluation requires the original evaluation_game_seeds_sha256")
