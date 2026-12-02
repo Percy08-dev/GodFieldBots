@@ -164,6 +164,8 @@ class RustPlayerRuntime:
         self._holds: dict[tuple[str, str, str], list[str]] = {}
         self._active_routes: dict[tuple[str, str, str], int] = {}
         self._game_admission_attempts: set[tuple[str, str, str]] = set()
+        self._admission_attempt_lock = threading.Lock()
+        self._pending_prejoin_keys: tuple[tuple[str, str, str], ...] | None = None
         self._settled = threading.Condition()
         self._service_thread: threading.Thread | None = None
         self._prefetch_worker_started = False
@@ -436,7 +438,7 @@ class RustPlayerRuntime:
                 if prefetch is not None:
                     prefetch.join()
 
-    def start(self, games: list[dict[str, Any]]) -> None:
+    def start(self, games: list[dict[str, Any]], *, prejoin: bool = False) -> None:
         """Admit a precomputed wave under its original absolute deadlines.
 
         Each game carries cleanup_deadline bounded by the supervised cooperative
@@ -448,6 +450,8 @@ class RustPlayerRuntime:
         with self._lock:
             if self._joined or self._joining or self._quiesced:
                 raise ContractError("native runtime admission closed")
+            if self._pending_prejoin_keys is not None:
+                raise ContractError("native prejoin wave awaiting Journal activation")
             games = [
                 {**game, "policies": [dict(policy) for policy in game["policies"]]}
                 for game in games
@@ -529,17 +533,32 @@ class RustPlayerRuntime:
                     target=self._serve, name="gf-player-inference"
                 )
                 self._service_thread.start()
-            self._game_admission_attempts.update(
-                (game["run"], game["trial"], game["episode"]) for game in games)
-            self._native.start(canonical(games).encode())
+            keys = tuple((game["run"], game["trial"], game["episode"]) for game in games)
+            if prejoin:
+                self._native._start_prejoin(canonical(games).encode())
+                self._pending_prejoin_keys = keys
+            else:
+                with self._admission_attempt_lock:
+                    self._game_admission_attempts.update(keys)
+                self._native.start(canonical(games).encode())
+
+    def activate_prejoin(self) -> None:
+        with self._lock:
+            keys = self._pending_prejoin_keys
+            if keys is None:
+                raise ContractError("native prejoin wave is absent")
+            self._native._activate_prejoin()
+            with self._admission_attempt_lock:
+                self._game_admission_attempts.update(keys)
+            self._pending_prejoin_keys = None
 
     def episode_admission_attempted(self, episode: str) -> bool:
         """Compatibility-only text observation; Source uses full context keys."""
-        with self._lock:
+        with self._admission_attempt_lock:
             return any(key[2] == episode for key in self._game_admission_attempts)
 
     def game_admission_attempted(self, run: str, trial: str, episode: str) -> bool:
-        with self._lock:
+        with self._admission_attempt_lock:
             return (run, trial, episode) in self._game_admission_attempts
 
     def next_storage(self, deadline: float) -> Any:

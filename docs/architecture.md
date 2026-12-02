@@ -287,6 +287,11 @@ execution receipt. The mailbox owner governs publication and readiness of
 the complete cohort. Journal-only initial search state is materialized on
 first use by the wire path. Actor search retains the RNG owned by the game.
 
+[ADR0101](adr/0101-overlap-journal-and-shared-create.md) allows the same
+v7 game actor to complete Create while Journal registration runs. A shared
+admission signal releases Join only after the complete cohort is validated and
+assigned. The original actor and managed server own cleanup of their Create work.
+
 [ADR0096](adr/0096-actor-journal-terminal-encoding.md) moves encoding for this
 actor-owned path to the end of each game. During play the actor owns an
 append-only event bank per seat and binds the candidate table, selection,

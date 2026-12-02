@@ -5,7 +5,7 @@ use super::{
     ensure, error,
     game::{
         self, GameReport, GameSpec,
-        storage::{Mailbox, RecordingAccount, StorageBundle, rollout::ActorJournal},
+        storage::{Mailbox, RecordingAccount, StorageBundle, rollout::{ActorJournal, ActorJournals}},
     },
     http, is_grouped_generator,
     numeric::ServingRecipe,
@@ -28,7 +28,7 @@ use std::{
     },
     thread::JoinHandle,
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 #[derive(Default)]
 pub struct Cancellation {
@@ -148,6 +148,47 @@ impl Drop for WorkerRetirement {
 struct ScheduledGame {
     spec: GameSpec,
     journal: Option<ActorJournal>,
+    prejoin: Option<game::PrejoinAdmission>,
+}
+
+struct PrejoinWave {
+    owner: Arc<ActorJournals>,
+    games: Vec<GameSpec>,
+    assignments: Vec<oneshot::Sender<ActorJournal>>,
+    join_release: watch::Sender<bool>,
+    deadline: f64,
+}
+
+impl PrejoinWave {
+    fn activate(self, storage: &Mailbox, cancel: &Cancellation) -> Result<()> {
+        if monotonic() >= self.deadline {
+            return Err(Error::Deadline);
+        }
+        let journals = storage.with_open_actor_journals(&self.owner, || self.owner.claim(&self.games))?;
+        ensure(
+            journals.len() == self.assignments.len(),
+            "prejoin Journal assignment count differs",
+        )?;
+        // The retained validated specs are the same wave sent to the actors.
+        // Validate every context before assigning any Journal.
+        for (journal, game) in journals.iter().zip(&self.games) {
+            journal.check_context(game)?;
+        }
+        for (assign, journal) in self.assignments.into_iter().zip(journals) {
+            assign.send(journal).map_err(|_| error("prejoin actor ended before Journal assignment"))?;
+        }
+        // Join can begin only after every assignment succeeds. This short
+        // transition serializes with closing or replacing the mailbox owner.
+        storage.with_open_actor_journals(&self.owner, || {
+            if monotonic() >= self.deadline {
+                return Err(Error::Deadline);
+            }
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            self.join_release.send(true).map_err(|_| Error::Cancelled)
+        })
+    }
 }
 
 struct Lifecycle {
@@ -158,6 +199,7 @@ struct Lifecycle {
     joined: bool,
     next: usize,
     episodes: HashSet<(String, String, String)>,
+    prejoin: Option<PrejoinWave>,
 }
 #[pyclass]
 pub struct PlayerRuntime {
@@ -284,7 +326,7 @@ fn prepare_actor_inputs(games: &mut [GameSpec]) -> Result<()> {
 }
 
 impl PlayerRuntime {
-    fn submit_inner(&self, mut games: Vec<GameSpec>) -> Result<()> {
+    fn submit_inner(&self, mut games: Vec<GameSpec>, prejoin: bool) -> Result<()> {
         // Validate the entire accepted wave before any native game admission.
         let mut incoming = HashSet::new();
         let mut credentials = http::SharedCredentials::new();
@@ -318,14 +360,15 @@ impl PlayerRuntime {
         }
         let mut life = self.life.lock().unwrap();
         ensure(
-            life.accepting && !life.joined && !self.cancel.flag.load(Ordering::Acquire),
+            life.accepting && !life.joined && life.prejoin.is_none() && !self.cancel.flag.load(Ordering::Acquire),
             "runtime admission closed",
         )?;
         ensure(
             incoming.iter().all(|k| !life.episodes.contains(k)),
             "planned episode already submitted",
         )?;
-        let actor_journal = self.storage.actor_rollout_active();
+        let prejoin_owner = prejoin.then(|| self.storage.open_actor_journals()).transpose()?;
+        let actor_journal = prejoin_owner.is_some() || self.storage.actor_rollout_active();
         let shared_catalog = !credentials.is_empty() && attach_shared_catalog(&mut games);
         if let Some(generator) = games.iter().find_map(|game| {
             game.actions["generator"].as_str().filter(|g| is_grouped_generator(g))
@@ -350,14 +393,26 @@ impl PlayerRuntime {
             )?;
             prepare_actor_inputs(&mut games)?;
         }
-        let mut journals = self
-            .storage
-            .claim_actor_journals(&games)?
-            .map(Vec::into_iter);
-        ensure(
-            journals.is_some() == actor_journal,
-            "actor Journal ownership changed during submission",
-        )?;
+        let mut journals = if prejoin {
+            ensure(
+                actor_journal && shared_catalog && self.config.scheduler == "tokio"
+                    && self.config.parallel_window_inference && !games.is_empty()
+                    && games.len() <= self.config.game_concurrency
+                    && games.iter().all(|game| {
+                        game.actions["generator"] == super::GROUPED_GENERATOR_V7
+                            && game.learner_viewer.is_some()
+                    }),
+                "prejoin requires a shared grouped v7 actor Journal wave",
+            )?;
+            None
+        } else {
+            let journals = self.storage.claim_actor_journals(&games)?.map(Vec::into_iter);
+            ensure(
+                journals.is_some() == actor_journal,
+                "actor Journal ownership changed during submission",
+            )?;
+            journals
+        };
         if !life.started {
             if let Err(e) = self.launch(&mut life) {
                 self.cancel.cancel();
@@ -370,6 +425,13 @@ impl PlayerRuntime {
         if !shared_catalog && self.storage.native_rollout_active() {
             attach_pair_catalogs(&mut games);
         }
+        let mut prejoin_wave = prejoin_owner.map(|owner| PrejoinWave {
+            owner,
+            games: games.clone(),
+            assignments: Vec::with_capacity(games.len()),
+            join_release: watch::channel(false).0,
+            deadline: games.iter().fold(f64::MAX, |deadline, game| deadline.min(game.deadline)),
+        });
         for game in games {
             let worker = if self.config.scheduler == "fixed" {
                 life.next % self.config.player_worker_threads
@@ -380,15 +442,38 @@ impl PlayerRuntime {
             life.episodes
                 .insert((game.run.clone(), game.trial.clone(), game.episode.clone()));
             self.shared.submitted.fetch_add(1, Ordering::AcqRel);
+            let receiver = prejoin_wave.as_mut().map(|wave| {
+                let (assign, receive) = oneshot::channel();
+                wave.assignments.push(assign);
+                game::PrejoinAdmission::new(receive, wave.join_release.subscribe())
+            });
             life.senders[worker]
                 .send(ScheduledGame {
                     spec: game,
                     journal: journals.as_mut().map(|items| items.next().expect("exact actor Journal cohort")),
+                    prejoin: receiver,
                 })
                 .map_err(|_| error("native scheduler receiver closed"))?;
         }
+        life.prejoin = prejoin_wave;
         Ok(())
     }
+
+    fn activate_prejoin(&self) -> Result<()> {
+        let mut life = self.life.lock().unwrap();
+        ensure(life.accepting && !life.joined && !self.cancel.is_cancelled(), "prejoin admission closed")?;
+        let wave = life.prejoin.take().ok_or_else(|| error("prejoin wave is absent"))?;
+        wave.activate(&self.storage, &self.cancel)
+    }
+
+    fn abort_unopened_prejoin(&self, life: &mut Lifecycle) {
+        if let Some(wave) = life.prejoin.take() {
+            self.cancel.cancel();
+            self.storage.close(Error::Cancelled);
+            drop(wave);
+        }
+    }
+
     fn launch(&self, life: &mut Lifecycle) -> Result<()> {
         let client = http::client()?;
         let slots = Arc::new(Semaphore::new(self.config.game_concurrency));
@@ -420,7 +505,7 @@ impl PlayerRuntime {
                     loop {
                         tokio::select! {
                             item=rx.recv()=>match item {
-                                Some(ScheduledGame {spec,journal})=>{
+                                Some(ScheduledGame {spec,journal,prejoin})=>{
                                     let client=client.clone();let dispatcher=dispatcher.clone();let storage=storage.clone();let cancel=cancel.clone();let shared=shared.clone();let slots=slots.clone();
                                     let job=async move {
                                         let permit=tokio::select!{biased;_=cancel.wait()=>None,permit=slots.acquire_owned()=>permit.ok()};
@@ -428,7 +513,7 @@ impl PlayerRuntime {
                                         // writer acceptance. Queued cancelled games still emit
                                         // explicit outcomes, without acquiring/reusing a live slot.
                                         let key=(spec.run.clone(),spec.trial.clone(),spec.episode.clone());
-                                        let report=game::run(spec,client,dispatcher,storage,cancel,journal).await;
+                                        let report=game::run(spec,client,dispatcher,storage,cancel,journal,prejoin).await;
                                         shared.finish(key,report);drop(permit);
                                     };
                                     if config.scheduler=="fixed"{tasks.spawn_local(job);}else{tasks.spawn_on(job,&runtime_handle);}
@@ -453,6 +538,7 @@ impl PlayerRuntime {
         let threads = {
             let mut life = self.life.lock().unwrap();
             life.accepting = false;
+            self.abort_unopened_prejoin(&mut life);
             life.senders.clear();
             std::mem::take(&mut life.threads)
         };
@@ -539,6 +625,7 @@ impl PlayerRuntime {
                 joined: false,
                 next: 0,
                 episodes: HashSet::new(),
+                prejoin: None,
             }),
         })
     }
@@ -551,9 +638,25 @@ impl PlayerRuntime {
         self.dispatcher.metrics.increment("pyo3_other", 1);
         let games: Vec<GameSpec> = serde_json::from_slice(encoded)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-        py.detach(|| self.submit_inner(games))
+        py.detach(|| self.submit_inner(games, false))
             .map_err(crate::python_error)
     }
+
+    fn _start_prejoin(&self, py: Python<'_>, encoded: &[u8]) -> PyResult<()> {
+        self.dispatcher.metrics.increment("pyo3_other", 1);
+        let games: Vec<GameSpec> = serde_json::from_slice(encoded)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        py.detach(|| self.submit_inner(games, true)).map_err(crate::python_error)
+    }
+
+    fn _activate_prejoin(&self, py: Python<'_>) -> PyResult<()> {
+        self.dispatcher.metrics.increment("pyo3_other", 1);
+        py.detach(|| self.activate_prejoin().inspect_err(|failure| {
+            self.cancel.cancel();
+            self.storage.close(failure.clone());
+        })).map_err(crate::python_error)
+    }
+
     fn next_storage(&self, py: Python<'_>, deadline: f64) -> PyResult<StorageBundle> {
         self.dispatcher.metrics.increment("pyo3_other", 1);
         let record = py
@@ -643,18 +746,21 @@ impl PlayerRuntime {
         self.dispatcher.metrics.increment("pyo3_other", 1);
         let mut life = self.life.lock().unwrap();
         life.accepting = false;
+        self.abort_unopened_prejoin(&mut life);
         life.senders.clear();
     }
     fn cancel(&self, reason: String) {
         self.dispatcher.metrics.increment("pyo3_other", 1);
         self.cancel.cancel();
         self.storage.close(error(reason)); /* Retire actual games; keep exported service leases until original submit/close. */
+        drop(self.life.lock().unwrap().prejoin.take());
     }
     fn cancel_inference(&self, reason: String) -> PyResult<()> {
         self.dispatcher.metrics.increment("pyo3_other", 1);
         ensure(self.config.sequence_inference, "sequence inference cancellation required")
             .map_err(crate::python_error)?;
         self.cancel.cancel();
+        self.abort_unopened_prejoin(&mut self.life.lock().unwrap());
         self.dispatcher.close(error(reason));
         // A failed sequence release still owns the original terminal handoff.
         // Scheduler cancellation prevents a waiting or future replacement game.
@@ -709,6 +815,79 @@ impl Drop for PlayerRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prejoin_wave(earliest_deadline: Option<f64>) -> (
+        Arc<Mailbox>, game::storage::rollout::RolloutWriter, PrejoinWave,
+        [oneshot::Receiver<ActorJournal>; 2], watch::Receiver<bool>,
+    ) {
+        let (mailbox, rollout, games) =
+            game::storage::rollout::registered_prejoin_wave_fixture(earliest_deadline);
+        let (join_release, gate) = watch::channel(false);
+        let (first, first_journal) = oneshot::channel();
+        let (second, second_journal) = oneshot::channel();
+        let deadline = games[0].deadline.min(games[1].deadline);
+        let wave = PrejoinWave {
+            owner: mailbox.open_actor_journals().unwrap(),
+            games,
+            assignments: vec![first, second],
+            join_release,
+            deadline,
+        };
+        (mailbox, rollout, wave, [first_journal, second_journal], gate)
+    }
+
+    #[test]
+    fn a_later_mismatched_journal_prevents_all_assignments_and_join() {
+        let (mailbox, _rollout, mut wave, [mut first, mut second], gate) = prejoin_wave(None);
+        wave.games[1].rules["unexpected"] = true.into();
+        assert!(wave.activate(&mailbox, &Cancellation::default()).unwrap_err()
+            .to_string().contains("registered context differs"));
+        assert!(matches!(first.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        assert!(matches!(second.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        assert!(!*gate.borrow());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_assignment_keeps_even_the_assigned_actor_out_of_join() {
+        let (mailbox, _rollout, wave, [first, second], gate) = prejoin_wave(None);
+        let deadline = wave.deadline;
+        drop(second);
+        assert!(wave.activate(&mailbox, &Cancellation::default()).unwrap_err()
+            .to_string().contains("ended before Journal assignment"));
+        assert!(!*gate.borrow());
+        let admission = game::PrejoinAdmission::new(first, gate);
+        assert!(matches!(admission.wait(deadline).await, Err(Error::Cancelled)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn all_assigned_actors_can_use_the_gate_after_its_sender_is_gone() {
+        let (mailbox, _rollout, wave, journals, gate) = prejoin_wave(None);
+        let deadline = wave.deadline;
+        wave.activate(&mailbox, &Cancellation::default()).unwrap();
+        assert!(*gate.borrow());
+        for journal in journals {
+            assert!(game::PrejoinAdmission::new(journal, gate.clone()).wait(deadline).await.is_ok());
+        }
+    }
+
+    #[test]
+    fn cancelled_expired_and_closed_prejoin_waves_cannot_open_join() {
+        let (mailbox, _rollout, wave, _journals, gate) = prejoin_wave(None);
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        assert!(matches!(wave.activate(&mailbox, &cancel), Err(Error::Cancelled)));
+        assert!(!*gate.borrow());
+
+        let (mailbox, _rollout, wave, _journals, gate) = prejoin_wave(Some(monotonic() - 1.));
+        assert!(wave.games[1].deadline > monotonic());
+        assert!(matches!(wave.activate(&mailbox, &Cancellation::default()), Err(Error::Deadline)));
+        assert!(!*gate.borrow());
+
+        let (mailbox, _rollout, wave, _journals, gate) = prejoin_wave(None);
+        mailbox.close(Error::Cancelled);
+        assert!(matches!(wave.activate(&mailbox, &Cancellation::default()), Err(Error::Cancelled)));
+        assert!(!*gate.borrow());
+    }
 
     fn catalog_test_game() -> GameSpec {
         serde_json::from_value(serde_json::json!({

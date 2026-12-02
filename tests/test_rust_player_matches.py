@@ -18,8 +18,14 @@ class Controls:
     value: int
 
 
+@dataclass(frozen=True)
+class PrejoinControls(Controls):
+    generator: str
+
+
 def pump_fixture(tmp_path, monkeypatch, *, failure=None, concurrency=2, http_diagnostics=None,
-                 native_rollout=False, player_worker_threads=None, startup_v2=False, shared_capacity=None):
+                 native_rollout=False, player_worker_threads=None, startup_v2=False, shared_capacity=None,
+                 prejoin=False):
     from gf_training import rust_player_matches as module
     events, servers = [], []
     execution, cleanup = time.monotonic()+30, time.monotonic()+40
@@ -31,7 +37,8 @@ def pump_fixture(tmp_path, monkeypatch, *, failure=None, concurrency=2, http_dia
                 for i, ep in enumerate(ep for group in groups for ep in group.episodes)}
     policies = (PolicyJournalContext({'kind': 'random'}, {'policy': 'p1'}),
         PolicyJournalContext({'kind': 'heuristic'}, {'policy': 'p2'}))
-    actions, rules = Controls(1), Controls(2)
+    actions = PrejoinControls(1, module.GROUPED_GENERATOR_V7) if prejoin else Controls(1)
+    rules = Controls(2)
     contexts = {ep.episode_id: {'run_id': 'run', 'trial': 'batch', 'episode_id': ep.episode_id,
         'actions': actions, 'rules': rules, 'numeric_costs': {'cost': 3}, 'policies': policies,
         'deadline': execution, 'clock': None} for group in groups for ep in group.episodes}
@@ -156,6 +163,7 @@ def pump_fixture(tmp_path, monkeypatch, *, failure=None, concurrency=2, http_dia
         def __init__(self):
             self.contexts = []
             self._rollout = object() if native_rollout else None
+            self._actor_owned_journal = prejoin
         def _finish_rollout_registration(self):
             pass
         def _begin_rollout_read(self):
@@ -230,6 +238,47 @@ def test_shared_registration_failure_starts_no_native_games(tmp_path, monkeypatc
     assert len(writer.contexts[0]) == 6
     assert ('attest-shared', 0) in events
     assert runtime.started == []
+
+
+@pytest.mark.parametrize("cleanup_failure", [False, True])
+def test_prejoin_bind_failure_settles_original_actors_before_server_stop(tmp_path, monkeypatch, cleanup_failure):
+    from gf_training import rust_player_matches as module
+
+    _, runtime, writer, _, servers, events, execute = pump_fixture(
+        tmp_path, monkeypatch, failure="bind", concurrency=6, shared_capacity=6,
+        native_rollout=True, prejoin=True,
+    )
+
+    def launch(specs, *, prejoin):
+        assert prejoin and len(specs) == 6 and not writer.contexts
+        events.append(("prejoin-launched",))
+
+    def settle(deadline):
+        assert deadline > time.monotonic() and runtime.cancelled and not servers[0].stopped
+        events.append(("actors-settled",))
+        if cleanup_failure:
+            raise TimeoutError("prejoin cleanup expired")
+
+    monkeypatch.setattr(runtime, "start", launch)
+    monkeypatch.setattr(runtime, "wait", settle)
+    monkeypatch.setattr(runtime, "activate_prejoin", lambda: pytest.fail("failed binding opened Join"), raising=False)
+
+    async def inline(call, *args, **kwargs):
+        return call(*args, **kwargs)
+
+    monkeypatch.setattr(module.asyncio, "to_thread", inline)
+    async def run():
+        try:
+            return await execute()
+        finally:
+            await servers[0].stop()
+
+    with pytest.raises(OSError, match="original bind failure") as caught:
+        asyncio.run(run())
+    assert (events.index(("prejoin-launched",)) < events.index(("bind", "e00"))
+            < events.index(("actors-settled",)) < events.index(("stop", 0)))
+    if cleanup_failure:
+        assert "prejoin worker settled with TimeoutError" in caught.value.__notes__
 
 
 @pytest.mark.parametrize("actor_owned", [False, True], ids=["mailbox", "actor-owned"])

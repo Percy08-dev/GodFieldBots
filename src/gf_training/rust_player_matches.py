@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from gf_common.card_instance import GROUPED_GENERATOR_V7
 from gf_common.domain import (
     ContractError,
     EpisodeGroup,
@@ -95,6 +96,8 @@ class RustMatchPump:
         native_journal = writer._rollout is not None
         if native_journal and not prebind_all:
             raise ContractError("native Journal reader requires prebound full cohort")
+        prejoin = (shared and full_wave and native_journal and writer._actor_owned_journal
+                   and actions.generator == GROUPED_GENERATOR_V7)
         parallel_start = native_journal and player_worker_threads > 1
         next_group = 0
         drain_error: BaseException | None = None
@@ -239,10 +242,54 @@ class RustMatchPump:
             for index in range(len(groups)):
                 startups[index], receipts[index], positions[index] = startups[0], receipts[0], 0
             cohort_contexts = tuple(group_contexts(index) for index in range(len(groups)))
-            await asyncio.to_thread(writer.bind_contexts,
-                tuple(context for pair in cohort_contexts for context in pair), shared=True)
-            for index, actual in enumerate(cohort_contexts):
-                bind_specs(index, actual)
+            all_contexts = tuple(context for pair in cohort_contexts for context in pair)
+            if prejoin:
+                retained: list[asyncio.Task[None]] = []
+                try:
+                    for index, actual in enumerate(cohort_contexts):
+                        bind_specs(index, actual)
+                    specs = [current_specs[episode.episode_id] for group in groups for episode in group.episodes]
+                    launch = asyncio.create_task(asyncio.to_thread(self.runtime.start, specs, prejoin=True))
+                    retained.append(launch)
+                    await asyncio.shield(launch)
+                    # Native actors can now run through post-Create attest
+                    # while the writer binds their Journal cohort.
+                    binding = asyncio.create_task(asyncio.to_thread(writer.bind_contexts, all_contexts, shared=True))
+                    retained.append(binding)
+                    await asyncio.shield(binding)
+                    writer._finish_rollout_registration()
+                    self.runtime.activate_prejoin()
+                except BaseException as primary:
+                    cancel_owner(self.runtime.cancel, primary)
+                    cancel_owner(writer.cancel, primary)
+                    # asyncio cancellation does not retire the original
+                    # to_thread calls. Wait before server/writer teardown.
+                    async def settle(task: asyncio.Task[None], error: BaseException) -> None:
+                        while not task.done():
+                            try:
+                                await asyncio.shield(task)
+                            except asyncio.CancelledError:
+                                continue
+                            except BaseException:  # noqa: BLE001 - inspect the settled result below.
+                                break
+                        try:
+                            task.result()
+                        except BaseException as secondary:  # noqa: BLE001 - keep the primary failure.
+                            if secondary is not error:
+                                error.add_note("prejoin worker settled with " + type(secondary).__name__)
+
+                    for task in retained:
+                        await settle(task, primary)
+                    # Known game IDs are reclaimed by the actors. If this
+                    # wait fails, the caller attempts shared shutdown within
+                    # the original remaining budget.
+                    actors = asyncio.create_task(asyncio.to_thread(self.runtime.wait, cleanup_deadline))
+                    await settle(actors, primary)
+                    raise
+            else:
+                await asyncio.to_thread(writer.bind_contexts, all_contexts, shared=True)
+                for index, actual in enumerate(cohort_contexts):
+                    bind_specs(index, actual)
         elif parallel_start:
             for offset in range(0, initial_groups, player_worker_threads):
                 cohort = range(offset, min(offset + player_worker_threads, initial_groups))
@@ -265,7 +312,7 @@ class RustMatchPump:
             while next_group < initial_groups:
                 await admit_group(next_group)
                 next_group += 1
-        if prebind_all:
+        if prebind_all and not prejoin:
             # Native admission owns the game-concurrency semaphore, including
             # when a Shared TestServer plan has more slots than concurrent games.
             writer._finish_rollout_registration()

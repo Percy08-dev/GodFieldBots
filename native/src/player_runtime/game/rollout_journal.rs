@@ -614,19 +614,29 @@ pub(super) mod tests {
         assert_eq!(rows.last().unwrap()["pending_decisions"], json!([0]));
     }
 
-    #[test]
-    fn registered_actor_rejects_caps_and_search_identity_drift_before_create() {
+    pub(in crate::player_runtime::game) fn prepared_actor_fixture(
+        episode_id: Option<&str>, deadline: Option<f64>,
+    ) -> (EpisodeWriter, GameSpec) {
         use crate::player_runtime::{
             Config, PreparedActorInputs,
             search::{Costs, SearchRecipe},
         };
         let (mut writer, episode) = writer_fixture();
+        if let Some(episode_id) = episode_id {
+            for seat in &mut writer.seats {
+                seat.header["episode_id"] = json!(episode_id);
+                seat.header["bank_episode"] = json!(episode_id);
+            }
+        }
+        if let Some(deadline) = deadline {
+            writer.deadline = deadline;
+        }
         let config = Arc::new(Config::parse(&episode["actions"], &episode["rules"]).unwrap());
         let costs = Arc::new(Costs::parse(&episode["numeric_costs"]).unwrap());
         let recipe = SearchRecipe::new(&config, &episode["rules"], &costs).unwrap();
         let mut spec: GameSpec = serde_json::from_value(json!({
             "run":"run","trial":"trial","episode":writer.seats[0].header["episode_id"],
-            "deadline":f64::MAX,"cleanup_deadline":f64::MAX,"server":{},
+            "deadline":writer.deadline,"cleanup_deadline":writer.deadline,"server":{},
             "actions":episode["actions"],"rules":episode["rules"],"numeric_costs":episode["numeric_costs"],
             "policies":writer.policies,"max_decisions":2,"learner_viewer":1,
         })).unwrap();
@@ -659,6 +669,13 @@ pub(super) mod tests {
             serving: [None, None],
         }));
         writer.check_actor_context(&spec).unwrap();
+        (writer, spec)
+    }
+
+    #[test]
+    fn registered_actor_rejects_caps_and_search_identity_drift_before_create() {
+        let (mut writer, spec) = prepared_actor_fixture(None, None);
+        let config = &spec.prepared.as_ref().unwrap().config;
         writer.seats[0].header["caps"]["max_candidates"] = json!(config.max_candidates - 1);
         assert!(
             writer

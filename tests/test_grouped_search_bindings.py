@@ -228,3 +228,17 @@ def test_v7_native_admission_requires_actor_journal_cohort():
     with pytest.raises(ContractError, match="actor Journal cohort requires a matching native runtime wheel"):
         rust_player_entry.require_native_hpo_action_profile(v7, previous_v7)
     rust_player_entry.require_native_hpo_action_profile(v7, build)
+
+
+def test_v7_native_admission_requires_prejoin_activation():
+    import gf_native
+
+    build = dict(gf_native.build_info())
+    previous_v7 = {key: value for key, value in build.items() if key != "card_instance_actor_journal_prejoin"}
+    actions = load_config(BASE).config.actions
+    rust_player_entry.require_native_hpo_action_profile(replace(actions, generator=GROUPED), previous_v7)
+
+    v7 = replace(actions, generator=GROUPED_V7)
+    with pytest.raises(ContractError, match="actor Journal prejoin requires a matching native runtime wheel"):
+        rust_player_entry.require_native_hpo_action_profile(v7, previous_v7)
+    rust_player_entry.require_native_hpo_action_profile(v7, build)

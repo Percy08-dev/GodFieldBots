@@ -547,7 +547,7 @@ impl Mailbox {
 
     /// Run only the registration transition while the current actor owner is
     /// still open. Match admission takes the mailbox lock before registration.
-    fn with_open_actor_journals<T>(
+    pub(in crate::player_runtime) fn with_open_actor_journals<T>(
         &self, owner: &Arc<rollout::ActorJournals>, transition: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let state = self.state.lock().unwrap();
@@ -560,6 +560,15 @@ impl Mailbox {
             "actor Journal registration requires the current mailbox owner",
         )?;
         transition()
+    }
+
+    pub(in crate::player_runtime) fn open_actor_journals(&self) -> Result<Arc<rollout::ActorJournals>> {
+        let state = self.state.lock().unwrap();
+        if let Some(failure) = &state.closed {
+            return Err(failure.clone());
+        }
+        state.actor_journals.as_ref().and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| error("actor Journal mailbox owner is absent"))
     }
 
     pub(in crate::player_runtime) fn actor_rollout_active(&self) -> bool {

@@ -14,6 +14,8 @@
 
 ## 一覧
 
+[0101](0101-overlap-journal-and-shared-create.md) — v7のJournal登録と共有SimulatorのCreateを並行する。
+
 [0100](0100-actor-journal-cohort-registration.md) — v7の試合タスク用Journalを一括登録し、Journal用乱数状態を必要になってから生成する。
 
 [0099](0099-grouped-discard-defense-equivalence.md) — 通常の捨て札を5枚までとし、同型の防御順を探索中にまとめる。

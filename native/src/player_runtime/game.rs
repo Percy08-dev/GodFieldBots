@@ -540,17 +540,20 @@ impl Actor {
         storage: &Arc<Mailbox>,
         cancel: &super::scheduler::Cancellation,
         journal: &mut Option<storage::rollout::ActorJournal>,
+        prejoin: Option<PrejoinAdmission>,
+        join_started: &mut bool,
     ) -> Result<()> {
-        let prepared = self.spec.prepared.as_deref();
-        ensure(
-            prepared.is_some() == journal.is_some(),
-            "prepared game and actor Journal must agree",
-        )?;
-        if let Some(journal) = journal {
-            journal.check_context(&self.spec)?;
-        }
-        if self.spec.learner_viewer.is_some() {
-            self.training = Some(Trajectory::new(storage.account().account));
+        if prejoin.is_none() {
+            ensure(
+                self.spec.prepared.is_some() == journal.is_some(),
+                "prepared game and actor Journal must agree",
+            )?;
+            if let Some(journal) = journal.as_ref() {
+                journal.check_context(&self.spec)?;
+            }
+            if self.spec.learner_viewer.is_some() {
+                self.training = Some(Trajectory::new(storage.account().account));
+            }
         }
         self.http.attest().await?;
         let definitions = if let Some(cache) = &self.spec.shared_catalog {
@@ -563,11 +566,24 @@ impl Actor {
         self.report.game = Some(game.clone());
         self.report.shared_slot = receipt;
         self.http.attest().await?; // Required post-Create-before-Join fence.
+        if let Some(admission) = prejoin {
+            // Activation has checked every Journal against this exact wave.
+            *journal = Some(admission.wait(self.spec.deadline).await?);
+            self.training = Some(Trajectory::new(storage.account().account));
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if crate::budget::monotonic() >= self.spec.deadline {
+                return Err(Error::Deadline);
+            }
+        }
+        *join_started = true;
         for viewer in [1, 2] {
             self.http.join(&game, &command_id()?, viewer).await?;
         }
         let legacy_config;
         let legacy_costs;
+        let prepared = self.spec.prepared.as_deref();
         let (config, costs) = if let Some(prepared) = prepared {
             (
                 prepared.config.as_ref(),
@@ -1098,6 +1114,33 @@ impl Actor {
         }
     }
 }
+
+pub(super) struct PrejoinAdmission {
+    assignment: tokio::sync::oneshot::Receiver<storage::rollout::ActorJournal>,
+    join_release: tokio::sync::watch::Receiver<bool>,
+}
+
+impl PrejoinAdmission {
+    pub(super) fn new(
+        assignment: tokio::sync::oneshot::Receiver<storage::rollout::ActorJournal>,
+        join_release: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        Self { assignment, join_release }
+    }
+
+    pub(super) async fn wait(mut self, deadline: f64) -> Result<storage::rollout::ActorJournal> {
+        let journal = tokio::time::timeout(super::requests::wait_duration(deadline)?, self.assignment)
+            .await.map_err(|_| Error::Deadline)?.map_err(|_| Error::Cancelled)?;
+        // A busy HTTP actor may arrive after the sender has opened and dropped
+        // the gate. wait_for checks the latest value even on that closed channel.
+        let open = tokio::time::timeout(super::requests::wait_duration(deadline)?,
+            self.join_release.wait_for(|open| *open))
+            .await.map_err(|_| Error::Deadline)?.map_err(|_| Error::Cancelled)?;
+        drop(open);
+        Ok(journal)
+    }
+}
+
 pub(super) async fn run(
     spec: GameSpec,
     client: reqwest::Client,
@@ -1105,12 +1148,14 @@ pub(super) async fn run(
     storage: Arc<Mailbox>,
     cancel: Arc<super::scheduler::Cancellation>,
     mut journal: Option<storage::rollout::ActorJournal>,
+    prejoin: Option<PrejoinAdmission>,
 ) -> GameReport {
     let episode = spec.episode.clone();
+    let is_prejoin = prejoin.is_some();
     let mut actor = match Actor::new(spec, client) {
         Ok(v) => v,
         Err(e) => {
-            if journal.is_some() {
+            if journal.is_some() || is_prejoin {
                 cancel.cancel();
                 storage.close(e.clone());
             }
@@ -1130,7 +1175,9 @@ pub(super) async fn run(
         }
     };
     actor.http.metrics = Some(dispatcher.metrics.clone());
-    let result = tokio::select! {biased;_=cancel.wait()=>Err(Error::Cancelled),result=actor.play(&dispatcher,&storage,&cancel,&mut journal)=>result};
+    let mut join_started = false;
+    let result = tokio::select! {biased;_=cancel.wait()=>Err(Error::Cancelled),
+        result=actor.play(&dispatcher,&storage,&cancel,&mut journal,prejoin,&mut join_started)=>result};
     if let Err(e) = result {
         if matches!(e, Error::ResourceLimit(_)) {
             cancel.cancel();
@@ -1148,6 +1195,22 @@ pub(super) async fn run(
             .into();
         }
         actor.report.error = Some(e.to_string());
+    }
+    if is_prejoin && !join_started {
+        // A stopped Create request may have committed without a reply. The
+        // shared host owns those slot tasks through graceful shutdown.
+        cancel.cancel();
+        storage.close(error("prejoin ended before Join"));
+        if let Some(game) = actor.game.as_deref() {
+            actor.http.deadline = actor.spec.cleanup_deadline;
+            if let Err(e) = actor.http.delete(game).await {
+                actor.report.cleanup_errors.push(format!("prejoin Delete: {e}"));
+            }
+        }
+        // There were no participants or inference routes. This diagnostic
+        // report must not be mistaken for a published terminal Journal.
+        actor.report.inference_released = true;
+        return actor.report;
     }
     actor.cleanup(&dispatcher, &cancel).await;
     let game = actor.game.as_deref().unwrap_or("");

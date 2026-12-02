@@ -314,7 +314,7 @@ impl ActorJournal {
         mailbox.require_open()
     }
 
-    pub(in crate::player_runtime::game) fn check_context(&self, spec: &GameSpec) -> Result<()> {
+    pub(in crate::player_runtime) fn check_context(&self, spec: &GameSpec) -> Result<()> {
         self.active.writer.check_actor_context(spec)
     }
 
@@ -1556,6 +1556,34 @@ pub(in crate::player_runtime::game) fn fixed_actor_actions(
         originals.push(raw.to_vec());
     }
     (actor.active.writer, originals)
+}
+
+#[cfg(test)]
+pub(in crate::player_runtime) fn registered_prejoin_wave_fixture(
+    earliest_deadline: Option<f64>,
+) -> (Arc<Mailbox>, RolloutWriter, Vec<GameSpec>) {
+    use crate::player_runtime::game::rollout_journal::tests::prepared_actor_fixture;
+
+    let mailbox = Mailbox::new(8 << 20, 2).unwrap();
+    let rollout = RolloutWriter::with_actor_journals(mailbox.clone(), 64 << 20, 1, true).unwrap();
+    let journals = rollout.actor_journals.as_ref().unwrap();
+    let deadlines = [earliest_deadline.unwrap_or_else(|| monotonic() + 30.), monotonic() + 60.];
+    let games = ["prejoin-first", "prejoin-second"].into_iter().zip(deadlines).map(|(episode, deadline)| {
+        let (writer, game) = prepared_actor_fixture(Some(episode), Some(deadline));
+        journals.bind(
+            (game.run.clone(), game.trial.clone(), game.episode.clone()),
+            game.runtime_evidence.clone(), game.deadline,
+            Active {
+                writer,
+                originals: vec![],
+                retained: mailbox.account.reserve(0, true).unwrap(),
+                control: Control::new(game.deadline).unwrap(),
+            },
+        ).unwrap();
+        game
+    }).collect();
+    rollout.finish_registration().unwrap();
+    (mailbox, rollout, games)
 }
 
 #[cfg(test)]
