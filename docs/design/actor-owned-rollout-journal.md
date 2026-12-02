@@ -18,6 +18,12 @@ Gameplay v3、Journal 6、候補 codec 2、GroupPack 1、HPO Source 13。
 同じ保存済み設定と各収集計画から選択が再現される。従来ビルドで作った run の再開は
 既存の runtime binding と期限を使用する。
 
+[ADR0100](../adr/0100-actor-journal-cohort-registration.md) のv7一括登録では、共通宣言と
+Simulator実行証跡を収集単位で渡す。試合ごとの設定は元の計画と照合する。Rustが全件の
+記録器を準備してから、mailboxの所有状態と期限に従ってコホートを登録する。Journal用の
+初期探索乱数表現は旧形式の照合で必要になった時点に生成する。v7の起動は一括登録に
+対応するNative wheelを使う。
+
 ## データの所有と障害処理
 
 PoC `91d6222` の所有権移譲と既存の検証器を使う。既存の一括バインド完了後、

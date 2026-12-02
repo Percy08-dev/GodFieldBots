@@ -281,6 +281,12 @@ terminal, Replay and learner evidence verification. Writer retirement waits for
 the actor and mailbox ownership to end before releasing the workspace.
 [Design](design/actor-owned-rollout-journal.md) · [Verification](verification/actor-owned-rollout-journal.md)
 
+[ADR0100](adr/0100-actor-journal-cohort-registration.md) batches registration
+for the v7 actor-owned lane. The cohort shares parsed declarations and one
+execution receipt. The mailbox owner governs publication and readiness of
+the complete cohort. Journal-only initial search state is materialized on
+first use by the wire path. Actor search retains the RNG owned by the game.
+
 [ADR0096](adr/0096-actor-journal-terminal-encoding.md) moves encoding for this
 actor-owned path to the end of each game. During play the actor owns an
 append-only event bank per seat and binds the candidate table, selection,

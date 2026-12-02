@@ -519,6 +519,9 @@ def require_native_hpo_action_profile(actions: object, build: Json) -> None:
     }.get(actions.generator)
     if grouped_capability is not None and build.get(grouped_capability) != actions.generator:
         raise ContractError('grouped search requires a matching native runtime wheel')
+    if (actions.generator == GROUPED_GENERATOR_V7
+            and build.get("card_instance_actor_journal_cohort") != "actor-journal-cohort-v1"):
+        raise ContractError("actor Journal cohort requires a matching native runtime wheel")
     profile = actions.action_contract.profile_id
     if (profile in (DREAM_COMPAT_PROFILE, MOON_DREAM_PROFILE, PESTLE_MIRAGE_PROFILE, SACRIFICE_PROFILE)
             or actions.action_contract.requires_direct_defense):

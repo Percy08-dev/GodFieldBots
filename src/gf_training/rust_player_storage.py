@@ -30,7 +30,12 @@ from gf_common.candidate_columns import (
     column_layout,
     encode_candidate_columns_v2,
 )
-from gf_common.card_instance import ActionConfigV3, CardInstanceContract, is_shared_contract
+from gf_common.card_instance import (
+    GROUPED_GENERATOR_V7,
+    ActionConfigV3,
+    CardInstanceContract,
+    is_shared_contract,
+)
 from gf_common.card_instance_rules import CardInstanceRules
 from gf_common.card_instance_runtime import validate_runtime_receipt
 from gf_common.card_instance_validation import (
@@ -106,8 +111,8 @@ class EpisodeEncodingPlan:
     controls_sha256: str
 
 
-def episode_encoding_plan(context: EpisodeEncodingContext) -> EpisodeEncodingPlan:
-    controls = asdict(context)
+def episode_encoding_plan(context: EpisodeEncodingContext, *, omit_receipt_copy: bool = False) -> EpisodeEncodingPlan:
+    controls = asdict(replace(context, runtime_evidence={}) if omit_receipt_copy else context)
     del controls["runtime_evidence"]
     if context.learner_viewer is None:
         del controls["learner_viewer"]
@@ -1423,12 +1428,14 @@ class RustPlayerStorage:
             raise ContractError("complete previously unbound episode contexts required")
         if any(self.runtime.game_admission_attempted(c.run_id, c.trial, c.episode_id) for c in contexts):
             raise ContractError("actual native admission already attempted before context binding")
-        if any(c.run_id != self.run_id or episode_encoding_plan(c) != self._context_plans[c.episode_id]
+        first = contexts[0]
+        bind_cohort = shared and self._actor_owned_journal and first.actions.generator == GROUPED_GENERATOR_V7
+        if any(c.run_id != self.run_id or episode_encoding_plan(c, omit_receipt_copy=bind_cohort)
+                != self._context_plans[c.episode_id]
                 for c in contexts):
             raise ContractError("actual group context differs from original controls/policy plan")
         shared_receipt = None
         if shared:
-            first = contexts[0]
             if (not is_shared_contract(first.actions.action_contract)
                     or any(context.runtime_evidence is not first.runtime_evidence
                            or context.actions.action_contract != first.actions.action_contract for context in contexts)):
@@ -1452,6 +1459,10 @@ class RustPlayerStorage:
             from gf_training.structured_rollout import _record_binding
 
             declarations: dict[tuple[int, int], tuple[Json, Json]] = {}
+            cohort: list[Json] = []
+            if bind_cohort and any(c.actions is not first.actions or c.rules is not first.rules
+                                   or c.trial != first.trial for c in contexts):
+                raise ContractError("actor Journal cohort requires shared actions, rules and trial")
             for encoder in staged.values():
                 context = encoder.context
                 key = id(context.actions), id(context.rules)
@@ -1459,15 +1470,26 @@ class RustPlayerStorage:
                     declarations[key] = (asdict(context.rules),
                         _record_binding(context.actions.action_contract, "qualified_game", False))
                 rules, classification = declarations[key]
-                self._rollout.bind(canonical({
-                    "episode": context.episode_id, "trial": context.trial,
+                episode = {
+                    "episode": context.episode_id,
                     "policies": [policy.native for policy in context.policies],
                     "numeric_costs": context.numeric_costs, "clock": context.clock,
                     "learner_viewer": context.learner_viewer, "deadline": context.deadline,
-                    "rules": rules,
-                    "classification": classification,
                     "template_ids": self._rollout_header_ids(context),
-                    "run": context.run_id, "runtime_evidence": context.runtime_evidence,
+                }
+                if bind_cohort:
+                    cohort.append(episode)
+                else:
+                    self._rollout.bind(canonical(episode | {
+                        "rules": rules, "classification": classification,
+                        "run": context.run_id, "trial": context.trial,
+                        "runtime_evidence": context.runtime_evidence,
+                    }).encode())
+            if bind_cohort:
+                rules, classification = declarations[(id(first.actions), id(first.rules))]
+                self._rollout.bind_actor_cohort(canonical({
+                    "run": self.run_id, "trial": first.trial, "runtime_evidence": shared_receipt,
+                    "rules": rules, "classification": classification, "episodes": cohort,
                 }).encode())
         self.encoders.update(staged)
 
@@ -1887,8 +1909,10 @@ class RustPlayerStorage:
                     command.done.set()
                 elif command.kind == "contexts":
                     self._bind_contexts(*command.value)
-                    command.accepted = True
-                    command.done.set()
+                    with self._condition:
+                        self._check()
+                        command.accepted = True
+                        command.done.set()
                 elif command.kind == "inventory":
                     if len(self.committed) == len(self.groups):
                         assert self._database is not None and self._database.db is not None

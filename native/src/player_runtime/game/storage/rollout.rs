@@ -51,6 +51,29 @@ struct Context {
     classification: Value,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActorCohort {
+    run: String,
+    trial: String,
+    rules: Value,
+    classification: Value,
+    runtime_evidence: Value,
+    episodes: Vec<ActorEpisode>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActorEpisode {
+    episode: String,
+    policies: [Value; 2],
+    numeric_costs: Value,
+    clock: Value,
+    learner_viewer: u8,
+    deadline: f64,
+    template_ids: [usize; 2],
+}
+
 struct Active {
     writer: EpisodeWriter,
     originals: Vec<Arc<Record>>,
@@ -61,7 +84,7 @@ struct Active {
 type GameKey = (String, String, String);
 
 struct ActorBinding {
-    runtime_evidence: Value,
+    runtime_evidence: Arc<Value>,
     deadline: f64,
     active: Active,
 }
@@ -76,6 +99,7 @@ enum Registration {
 struct ActorRegistration {
     phase: Registration,
     games: HashMap<GameKey, ActorBinding>,
+    cohort_deadline: Option<f64>,
 }
 
 #[derive(Default)]
@@ -108,6 +132,7 @@ impl ActorJournals {
             registration: Mutex::new(ActorRegistration {
                 phase: Registration::Open,
                 games: HashMap::new(),
+                cohort_deadline: None,
             }),
             owners: Arc::new(ActorOwners::default()),
             budget,
@@ -120,7 +145,23 @@ impl ActorJournals {
         let std::collections::hash_map::Entry::Vacant(entry) = registry.games.entry(key) else {
             return Err(error("actor Journal context already bound"));
         };
-        entry.insert(ActorBinding { runtime_evidence, deadline, active });
+        entry.insert(ActorBinding { runtime_evidence: Arc::new(runtime_evidence), deadline, active });
+        Ok(())
+    }
+
+    fn install_cohort(&self, games: HashMap<GameKey, ActorBinding>, earliest_deadline: f64) -> Result<()> {
+        let mut registry = self.registration.lock().unwrap();
+        ensure(
+            matches!(registry.phase, Registration::Open)
+                && registry.games.is_empty()
+                && !games.is_empty(),
+            "actor Journal cohort requires empty open registration",
+        )?;
+        if monotonic() >= earliest_deadline {
+            return Err(Error::Deadline);
+        }
+        registry.games = games;
+        registry.cohort_deadline = Some(earliest_deadline);
         Ok(())
     }
 
@@ -130,6 +171,9 @@ impl ActorJournals {
             matches!(registry.phase, Registration::Open) && !registry.games.is_empty(),
             "actor Journal registration must finalize exactly one nonempty cohort",
         )?;
+        if registry.cohort_deadline.is_some_and(|deadline| monotonic() >= deadline) {
+            return Err(Error::Deadline);
+        }
         registry.phase = Registration::Ready;
         Ok(())
     }
@@ -148,7 +192,7 @@ impl ActorJournals {
                 .ok_or_else(|| error("game lacks the original bound actor Journal"))?;
             ensure(
                 keys.insert(key.clone())
-                    && bound.runtime_evidence == game.runtime_evidence
+                    && bound.runtime_evidence.as_ref() == &game.runtime_evidence
                     && bound.deadline == game.deadline,
                 "actor Journal claim differs from the registered game binding",
             )?;
@@ -852,6 +896,87 @@ impl RolloutWriter {
         Ok(())
     }
 
+    fn bind_actor_cohort_inner(&self, cohort: ActorCohort) -> Result<()> {
+        let journals = self.actor_journals.as_ref()
+            .ok_or_else(|| error("cohort binding requires the actor-owned writer"))?;
+        let ActorCohort { run, trial, rules, classification, runtime_evidence, episodes } = cohort;
+        ensure(
+            !run.is_empty() && !trial.is_empty() && !episodes.is_empty(),
+            "nonempty actor Journal cohort required",
+        )?;
+        let mut contexts = self.contexts.lock().unwrap();
+        contexts.require_lease()?;
+        let templates = self.templates.lock().unwrap();
+        ensure(
+            templates.iter().all(|header| {
+                header["runtime_evidence"] == runtime_evidence
+                    && header["action_contract"] == runtime_evidence["action_contract"]
+            }),
+            "actor Journal cohort template receipt differs",
+        )?;
+        let mut validation = contexts.validation.clone();
+        let rules = Arc::new(rules);
+        let classification = Arc::new(classification);
+        let runtime_evidence = Arc::new(runtime_evidence);
+        let mut staged = HashMap::with_capacity(episodes.len());
+        let mut earliest_deadline = f64::MAX;
+        for episode in episodes {
+            ensure(!episode.episode.is_empty(), "actor Journal episode identity required")?;
+            let key = (run.clone(), trial.clone(), episode.episode.clone());
+            let std::collections::hash_map::Entry::Vacant(entry) = staged.entry(key) else {
+                return Err(error("duplicate actor Journal cohort episode"));
+            };
+            let control = Control::new(episode.deadline)?;
+            control.check()?;
+            earliest_deadline = earliest_deadline.min(episode.deadline);
+            let instantiate = |i: usize| -> Result<Value> {
+                let mut header = templates.get(episode.template_ids[i])
+                    .ok_or_else(|| error("unknown actor Journal header template"))?.clone();
+                let seed = episode.policies[i]["seed"].as_u64()
+                    .ok_or_else(|| error("planned rollout seed required"))?;
+                header["run_id"] = serde_json::json!(run);
+                header["episode_id"] = serde_json::json!(episode.episode);
+                header["bank_episode"] = serde_json::json!(episode.episode);
+                header["viewer"] = serde_json::json!(i + 1);
+                header["sampling_seed"] = serde_json::json!(seed);
+                Ok(header)
+            };
+            let headers = [instantiate(0)?, instantiate(1)?];
+            let validator = match &validation {
+                Some(shared) => shared.clone(),
+                None => {
+                    let shared = Arc::new(JournalValidation::new(&self.budget, &control)?);
+                    validation = Some(shared.clone());
+                    shared
+                }
+            };
+            let writer = EpisodeWriter::with_shared_declarations(
+                validator, headers, trial.clone(), episode.policies, episode.numeric_costs,
+                episode.clock, episode.learner_viewer, episode.deadline, rules.clone(),
+                classification.clone(), true,
+            )?;
+            let retained = self.mailbox.account.reserve(0, true)?;
+            control.check()?;
+            let active = Active { writer, originals: vec![], retained, control };
+            entry.insert(ActorBinding {
+                runtime_evidence: runtime_evidence.clone(), deadline: episode.deadline, active,
+            });
+        }
+        self.mailbox.with_open_actor_journals(journals, || {
+            journals.install_cohort(staged, earliest_deadline)
+        })?;
+        contexts.validation = validation;
+        Ok(())
+    }
+
+    fn finish_registration(&self) -> Result<()> {
+        if let Some(journals) = &self.actor_journals {
+            self.mailbox.with_open_actor_journals(journals, || journals.finish_registration())?;
+        }
+        self.templates.lock().unwrap().clear();
+        Ok(())
+    }
+
     fn abort_actor_journals(&self, deadline: f64) -> Result<()> {
         if let Some(journals) = &self.actor_journals {
             // Never take the reader-held context lock to close a waiting dequeue.
@@ -1185,12 +1310,13 @@ impl RolloutWriter {
     }
 
     fn finish_header_templates(&self, py: Python<'_>) -> PyResult<()> {
-        py.detach(|| -> Result<()> {
-            if let Some(journals) = &self.actor_journals {
-                journals.finish_registration()?;
-            }
-            self.templates.lock().unwrap().clear();
-            Ok(())
+        py.detach(|| self.finish_registration()).map_err(python_error)
+    }
+
+    fn bind_actor_cohort(&self, py: Python<'_>, encoded: &[u8]) -> PyResult<()> {
+        py.detach(|| {
+            let cohort = serde_json::from_slice(encoded).map_err(|e| error(e.to_string()))?;
+            self.bind_actor_cohort_inner(cohort)
         }).map_err(python_error)
     }
 
@@ -1522,6 +1648,102 @@ mod tests {
         assert!(matches!(journals.wait_retired(monotonic()), Err(Error::Deadline)));
         drop(claims);
         journals.wait_retired(monotonic() + 1.).unwrap();
+    }
+
+    #[test]
+    fn actor_cohort_installs_only_after_every_episode_is_valid() {
+        use crate::player_runtime::game::rollout_journal::tests::cohort_fixture;
+        let (templates, mut input) = cohort_fixture();
+        let mailbox = Mailbox::new(8 << 20, 1).unwrap();
+        let writer = RolloutWriter::with_actor_journals(mailbox, 64 << 20, 1, true).unwrap();
+        writer.templates.lock().unwrap().extend(templates);
+        let journals = writer.actor_journals.as_ref().unwrap();
+        let mut other = input["episodes"][0].clone();
+        other["episode"] = serde_json::json!("other");
+        other["template_ids"][0] = serde_json::json!(2);
+        input["episodes"].as_array_mut().unwrap().push(other);
+
+        let parse = |document: &Value| serde_json::from_value(document.clone()).unwrap();
+        assert!(writer.bind_actor_cohort_inner(parse(&input)).is_err());
+        assert!(journals.registration.lock().unwrap().games.is_empty());
+        assert!(writer.contexts.lock().unwrap().validation.is_none());
+
+        input["episodes"][1]["template_ids"][0] = serde_json::json!(0);
+        let mut invalid = input.clone();
+        invalid["episodes"][1]["deadline"] = serde_json::json!(monotonic() - 1.);
+        assert!(matches!(writer.bind_actor_cohort_inner(parse(&invalid)), Err(Error::Deadline)));
+        invalid = input.clone();
+        invalid["runtime_evidence"]["other"] = serde_json::json!(true);
+        assert!(writer.bind_actor_cohort_inner(parse(&invalid)).is_err());
+        assert!(journals.registration.lock().unwrap().games.is_empty());
+
+        writer.bind_actor_cohort_inner(parse(&input)).unwrap();
+        assert!(writer.bind_actor_cohort_inner(parse(&input)).is_err());
+        writer.finish_registration().unwrap();
+        let registered = journals.registration.lock().unwrap();
+        let mut bindings = registered.games.values();
+        let first = bindings.next().unwrap();
+        let second = bindings.next().unwrap();
+        assert!(Arc::ptr_eq(&first.runtime_evidence, &second.runtime_evidence));
+        assert!(bindings.next().is_none());
+    }
+
+    #[test]
+    fn cohort_install_and_ready_reject_a_closed_mailbox() {
+        use crate::player_runtime::game::rollout_journal::tests::cohort_fixture;
+
+        for cancelled_before_install in [true, false] {
+            let (templates, input) = cohort_fixture();
+            let mailbox = Mailbox::new(8 << 20, 1).unwrap();
+            let writer = RolloutWriter::with_actor_journals(mailbox.clone(), 64 << 20, 1, true).unwrap();
+            writer.templates.lock().unwrap().extend(templates);
+            let journals = writer.actor_journals.as_ref().unwrap();
+            let cohort = serde_json::from_value(input).unwrap();
+            if cancelled_before_install {
+                mailbox.close(Error::Cancelled);
+                assert!(matches!(writer.bind_actor_cohort_inner(cohort), Err(Error::Cancelled)));
+                assert!(journals.registration.lock().unwrap().games.is_empty());
+                assert!(writer.contexts.lock().unwrap().validation.is_none());
+            } else {
+                writer.bind_actor_cohort_inner(cohort).unwrap();
+                mailbox.close(Error::Cancelled);
+                assert!(matches!(writer.finish_registration(), Err(Error::Cancelled)));
+                let registration = journals.registration.lock().unwrap();
+                assert!(matches!(registration.phase, Registration::Open));
+                assert_eq!(registration.games.len(), 1);
+            }
+            writer.abort_actor_journals(monotonic() + 1.).unwrap();
+            journals.verify_retired().unwrap();
+        }
+    }
+
+    #[test]
+    fn cohort_headers_match_scalar_binding_on_both_seats() {
+        use crate::player_runtime::game::rollout_journal::tests::{actor_header_bytes, cohort_fixture};
+        let (templates, input) = cohort_fixture();
+        let make_writer = || {
+            let mailbox = Mailbox::new(8 << 20, 1).unwrap();
+            let writer = RolloutWriter::with_actor_journals(mailbox, 64 << 20, 1, true).unwrap();
+            writer.templates.lock().unwrap().extend(templates.clone());
+            writer
+        };
+        let mut scalar_input = input["episodes"][0].clone();
+        for field in ["run", "trial", "rules", "classification", "runtime_evidence"] {
+            scalar_input[field] = input[field].clone();
+        }
+        let scalar = make_writer();
+        Python::initialize();
+        Python::attach(|py| scalar.bind(py, &serde_json::to_vec(&scalar_input).unwrap())).unwrap();
+        let batch = make_writer();
+        batch.bind_actor_cohort_inner(serde_json::from_value(input).unwrap()).unwrap();
+
+        let header_bytes = |writer: RolloutWriter| {
+            let journals = writer.actor_journals.as_ref().unwrap();
+            let mut registration = journals.registration.lock().unwrap();
+            let binding = registration.games.values_mut().next().unwrap();
+            actor_header_bytes(&mut binding.active.writer)
+        };
+        assert_eq!(header_bytes(scalar), header_bytes(batch));
     }
 
     #[test]

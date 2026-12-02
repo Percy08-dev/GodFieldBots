@@ -1718,6 +1718,69 @@ def test_fix1_cancel_wins_after_actual_publication(fix1_completed_storage, monke
         release.set()
 
 
+def test_cancel_wins_before_bound_contexts_are_acknowledged(tmp_path, monkeypatch):
+    from contextlib import suppress
+
+    from gf_training import rust_player_storage as module
+
+    runtime, source, kwargs = _fix1_idle_inputs(tmp_path)
+    contexts = kwargs["contexts"]
+    writer = module.RustPlayerStorage(**(kwargs | {
+        "contexts": (),
+        "context_plans": tuple(module.episode_encoding_plan(c) for c in contexts),
+        "deferred_contexts": True,
+        "cleanup_deadline": time.monotonic() + 20,
+    }))
+    reached, release = threading.Event(), threading.Event()
+
+    def bind(owner, supplied, shared):
+        assert owner is writer and supplied == contexts and not shared
+        reached.set()
+        assert release.wait(3)
+
+    monkeypatch.setattr(module.RustPlayerStorage, "_bind_contexts", bind)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiting = pool.submit(writer.bind_contexts, contexts)
+            assert reached.wait(3)
+            writer.cancel("cancel after context binding")
+            release.set()
+            with pytest.raises(RuntimeError, match="cancel after context binding") as caught:
+                waiting.result(3)
+            caught.value.__traceback__ = None
+        with suppress(RuntimeError):
+            writer.close()
+        assert not writer._thread.is_alive() and writer.cleanup_errors == ()
+        assert source.used == 0
+    finally:
+        release.set()
+        with suppress(RuntimeError):
+            writer.close()
+        runtime.cancel("context bind test cleanup")
+        runtime.join()
+
+
+def test_cohort_plan_digest_matches_scalar_plan_without_copying_executed_receipt(tmp_path):
+    from dataclasses import replace
+
+    from gf_training.rust_player_storage import episode_encoding_plan
+
+    class ExecutedReceipt(dict):
+        def __deepcopy__(self, memo):
+            raise AssertionError("executed receipt is outside the static encoding plan")
+
+    runtime, _, kwargs = _fix1_idle_inputs(tmp_path)
+    try:
+        context = kwargs["contexts"][0]
+        for learner in (None, 1, 2):
+            static = replace(context, learner_viewer=learner)
+            attested = replace(static, runtime_evidence={"receipt": ExecutedReceipt()})
+            assert episode_encoding_plan(attested, omit_receipt_copy=True) == episode_encoding_plan(static)
+    finally:
+        runtime.cancel("static context plan test cleanup")
+        runtime.join()
+
+
 @pytest.mark.parametrize("boundary", ["submit", "columns"])
 def test_fix1_chained_error_retires_private_buffer_before_refund(tmp_path, monkeypatch, boundary):
     import os

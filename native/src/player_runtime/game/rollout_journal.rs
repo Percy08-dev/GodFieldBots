@@ -316,6 +316,34 @@ pub(super) mod tests {
         (writer, episode)
     }
 
+    pub(in crate::player_runtime::game) fn cohort_fixture() -> ([Value; 2], Value) {
+        let (writer, _) = writer_fixture();
+        let mut templates = writer.seats.map(|seat| seat.header);
+        let episode = templates[0]["episode_id"].clone();
+        let receipt = json!({"action_contract": templates[0]["action_contract"]});
+        for template in &mut templates {
+            template["runtime_evidence"] = receipt.clone();
+        }
+        let encoded = json!({
+            "run": "run", "trial": writer.trial,
+            "rules": writer.rules, "classification": writer.classification,
+            "runtime_evidence": receipt, "episodes": [{
+                "episode": episode, "policies": writer.policies,
+                "numeric_costs": writer.numeric_costs, "clock": writer.clock,
+                "learner_viewer": writer.learner + 1, "deadline": writer.deadline,
+                "template_ids": [0, 1],
+            }],
+        });
+        (templates, encoded)
+    }
+
+    pub(in crate::player_runtime::game) fn actor_header_bytes(writer: &mut EpisodeWriter) -> [Vec<u8>; 2] {
+        let budget = Budget::new(64 << 20);
+        let control = Control::new(f64::MAX).unwrap();
+        writer.open_actor("actual-game", [[0; 32]; 2], &budget, &control).unwrap();
+        writer.seats.each_ref().map(|seat| seat.journal.as_deref().unwrap().to_vec())
+    }
+
     fn pending_fixture(episode: &Value, policy: &Value) -> Value {
         let original = &episode["decisions"][0];
         let frame = &original["frame"];
@@ -449,6 +477,19 @@ pub(super) mod tests {
         assert_eq!(before.value.to_bits(), after.value.to_bits());
     }
 
+    #[test]
+    fn lazy_actor_seed_can_consume_the_first_original_wire_pending() {
+        let (mut eager, episode) = writer_fixture();
+        let (mut lazy, _) = writer_fixture();
+        lazy.seats[0].search_state = None;
+        let capture = pending_fixture(&episode, &eager.policies[0]);
+        consume_fixture(&mut eager, "pending", &capture).unwrap();
+        consume_fixture(&mut lazy, "pending", &capture).unwrap();
+        assert_eq!(lazy.seats[0].search_state, eager.seats[0].search_state);
+        assert_eq!(lazy.seats[0].journal.as_deref(), eager.seats[0].journal.as_deref());
+        assert_eq!(lazy.members[0].data(), eager.members[0].data());
+    }
+
     fn owned_pending_fixture(raw: &Value) -> super::super::capture::OwnedPending {
         use super::super::capture::{OwnedPending, Scores};
         use crate::player_runtime::search::Generated;
@@ -493,6 +534,9 @@ pub(super) mod tests {
         ] {
             let (mut wire_writer, episode) = writer_fixture();
             let (mut actor_writer, _) = writer_fixture();
+            for seat in &mut actor_writer.seats {
+                seat.search_state = None;
+            }
             let capture = pending_fixture(&episode, &wire_writer.policies[0]);
             let mut typed = owned_pending_fixture(&capture);
             let scores = typed.scores.as_mut().unwrap();
@@ -983,7 +1027,7 @@ struct Seat {
     journal: Option<BudgetVec<u8>>,
     events: Vec<Value>,
     prefix: [u8; 32],
-    search_state: Value,
+    search_state: Option<Value>,
     policy_state: Option<Value>,
     accepted: Vec<Value>,
     rows: Vec<RowProof>,
@@ -995,14 +1039,20 @@ struct Seat {
     actor_event_heap: usize,
 }
 impl Seat {
-    fn new(header: Value) -> Result<Self> {
-        let seed = seed(&header)?;
+    fn initial_search_state(header: &Value) -> Result<Value> {
+        Ok(PythonRng::seed(search_seed(seed(header)?)?).state())
+    }
+
+    fn new(header: Value, lazy_search_state: bool) -> Result<Self> {
+        let search_state = (!lazy_search_state)
+            .then(|| Self::initial_search_state(&header))
+            .transpose()?;
         Ok(Self {
             header,
             journal: None,
             events: Vec::new(),
             prefix: [0; 32],
-            search_state: PythonRng::seed(search_seed(seed)?).state(),
+            search_state,
             policy_state: None,
             accepted: Vec::new(),
             rows: Vec::new(),
@@ -1042,8 +1092,8 @@ pub(super) struct EpisodeWriter {
     clock: Value,
     learner: usize,
     deadline: f64,
-    rules: Value,
-    classification: Value,
+    rules: Arc<Value>,
+    classification: Arc<Value>,
     game: Option<String>,
     pending: Option<Pending>,
     revision: Option<u64>,
@@ -1216,6 +1266,25 @@ impl EpisodeWriter {
         rules: Value,
         classification: Value,
     ) -> Result<Self> {
+        Self::with_shared_declarations(
+            validation, headers, trial, policies, numeric_costs, clock, learner_viewer,
+            deadline, Arc::new(rules), Arc::new(classification), false,
+        )
+    }
+
+    pub(super) fn with_shared_declarations(
+        validation: Arc<JournalValidation>,
+        headers: [Value; 2],
+        trial: String,
+        policies: [Value; 2],
+        numeric_costs: Value,
+        clock: Value,
+        learner_viewer: u8,
+        deadline: f64,
+        rules: Arc<Value>,
+        classification: Arc<Value>,
+        lazy_search_state: bool,
+    ) -> Result<Self> {
         const CLASSIFICATION: &[&str] = &[
             "action_contract",
             "rule_signature",
@@ -1299,7 +1368,10 @@ impl EpisodeWriter {
         Ok(Self {
             validation,
             profile,
-            seats: [Seat::new(first)?, Seat::new(second)?],
+            seats: [
+                Seat::new(first, lazy_search_state)?,
+                Seat::new(second, lazy_search_state)?,
+            ],
             trial,
             policies,
             numeric_costs,
@@ -1416,7 +1488,7 @@ impl EpisodeWriter {
                 && header["episode_id"] == spec.episode
                 && header["actions"] == spec.actions
                 && self.trial == spec.trial
-                && self.rules == spec.rules
+                && self.rules.as_ref() == &spec.rules
                 && self.numeric_costs == spec.numeric_costs
                 && self.clock == spec.clock
                 && spec.learner_viewer == Some((self.learner + 1) as u8)
@@ -1809,11 +1881,21 @@ impl EpisodeWriter {
                 && &search["rng_after"] == data.search_after,
             "rollout candidate contract or original RNG differs",
         )?;
+        let initial_search_state;
+        let search_state = match &seat.search_state {
+            Some(state) => state,
+            None => {
+                // Actor capture owns its RNG state. Construct the wire state
+                // only if this writer actually consumes a wire pending.
+                initial_search_state = Seat::initial_search_state(&seat.header)?;
+                &initial_search_state
+            }
+        };
         journal::report_context_for_table(
             search,
             &seat.header,
             data.candidates.report_table(),
-            &seat.search_state,
+            search_state,
             budget,
             control,
             true,
@@ -1956,7 +2038,7 @@ impl EpisodeWriter {
         seat.owned.push(owned);
         seat.events.extend(events.iter().cloned());
         seat.prefix = prefix;
-        seat.search_state = search["rng_after"].clone();
+        seat.search_state = Some(search["rng_after"].clone());
         seat.policy_state = policy_state;
         seat.last_accepted = None;
         seat.last_revision = Some(revision);
@@ -2092,7 +2174,7 @@ impl EpisodeWriter {
                 && data["trial"] == self.trial
                 && data["runtime_evidence"] == header["runtime_evidence"]
                 && data["actions"] == header["actions"]
-                && data["rules"] == self.rules
+                && &data["rules"] == self.rules.as_ref()
                 && data["numeric_costs"] == self.numeric_costs
                 && data["clock"] == self.clock
                 && data["policies"].array()? == self.policies,

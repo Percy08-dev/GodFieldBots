@@ -14,6 +14,8 @@
 
 ## 一覧
 
+[0100](0100-actor-journal-cohort-registration.md) — v7の試合タスク用Journalを一括登録し、Journal用乱数状態を必要になってから生成する。
+
 [0099](0099-grouped-discard-defense-equivalence.md) — 通常の捨て札を5枚までとし、同型の防御順を探索中にまとめる。
 
 [0098](0098-grouped-card-instance-search.md) — 公開された役割・順序を使ってカード候補を必要な分だけ列挙する。
