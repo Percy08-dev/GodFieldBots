@@ -330,7 +330,7 @@ pub(super) mod tests {
             "runtime_evidence": receipt, "episodes": [{
                 "episode": episode, "policies": writer.policies,
                 "numeric_costs": writer.numeric_costs, "clock": writer.clock,
-                "learner_viewer": writer.learner + 1, "deadline": writer.deadline,
+                "learner_viewer": writer.learner.unwrap() + 1, "deadline": writer.deadline,
                 "template_ids": [0, 1],
             }],
         });
@@ -891,6 +891,61 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn journal_only_score_is_recorded_without_a_learner_row_and_replay_is_still_required() {
+        let (mut writer, episode) = writer_fixture();
+        writer.learner = None;
+        let capture = pending_fixture(&episode, &writer.policies[0]);
+        consume_fixture(&mut writer, "pending", &capture).unwrap();
+        let outcome = json!({"win":{"winner":1}});
+        consume_fixture(&mut writer, "ack", &ack_fixture(&capture, "terminal", outcome.clone()))
+            .unwrap();
+        assert!(writer.seats.iter().all(|seat| seat.rows.is_empty()));
+
+        let mut terminal = terminal_fixture(&writer, json!("actual-game"), "natural", Value::Null);
+        terminal["report"]["outcome"] = outcome;
+        terminal["report"]["error"] = Value::Null;
+        terminal["report"]["decisions"] = json!(1);
+        assert!(consume_fixture(&mut writer, "terminal", &terminal).unwrap_err()
+            .to_string().contains("healthy rollout terminal evidence differs"));
+
+        terminal["terminal_observations"] = json!([1, 2].map(|viewer| {
+            let mut obs = capture["frame"]["payload"]["observation"].clone();
+            obs["viewer_player_id"] = json!(viewer);
+            obs["own"]["player_id"] = json!(viewer);
+            obs["opponent"]["player_id"] = json!(3 - viewer);
+            obs["phase"] = json!("terminal");
+            obs["required_choice"] = Value::Null;
+            obs["current_player"] = Value::Null;
+            obs["actionable"] = json!(false);
+            obs["typed_action_schema"] = json!([]);
+            obs["result"] = terminal["report"]["outcome"].clone();
+            obs
+        }));
+        let replay = |viewer, turns| json!({
+            "game_id":"actual-game","viewer_player_id":viewer,"requested_turn":null,
+            "rule_set_version":"true-match-1v1-v2","observation_schema_version":"2",
+            "public_event_schema_version":"2","card_ref_scheme":"aes256-card-ref-v1",
+            "episode_end":{"type":"terminal","result":terminal["report"]["outcome"]},
+            "turns":turns
+        });
+        let turns = json!([{"turn":1,"active_player":1,"decisions":[{
+            "actor":1,"observation":capture["frame"]["payload"]["observation"],"action_options":null,
+            "visible_action":{"type":"action","action":capture["command"]["action"]},
+            "visible_events":[],"aborted":false
+        }]}]);
+        terminal["replays"] = json!([replay(1, turns), replay(2, json!([]))]);
+        consume_fixture(&mut writer, "terminal", &terminal).unwrap();
+        assert!(!writer.requires_training());
+        let members = writer.into_members().unwrap();
+        assert!(members.iter().any(|member| member.name() == "replay-player-1.json"));
+        assert!(members.iter().any(|member| member.name() == "replay-player-2.json"));
+        let rows = journal_rows(&members, 1);
+        assert_eq!(rows[2]["selection"]["value"], capture["scores"]["value"]);
+        assert_eq!(rows[2]["selection"]["logprob"], capture["scores"]["logprob"]);
+        assert_eq!(rows.last().unwrap()["end_kind"], "natural");
+    }
+
+    #[test]
     fn aborted_ack_with_null_result_still_binds_terminal_disposition() {
         let (mut writer, episode) = writer_fixture();
         let capture = pending_fixture(&episode, &writer.policies[0]);
@@ -1107,7 +1162,7 @@ pub(super) struct EpisodeWriter {
     policies: [Value; 2],
     numeric_costs: Value,
     clock: Value,
-    learner: usize,
+    learner: Option<usize>,
     deadline: f64,
     rules: Arc<Value>,
     classification: Arc<Value>,
@@ -1261,7 +1316,7 @@ impl JournalValidation {
     }
 }
 
-fn terminal_requires_training(report: &Value) -> bool {
+fn healthy_terminal(report: &Value) -> bool {
     report["end_kind"] == "natural"
         && report["error"].is_null()
         && report["cleanup_errors"]
@@ -1284,7 +1339,7 @@ impl EpisodeWriter {
         classification: Value,
     ) -> Result<Self> {
         Self::with_shared_declarations(
-            validation, headers, trial, policies, numeric_costs, clock, learner_viewer,
+            validation, headers, trial, policies, numeric_costs, clock, Some(learner_viewer),
             deadline, Arc::new(rules), Arc::new(classification), false,
         )
     }
@@ -1296,7 +1351,7 @@ impl EpisodeWriter {
         policies: [Value; 2],
         numeric_costs: Value,
         clock: Value,
-        learner_viewer: u8,
+        learner_viewer: Option<u8>,
         deadline: f64,
         rules: Arc<Value>,
         classification: Arc<Value>,
@@ -1312,16 +1367,16 @@ impl EpisodeWriter {
         classification.closed(CLASSIFICATION, &[])?;
         let profile = super::super::wire_profile_for_runtime(classification.require("action_contract")?)?;
         ensure(
-            matches!(learner_viewer, 1 | 2) && !trial.is_empty(),
+            learner_viewer.is_none_or(|viewer| matches!(viewer, 1 | 2)) && !trial.is_empty(),
             "invalid rollout writer context",
         )?;
         ensure(
             deadline.is_finite() && deadline > 0.0,
             "invalid rollout writer deadline",
         )?;
-        let learner = usize::from(learner_viewer - 1);
+        let learner = learner_viewer.map(|viewer| usize::from(viewer - 1));
         ensure(
-            policies[learner]["kind"] == "mlp",
+            learner.is_none_or(|seat| policies[seat]["kind"] == "mlp"),
             "rollout writer learner must be MLP",
         )?;
         for (i, (header, policy)) in headers.iter().zip(&policies).enumerate() {
@@ -1508,7 +1563,7 @@ impl EpisodeWriter {
                 && self.rules.as_ref() == &spec.rules
                 && self.numeric_costs == spec.numeric_costs
                 && self.clock == spec.clock
-                && spec.learner_viewer == Some((self.learner + 1) as u8)
+                && spec.learner_viewer == self.learner.map(|seat| (seat + 1) as u8)
                 && self.deadline == spec.deadline,
             "actor Journal registered context differs from the game",
         )?;
@@ -1609,7 +1664,7 @@ impl EpisodeWriter {
         let value = data.scores.as_ref().map(|score| score.value);
         let selection = json!({"table_hash":table.table_hash,"index":data.selected,"policy_version":seat.header["policy"],
             "logprob":logprob,"value":value});
-        let proof = if viewer == self.learner {
+        let proof = if Some(viewer) == self.learner {
             let payload = wire::canonical(&frame["payload"], budget, control)?;
             let proof = RowProof {
                 revision,
@@ -1972,7 +2027,7 @@ impl EpisodeWriter {
             (Some(score("logprob")?), Some(score("value")?), None)
         } else {
             ensure(
-                raw_scores.is_null() && viewer != self.learner,
+                raw_scores.is_null() && Some(viewer) != self.learner,
                 "rollout baseline provided learned scores",
             )?;
             let before = data.policy_before;
@@ -2006,7 +2061,7 @@ impl EpisodeWriter {
             "purpose":"qualified_game","synthetic_capacity":false,"codebook_sha256":self.validation.codebook_sha256});
         let selection = json!({"table_hash":sidecar.table_hash,"index":selected,"policy_version":seat.header["policy"],
             "logprob":raw_scores["logprob"],"value":raw_scores["value"]});
-        let proof = if viewer == self.learner {
+        let proof = if Some(viewer) == self.learner {
             let payload = wire::canonical(frame.require("payload")?, budget, control)?;
             Some(RowProof {
                 revision,
@@ -2254,7 +2309,7 @@ impl EpisodeWriter {
         };
         let outcome = report.require("outcome")?;
         let natural = end_kind == "natural";
-        let healthy = terminal_requires_training(report);
+        let healthy = healthy_terminal(report);
         let observations = data.require("terminal_observations")?.array()?;
         let banks = data.require("banks")?.array()?;
         let replays = data.require("replays")?.array()?;
@@ -2271,7 +2326,9 @@ impl EpisodeWriter {
                 observations.len() == 2
                     && replays.len() == 2
                     && report["decisions"] == self.seats.iter().map(|s| s.decisions).sum::<usize>()
-                    && self.seats[self.learner].decisions == self.seats[self.learner].rows.len(),
+                    && self.learner.is_none_or(|viewer| {
+                        self.seats[viewer].decisions == self.seats[viewer].rows.len()
+                    }),
                 "healthy rollout terminal evidence differs",
             )?;
         }
@@ -2348,7 +2405,7 @@ impl EpisodeWriter {
         // In an unhealthy game a participant Replay can be unavailable or its
         // reconciliation can be the error under investigation. Preserve the
         // bytes the actor actually got. Only a healthy terminal qualifies them
-        // as evidence for the original learner.
+        // as accepted terminal evidence for this game.
         let mut replay_members = [false; 2];
         let mut members = Vec::with_capacity(replays.len() + 1);
         for replay in replays {
@@ -2435,10 +2492,10 @@ impl EpisodeWriter {
 
     #[cfg(test)]
     fn learner_rows(&self) -> &[RowProof] {
-        &self.seats[self.learner].rows
+        &self.seats[self.learner.unwrap()].rows
     }
-    fn learner_boundary(&self) -> Value {
-        let seat = &self.seats[self.learner];
+    fn learner_boundary(&self, learner: usize) -> Value {
+        let seat = &self.seats[learner];
         json!({"end":seat.events.len(),"prefix_hash":event_prefix_text(&seat.prefix)})
     }
     pub(super) fn game_id(&self) -> Option<&str> {
@@ -2449,9 +2506,7 @@ impl EpisodeWriter {
         self.terminal.as_ref()
     }
     pub(super) fn requires_training(&self) -> bool {
-        self.terminal
-            .as_ref()
-            .is_some_and(terminal_requires_training)
+        self.learner.is_some() && self.terminal.as_ref().is_some_and(healthy_terminal)
     }
 
     pub(super) fn into_completed(
@@ -2475,14 +2530,15 @@ impl EpisodeWriter {
         } else {
             Some(outcome.require("win")?.require("winner")?.integer(1, 2)? as u8)
         };
-        let learner = &self.seats[self.learner];
+        let learner_seat = self.learner.expect("training terminal has a learner");
+        let learner = &self.seats[learner_seat];
         let game = self
             .game
             .as_deref()
             .ok_or_else(|| error("rollout terminal lacks original game identity"))?;
         let header = &learner.header;
-        let policy = &self.policies[self.learner];
-        let viewer = (self.learner + 1) as u8;
+        let policy = &self.policies[learner_seat];
+        let viewer = (learner_seat + 1) as u8;
         let checkpoint = policy.require("checkpoint")?.string()?;
         let epoch = policy.require("epoch")?.integer(0, u64::MAX as i128)? as u64;
         let episode = header.require("episode_id")?;
@@ -2511,7 +2567,7 @@ impl EpisodeWriter {
             )?;
         }
 
-        let boundary = self.learner_boundary();
+        let boundary = self.learner_boundary(learner_seat);
         let digest = episode_digest_context(
             &self.classification,
             &json!(viewer),
@@ -2549,7 +2605,7 @@ impl EpisodeWriter {
         }
         let _admission = wire::admit(retained, budget)?;
         let outcome = outcome.clone();
-        let rows = std::mem::take(&mut self.seats[self.learner].rows);
+        let rows = std::mem::take(&mut self.seats[learner_seat].rows);
         let evidence = LearnerEvidence {
             rows,
             events,

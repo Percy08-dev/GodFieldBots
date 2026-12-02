@@ -69,7 +69,7 @@ struct ActorEpisode {
     policies: [Value; 2],
     numeric_costs: Value,
     clock: Value,
-    learner_viewer: u8,
+    learner_viewer: Option<u8>,
     deadline: f64,
     template_ids: [usize; 2],
 }
@@ -121,14 +121,16 @@ impl Drop for ActorLease {
 }
 
 pub(in crate::player_runtime) struct ActorJournals {
+    evaluation: bool,
     registration: Mutex<ActorRegistration>,
     owners: Arc<ActorOwners>,
     budget: Arc<Budget>,
 }
 
 impl ActorJournals {
-    fn new(budget: Arc<Budget>) -> Arc<Self> {
+    fn new(budget: Arc<Budget>, evaluation: bool) -> Arc<Self> {
         Arc::new(Self {
+            evaluation,
             registration: Mutex::new(ActorRegistration {
                 phase: Registration::Open,
                 games: HashMap::new(),
@@ -179,6 +181,15 @@ impl ActorJournals {
     }
 
     pub(in crate::player_runtime) fn claim(&self, games: &[GameSpec]) -> Result<Vec<ActorJournal>> {
+        self.claim_for_mode(games, false)
+    }
+
+    pub(in crate::player_runtime) fn claim_evaluation(&self, games: &[GameSpec]) -> Result<Vec<ActorJournal>> {
+        self.claim_for_mode(games, true)
+    }
+
+    fn claim_for_mode(&self, games: &[GameSpec], evaluation: bool) -> Result<Vec<ActorJournal>> {
+        ensure(self.evaluation == evaluation, "actor Journal claim mode differs from writer")?;
         let mut registry = self.registration.lock().unwrap();
         ensure(
             matches!(registry.phase, Registration::Ready) && registry.games.len() == games.len(),
@@ -196,6 +207,9 @@ impl ActorJournals {
                     && bound.deadline == game.deadline,
                 "actor Journal claim differs from the registered game binding",
             )?;
+            if evaluation {
+                bound.active.writer.check_actor_context(game)?;
+            }
             ordered.push(key);
         }
         *self.owners.live.lock().unwrap() = ordered.len();
@@ -860,6 +874,18 @@ impl RolloutWriter {
     pub(crate) fn with_actor_journals(
         mailbox: Arc<Mailbox>, bytes: usize, workers: usize, enabled: bool,
     ) -> Result<Self> {
+        Self::with_mode(mailbox, bytes, workers, enabled, false)
+    }
+
+    pub(crate) fn with_journal_only_actors(
+        mailbox: Arc<Mailbox>, bytes: usize, workers: usize,
+    ) -> Result<Self> {
+        Self::with_mode(mailbox, bytes, workers, true, true)
+    }
+
+    fn with_mode(
+        mailbox: Arc<Mailbox>, bytes: usize, workers: usize, enabled: bool, evaluation: bool,
+    ) -> Result<Self> {
         ensure(
             bytes != 0 && workers != 0,
             "actual rollout workspace and workers required",
@@ -870,7 +896,7 @@ impl RolloutWriter {
         } else {
             Some(WriterThreads::start(workers, &budget)?)
         };
-        let actor_journals = enabled.then(|| ActorJournals::new(budget.clone()));
+        let actor_journals = enabled.then(|| ActorJournals::new(budget.clone(), evaluation));
         let lease = mailbox.claim_rollout(actor_journals.as_ref())?;
         Ok(Self {
             mailbox,
@@ -922,6 +948,10 @@ impl RolloutWriter {
         let mut earliest_deadline = f64::MAX;
         for episode in episodes {
             ensure(!episode.episode.is_empty(), "actor Journal episode identity required")?;
+            ensure(
+                episode.learner_viewer.is_none() == journals.evaluation,
+                "actor Journal cohort learner seat differs from its writer mode",
+            )?;
             let key = (run.clone(), trial.clone(), episode.episode.clone());
             let std::collections::hash_map::Entry::Vacant(entry) = staged.entry(key) else {
                 return Err(error("duplicate actor Journal cohort episode"));
@@ -1372,7 +1402,8 @@ impl RolloutWriter {
                 Some(validation) => validation.clone(),
                 None => Arc::new(JournalValidation::new(&self.budget, &control)?),
             };
-            let actor_identity = self.actor_journals.as_ref().map(|_| -> Result<_> {
+            let actor_identity = self.actor_journals.as_ref().map(|journals| -> Result<_> {
+                ensure(!journals.evaluation, "evaluation requires complete actor Journal cohort binding")?;
                 let run = headers[0]["run_id"].as_str()
                     .filter(|run| !run.is_empty())
                     .ok_or_else(|| error("actor Journal run identity required"))?;
@@ -1631,7 +1662,7 @@ mod tests {
         let (writer, episode) = crate::player_runtime::game::rollout_journal::tests::writer_fixture();
         let episode = &episode["decisions"][0]["frame"]["episode"];
         let mailbox = Mailbox::new(limit, 1).unwrap();
-        let journals = ActorJournals::new(Budget::new(64 << 20));
+        let journals = ActorJournals::new(Budget::new(64 << 20), false);
         let deadline = f64::MAX;
         let game: GameSpec = serde_json::from_value(serde_json::json!({
             "run":"run", "trial":"trial", "episode":episode, "deadline":deadline,
@@ -1676,6 +1707,29 @@ mod tests {
         assert!(matches!(journals.wait_retired(monotonic()), Err(Error::Deadline)));
         drop(claims);
         journals.wait_retired(monotonic() + 1.).unwrap();
+    }
+
+    #[test]
+    fn evaluation_writer_requires_an_explicit_learner_free_cohort() {
+        use crate::player_runtime::game::rollout_journal::tests::cohort_fixture;
+        let (templates, input) = cohort_fixture();
+        let parse = |value: &Value| serde_json::from_value(value.clone()).unwrap();
+        let evaluation = RolloutWriter::with_journal_only_actors(
+            Mailbox::new(8 << 20, 1).unwrap(), 64 << 20, 1,
+        ).unwrap();
+        evaluation.templates.lock().unwrap().extend(templates.clone());
+        assert!(evaluation.bind_actor_cohort_inner(parse(&input)).is_err());
+        let mut learner_free = input.clone();
+        learner_free["episodes"][0].as_object_mut().unwrap().remove("learner_viewer");
+        evaluation.bind_actor_cohort_inner(parse(&learner_free)).unwrap();
+        evaluation.finish_registration().unwrap();
+
+        let training = RolloutWriter::with_actor_journals(
+            Mailbox::new(8 << 20, 1).unwrap(), 64 << 20, 1, true,
+        ).unwrap();
+        training.templates.lock().unwrap().extend(templates);
+        assert!(training.bind_actor_cohort_inner(parse(&learner_free)).is_err());
+        training.bind_actor_cohort_inner(parse(&input)).unwrap();
     }
 
     #[test]

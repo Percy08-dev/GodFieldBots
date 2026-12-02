@@ -30,7 +30,7 @@ use storage::Mailbox;
 const BASELINE_JOURNAL_INTERVAL_EVENTS: usize = 4096;
 const BASELINE_JOURNAL_EPISODE_EVENTS: usize = 262144;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     pub max_decisions: usize,
@@ -40,7 +40,7 @@ pub struct Limits {
     pub max_positions: usize,
     pub aggregate_window: usize,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PolicySpec {
     pub kind: String,
@@ -355,6 +355,18 @@ pub struct GameReport {
     pub storage_accepted: bool,
     pub inference_released: bool,
 }
+
+impl GameReport {
+    pub(super) fn evaluation_seat_accepted(&self) -> bool {
+        self.end_kind == "natural"
+            && self.shared_slot.is_some()
+            && self.error.is_none()
+            && self.cleanup_errors.is_empty()
+            && self.storage_accepted
+            && self.inference_released
+    }
+}
+
 struct Actor {
     profile: WireProfile,
     spec: GameSpec,

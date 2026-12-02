@@ -78,6 +78,7 @@ struct Completion {
     reports: Vec<GameReport>,
     report_keys: HashMap<(String, String, String), usize>,
     completed: usize,
+    evaluation_unstarted: Option<usize>,
     errors: Vec<String>,
 }
 struct Shared {
@@ -102,6 +103,12 @@ impl Shared {
         s.errors.push(message);
         self.wake.notify_all();
     }
+    fn evaluation_stopped(&self, unstarted: usize) {
+        let mut s = self.done.lock().unwrap();
+        *s.evaluation_unstarted.get_or_insert(0) += unstarted;
+        self.wake.notify_all();
+    }
+
     async fn global_worker_end(&self) {
         loop {
             let wake = self.worker_wake.notified();
@@ -151,6 +158,46 @@ struct ScheduledGame {
     prejoin: Option<game::PrejoinAdmission>,
 }
 
+enum ScheduledWork {
+    Game(ScheduledGame),
+    EvaluationPair(Box<[ScheduledGame; 2]>),
+}
+
+#[derive(Clone, Copy)]
+enum Submission {
+    Games,
+    Prejoin,
+    EvaluationPairs,
+}
+
+async fn run_evaluation_pair<T, F>(
+    slots: Arc<Semaphore>,
+    cancel: &Cancellation,
+    pair: [T; 2],
+    mut play: impl FnMut(T) -> F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = bool>,
+{
+    let _permit = tokio::select! {
+        biased;
+        _ = cancel.wait() => return Err(Error::Cancelled),
+        permit = slots.acquire_owned() => permit.map_err(|_| Error::Closed)?,
+    };
+    for seat in pair {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if !play(seat).await {
+            // Close admissions before releasing the pair slot. The caller
+            // will wake the Journal drain and preserve the original failure.
+            cancel.cancel();
+            return Err(error("evaluation seat did not finish and retire normally"));
+        }
+    }
+    Ok(())
+}
+
 struct PrejoinWave {
     owner: Arc<ActorJournals>,
     games: Vec<GameSpec>,
@@ -192,7 +239,7 @@ impl PrejoinWave {
 }
 
 struct Lifecycle {
-    senders: Vec<mpsc::UnboundedSender<ScheduledGame>>,
+    senders: Vec<mpsc::UnboundedSender<ScheduledWork>>,
     threads: Vec<JoinHandle<()>>,
     started: bool,
     accepting: bool,
@@ -325,8 +372,41 @@ fn prepare_actor_inputs(games: &mut [GameSpec]) -> Result<()> {
     Ok(())
 }
 
+fn check_evaluation_pairs(games: &[GameSpec]) -> Result<()> {
+    ensure(
+        !games.is_empty() && games.len().is_multiple_of(2),
+        "complete ordered evaluation pairs required",
+    )?;
+    let mut frozen = None;
+    for pair in games.chunks_exact(2) {
+        let [first, second] = pair else { unreachable!("exact pairs") };
+        ensure(
+            [first, second].iter().all(|game| {
+                game.learner_viewer.is_none()
+                    && game.actions["generator"] == super::GROUPED_GENERATOR_V7
+            }) && first.policies[0] == second.policies[1]
+                && first.policies[1] == second.policies[0]
+                && first.server["expected_fingerprint"] == second.server["expected_fingerprint"],
+            "evaluation pair differs from its seat swap",
+        )?;
+        let neural = first.policies.iter()
+            .find(|policy| policy.kind == "mlp" && policy.model_version.as_deref() == Some("5"))
+            .ok_or_else(|| error("evaluation pair requires a Model5 policy"))?;
+        ensure(
+            first.policies.iter().any(|policy| matches!(policy.kind.as_str(), "heuristic" | "refresh")),
+            "evaluation pair requires a heuristic opponent",
+        )?;
+        let identity = (&neural.checkpoint, neural.epoch);
+        ensure(frozen.is_none_or(|original| original == identity), "evaluation checkpoint differs")?;
+        frozen = Some(identity);
+    }
+    Ok(())
+}
+
 impl PlayerRuntime {
-    fn submit_inner(&self, mut games: Vec<GameSpec>, prejoin: bool) -> Result<()> {
+    fn submit_inner(&self, mut games: Vec<GameSpec>, submission: Submission) -> Result<()> {
+        let prejoin = matches!(submission, Submission::Prejoin);
+        let evaluation = matches!(submission, Submission::EvaluationPairs);
         // Validate the entire accepted wave before any native game admission.
         let mut incoming = HashSet::new();
         let mut credentials = http::SharedCredentials::new();
@@ -370,7 +450,18 @@ impl PlayerRuntime {
         let prejoin_owner = prejoin.then(|| self.storage.open_actor_journals()).transpose()?;
         let actor_journal = prejoin_owner.is_some() || self.storage.actor_rollout_active();
         let shared_catalog = !credentials.is_empty() && attach_shared_catalog(&mut games);
-        if let Some(generator) = games.iter().find_map(|game| {
+        if evaluation {
+            ensure(
+                actor_journal
+                    && shared_catalog
+                    && self.config.scheduler == "tokio"
+                    && self.config.parallel_window_inference
+                    && self.config.training_numeric_bytes.is_none()
+                    && !life.started,
+                "evaluation requires one shared Model5 Journal-only panel",
+            )?;
+            check_evaluation_pairs(&games)?;
+        } else if let Some(generator) = games.iter().find_map(|game| {
             game.actions["generator"].as_str().filter(|g| is_grouped_generator(g))
         }) {
             ensure(
@@ -405,6 +496,11 @@ impl PlayerRuntime {
                 "prejoin requires a shared grouped v7 actor Journal wave",
             )?;
             None
+        } else if evaluation {
+            let owner = self.storage.open_actor_journals()?;
+            Some(self.storage.with_open_actor_journals(&owner, || {
+                owner.claim_evaluation(&games)
+            })?.into_iter())
         } else {
             let journals = self.storage.claim_actor_journals(&games)?.map(Vec::into_iter);
             ensure(
@@ -432,28 +528,35 @@ impl PlayerRuntime {
             join_release: watch::channel(false).0,
             deadline: games.iter().fold(f64::MAX, |deadline, game| deadline.min(game.deadline)),
         });
-        for game in games {
+        let mut games = games.into_iter();
+        while let Some(game) = games.next() {
             let worker = if self.config.scheduler == "fixed" {
                 life.next % self.config.player_worker_threads
             } else {
                 0
             };
             life.next += 1;
-            life.episodes
-                .insert((game.run.clone(), game.trial.clone(), game.episode.clone()));
-            self.shared.submitted.fetch_add(1, Ordering::AcqRel);
-            let receiver = prejoin_wave.as_mut().map(|wave| {
-                let (assign, receive) = oneshot::channel();
-                wave.assignments.push(assign);
-                game::PrejoinAdmission::new(receive, wave.join_release.subscribe())
-            });
-            life.senders[worker]
-                .send(ScheduledGame {
+            let mut schedule = |game: GameSpec| {
+                life.episodes.insert((game.run.clone(), game.trial.clone(), game.episode.clone()));
+                self.shared.submitted.fetch_add(1, Ordering::AcqRel);
+                ScheduledGame {
                     spec: game,
                     journal: journals.as_mut().map(|items| items.next().expect("exact actor Journal cohort")),
-                    prejoin: receiver,
-                })
-                .map_err(|_| error("native scheduler receiver closed"))?;
+                    prejoin: prejoin_wave.as_mut().map(|wave| {
+                        let (assign, receive) = oneshot::channel();
+                        wave.assignments.push(assign);
+                        game::PrejoinAdmission::new(receive, wave.join_release.subscribe())
+                    }),
+                }
+            };
+            let first = schedule(game);
+            let work = if evaluation {
+                let second = schedule(games.next().expect("validated evaluation pair"));
+                ScheduledWork::EvaluationPair(Box::new([first, second]))
+            } else {
+                ScheduledWork::Game(first)
+            };
+            life.senders[worker].send(work).map_err(|_| error("native scheduler receiver closed"))?;
         }
         life.prejoin = prejoin_wave;
         Ok(())
@@ -505,16 +608,55 @@ impl PlayerRuntime {
                     loop {
                         tokio::select! {
                             item=rx.recv()=>match item {
-                                Some(ScheduledGame {spec,journal,prejoin})=>{
-                                    let client=client.clone();let dispatcher=dispatcher.clone();let storage=storage.clone();let cancel=cancel.clone();let shared=shared.clone();let slots=slots.clone();
-                                    let job=async move {
-                                        let permit=tokio::select!{biased;_=cancel.wait()=>None,permit=slots.acquire_owned()=>permit.ok()};
-                                        // C includes the terminal record until same-reservation
-                                        // writer acceptance. Queued cancelled games still emit
-                                        // explicit outcomes, without acquiring/reusing a live slot.
-                                        let key=(spec.run.clone(),spec.trial.clone(),spec.episode.clone());
-                                        let report=game::run(spec,client,dispatcher,storage,cancel,journal,prejoin).await;
-                                        shared.finish(key,report);drop(permit);
+                                Some(work) => {
+                                    let client = client.clone();
+                                    let dispatcher = dispatcher.clone();
+                                    let storage = storage.clone();
+                                    let cancel = cancel.clone();
+                                    let shared = shared.clone();
+                                    let slots = slots.clone();
+                                    let job = async move {
+                                        match work {
+                                            ScheduledWork::Game(ScheduledGame { spec, journal, prejoin }) => {
+                                                let _permit = tokio::select! {
+                                                    biased;
+                                                    _ = cancel.wait() => None,
+                                                    permit = slots.acquire_owned() => permit.ok(),
+                                                };
+                                                // Preserve the original cancellation report behavior
+                                                // for the ordinary single-game queue.
+                                                let key = (spec.run.clone(), spec.trial.clone(), spec.episode.clone());
+                                                let report = game::run(spec, client, dispatcher, storage, cancel, journal, prejoin).await;
+                                                shared.finish(key, report);
+                                            }
+                                            ScheduledWork::EvaluationPair(pair) => {
+                                                let mut unstarted = 2;
+                                                let play = |ScheduledGame { spec, journal, prejoin }| {
+                                                    unstarted -= 1;
+                                                    let client = client.clone();
+                                                    let dispatcher = dispatcher.clone();
+                                                    let storage = storage.clone();
+                                                    let cancel = cancel.clone();
+                                                    let shared = shared.clone();
+                                                    async move {
+                                                        let key = (spec.run.clone(), spec.trial.clone(), spec.episode.clone());
+                                                        let report = game::run(spec, client, dispatcher, storage, cancel, journal, prejoin).await;
+                                                        let accepted = report.evaluation_seat_accepted();
+                                                        if !accepted {
+                                                            shared.evaluation_stopped(0);
+                                                        }
+                                                        shared.finish(key, report);
+                                                        accepted
+                                                    }
+                                                };
+                                                if let Err(failure) = run_evaluation_pair(slots, &cancel, *pair, play).await {
+                                                    // Skipped games have no terminal record. Closing the
+                                                    // original mailbox wakes the drain immediately.
+                                                    storage.close(failure.clone());
+                                                    shared.evaluation_stopped(unstarted);
+                                                }
+                                            }
+                                        }
                                     };
                                     if config.scheduler=="fixed"{tasks.spawn_local(job);}else{tasks.spawn_on(job,&runtime_handle);}
                                 },None=>break,
@@ -557,10 +699,21 @@ impl PlayerRuntime {
             &format!("native runtime failure: {:?}", done.errors),
         )?;
         ensure(
-            done.completed == self.shared.submitted.load(Ordering::Acquire),
+            done.completed + done.evaluation_unstarted.unwrap_or(0)
+                == self.shared.submitted.load(Ordering::Acquire),
             "native runtime missing original game completion",
         )?;
-        let result=serde_json::to_vec(&serde_json::json!({"joined":true,"games":done.reports,"player_threads":if life.started{self.config.player_worker_threads}else{0},"control_threads":if life.started&&self.config.scheduler=="tokio"{1}else{0},"io_threads":0,"native_batcher_threads":0,"python_service_threads":"host-reported","torch_threads":"host-reported","retained_capture_bytes":self.storage.used()})).map_err(|e|error(e.to_string()))?;
+        let mut report = serde_json::json!({
+            "joined":true,"games":done.reports,
+            "player_threads":if life.started{self.config.player_worker_threads}else{0},
+            "control_threads":if life.started&&self.config.scheduler=="tokio"{1}else{0},
+            "io_threads":0,"native_batcher_threads":0,"python_service_threads":"host-reported",
+            "torch_threads":"host-reported","retained_capture_bytes":self.storage.used()
+        });
+        if let Some(unstarted) = done.evaluation_unstarted {
+            report["evaluation_unstarted_games"] = unstarted.into();
+        }
+        let result = serde_json::to_vec(&report).map_err(|e| error(e.to_string()))?;
         self.storage.close(Error::Closed);
         self.dispatcher.close(Error::Closed);
         Ok(result)
@@ -609,6 +762,7 @@ impl PlayerRuntime {
                     reports: vec![],
                     report_keys: HashMap::new(),
                     completed: 0,
+                    evaluation_unstarted: None,
                     errors: vec![],
                 }),
                 wake: Condvar::new(),
@@ -638,7 +792,15 @@ impl PlayerRuntime {
         self.dispatcher.metrics.increment("pyo3_other", 1);
         let games: Vec<GameSpec> = serde_json::from_slice(encoded)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-        py.detach(|| self.submit_inner(games, false))
+        py.detach(|| self.submit_inner(games, Submission::Games))
+            .map_err(crate::python_error)
+    }
+
+    fn _start_evaluation_pairs(&self, py: Python<'_>, encoded: &[u8]) -> PyResult<()> {
+        self.dispatcher.metrics.increment("pyo3_other", 1);
+        let pairs: Vec<[GameSpec; 2]> = serde_json::from_slice(encoded)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        py.detach(|| self.submit_inner(pairs.into_iter().flatten().collect(), Submission::EvaluationPairs))
             .map_err(crate::python_error)
     }
 
@@ -646,7 +808,7 @@ impl PlayerRuntime {
         self.dispatcher.metrics.increment("pyo3_other", 1);
         let games: Vec<GameSpec> = serde_json::from_slice(encoded)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-        py.detach(|| self.submit_inner(games, true)).map_err(crate::python_error)
+        py.detach(|| self.submit_inner(games, Submission::Prejoin)).map_err(crate::python_error)
     }
 
     fn _activate_prejoin(&self, py: Python<'_>) -> PyResult<()> {
@@ -675,14 +837,23 @@ impl PlayerRuntime {
             .ack(&bundle.record, failure)
             .map_err(crate::python_error)
     }
-    #[pyo3(signature = (workspace_bytes, *, actor_owned = false))]
+    #[pyo3(signature = (workspace_bytes, *, actor_owned = false, evaluation = false))]
     fn _rollout_writer(
         &self,
         workspace_bytes: usize,
         actor_owned: bool,
+        evaluation: bool,
     ) -> PyResult<super::game::storage::rollout::RolloutWriter> {
         self.dispatcher.metrics.increment("pyo3_other", 1);
-        super::game::storage::rollout::RolloutWriter::with_actor_journals(
+        use super::game::storage::rollout::RolloutWriter;
+        if evaluation {
+            ensure(actor_owned, "evaluation requires the actor-owned Journal writer")
+                .map_err(crate::python_error)?;
+            return RolloutWriter::with_journal_only_actors(
+                self.storage.clone(), workspace_bytes, self.config.player_worker_threads,
+            ).map_err(crate::python_error);
+        }
+        RolloutWriter::with_actor_journals(
             self.storage.clone(),
             workspace_bytes,
             self.config.player_worker_threads,
@@ -707,6 +878,7 @@ impl PlayerRuntime {
                 if !done.errors.is_empty() {
                     return Err(error(format!("native game task failed: {:?}", done.errors)));
                 }
+                ensure(done.evaluation_unstarted.is_none(), "native evaluation panel interrupted")?;
                 if monotonic() >= deadline {
                     return Err(Error::Deadline);
                 }
@@ -717,7 +889,8 @@ impl PlayerRuntime {
                     .unwrap()
                     .0;
             }
-            Ok(())
+            ensure(done.evaluation_unstarted.is_none(), "native evaluation panel interrupted")
+
         })
         .map_err(crate::python_error)
     }
@@ -795,7 +968,8 @@ impl PlayerRuntime {
         let _life = self.life.lock().unwrap();
         let done = self.shared.done.lock().unwrap();
         let quiet = (done.completed == self.shared.submitted.load(Ordering::Acquire) || (!complete && _life.joined))
-            && (!complete || done.errors.is_empty()) && self.dispatcher.measurement_quiet()
+            && (!complete || done.errors.is_empty() && done.evaluation_unstarted.is_none())
+            && self.dispatcher.measurement_quiet()
             && self.storage.measurement_quiet() && (complete || _life.joined);
         ensure(quiet, "measurement requires positively quiescent wave/request/producer/storage boundary").map_err(crate::python_error)?;
         let data = self.dispatcher.metrics.end_scope(&scope, super::metrics::monotonic_ns(), complete).map_err(crate::python_error)?;
@@ -834,6 +1008,80 @@ mod tests {
             deadline,
         };
         (mailbox, rollout, wave, [first_journal, second_journal], gate)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn evaluation_pairs_keep_one_slot_until_both_seats_finish() {
+        let slots = Arc::new(Semaphore::new(1));
+        let cancel = Cancellation::default();
+        let events = Mutex::new(Vec::new());
+        let play = |seat| {
+            events.lock().unwrap().push(seat);
+            async { tokio::task::yield_now().await; true }
+        };
+        let (first, second) = tokio::join!(
+            run_evaluation_pair(slots.clone(), &cancel, [1, 2], play),
+            run_evaluation_pair(slots, &cancel, [3, 4], play),
+        );
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(events.into_inner().unwrap(), [1, 2, 3, 4]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn evaluation_pair_failure_skips_the_swap_and_queued_replacements() {
+        let slots = Arc::new(Semaphore::new(1));
+        let cancel = Cancellation::default();
+        let events = Mutex::new(Vec::new());
+        let play = |seat| {
+            events.lock().unwrap().push(seat);
+            async { tokio::task::yield_now().await; false }
+        };
+        let (first, second) = tokio::join!(
+            run_evaluation_pair(slots.clone(), &cancel, [1, 2], play),
+            run_evaluation_pair(slots, &cancel, [3, 4], play),
+        );
+        assert!(first.is_err() && second.is_err());
+        assert!(cancel.is_cancelled());
+        assert_eq!(events.into_inner().unwrap(), [1]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn evaluation_cancellation_after_an_accepted_first_seat_skips_its_swap() {
+        let cancel = Cancellation::default();
+        let events = Mutex::new(Vec::new());
+        let play = |seat| {
+            events.lock().unwrap().push(seat);
+            cancel.cancel();
+            std::future::ready(true)
+        };
+        assert!(matches!(
+            run_evaluation_pair(Arc::new(Semaphore::new(1)), &cancel, [1, 2], play).await,
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(events.into_inner().unwrap(), [1]);
+    }
+
+    #[test]
+    fn interrupted_eval_can_prove_retirement_without_inventing_results() {
+        let config = serde_json::json!({
+            "scheduler":"tokio", "player_worker_threads":1, "game_concurrency":1,
+            "max_batch_size":1, "formation_wait_ms":0, "storage_bytes":1024,
+            "storage_queue":1, "runtime_identity":"test",
+            "sequence_inference":true, "parallel_window_inference":true,
+        });
+        let with_two_submissions = || {
+            let runtime = PlayerRuntime::new(&serde_json::to_vec(&config).unwrap()).unwrap();
+            runtime.shared.submitted.store(2, Ordering::Release);
+            runtime
+        };
+        assert!(with_two_submissions().join_inner().is_err(), "absence of reports alone proves nothing");
+        let runtime = with_two_submissions();
+        runtime.shared.evaluation_stopped(2);
+        let joined: serde_json::Value = serde_json::from_slice(&runtime.join_inner().unwrap()).unwrap();
+        assert_eq!(joined["joined"], true);
+        assert_eq!(joined["evaluation_unstarted_games"], 2);
+        assert_eq!(joined["games"], serde_json::json!([]));
     }
 
     #[test]
@@ -901,6 +1149,33 @@ mod tests {
     }
 
     #[test]
+    fn evaluation_admission_binds_swapped_roles_and_one_frozen_checkpoint() {
+        let mut first = catalog_test_game();
+        first.actions["generator"] = super::super::GROUPED_GENERATOR_V7.into();
+        first.server["expected_fingerprint"] = "same-pair-seed".into();
+        first.policies = serde_json::from_value(serde_json::json!([
+            {"kind":"mlp","model_version":"5","checkpoint":"first-model","seed":17},
+            {"kind":"refresh","seed":59}
+        ])).unwrap();
+        let mut second = first.clone();
+        second.episode = "second".into();
+        second.policies.swap(0, 1);
+        assert!(check_evaluation_pairs(&[first.clone(), second.clone()]).is_ok());
+        second.policies[0].seed = 60;
+        assert!(check_evaluation_pairs(&[first.clone(), second.clone()]).is_err());
+        second.policies[0].seed = 59;
+        second.learner_viewer = Some(2);
+        assert!(check_evaluation_pairs(&[first.clone(), second.clone()]).is_err());
+        second.learner_viewer = None;
+        let mut other = [first.clone(), second.clone()];
+        other[0].policies[0].epoch = 1;
+        other[1].policies[1].epoch = 1;
+        let mut panel = vec![first, second];
+        panel.extend(other);
+        assert!(check_evaluation_pairs(&panel).is_err());
+    }
+
+    #[test]
     fn catalog_sharing_requires_the_same_planned_server_and_execution() {
         let first = catalog_test_game();
         let mut different = first.clone();
@@ -948,6 +1223,7 @@ mod tests {
                 reports: vec![],
                 report_keys: HashMap::new(),
                 completed: 0,
+                evaluation_unstarted: None,
                 errors: vec![],
             }),
             wake: Condvar::new(),
