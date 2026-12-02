@@ -286,12 +286,25 @@ def _termination(value: Json, admission: Json) -> TerminationReceipt | Json:
         return validate_global_termination(value, admission)
     if admission.get("schema_version") != 1:
         raise ContractError("legacy physical proof cannot resolve supervised admission")
-    shared=type(value.get("schema_version")) is int and value["schema_version"]==2
-    closed(value, {"schema_version", "kind", "ticket", "admission_sha256", "context_sha256", "boot_id", "confirmed_unix", "resources"} | ({"services"} if shared else set()))
-    if (type(value["schema_version"]) is not int or value["schema_version"] not in (1,2) or value["kind"] != "hpo-gpu-termination"
-            or value["ticket"] != admission["ticket"] or value["admission_sha256"] != digest(admission)
-            or value["context_sha256"] != digest(admission["context"]) or value["boot_id"] != admission["boot_id"]):
+    receipt = parse_gpu_termination_receipt(value)
+    if (receipt.ticket != admission["ticket"] or receipt.admission_sha256 != digest(admission)
+            or receipt.context_sha256 != digest(admission["context"]) or receipt.boot_id != admission["boot_id"]):
         raise ContractError("GPU termination receipt identity mismatch")
+    return receipt
+
+
+def parse_gpu_termination_receipt(value: Json) -> TerminationReceipt:
+    """Validate copied schema 1/2 DATA only. Release still needs its actual admission."""
+    shared = type(value.get("schema_version")) is int and value["schema_version"] == 2
+    closed(value, {"schema_version", "kind", "ticket", "admission_sha256", "context_sha256", "boot_id",
+                   "confirmed_unix", "resources"} | ({"services"} if shared else set()))
+    if (type(value["schema_version"]) is not int or value["schema_version"] not in (1, 2)
+            or value["kind"] != "hpo-gpu-termination"):
+        raise ContractError("GPU termination receipt kind/schema mismatch")
+    _ticket(value["ticket"])
+    _sha(value["admission_sha256"])
+    _sha(value["context_sha256"])
+    _text(value["boot_id"])
     _time(value["confirmed_unix"])
     if type(value["resources"]) is not list:
         raise ContractError("invalid GPU termination proof")

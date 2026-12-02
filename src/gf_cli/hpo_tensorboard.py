@@ -119,6 +119,26 @@ class TensorBoardWatch:
             workspace.cleanup()
 
 
+def _write_overview(work_dir: Path, overview: tuple[int | None, str] | None) -> tuple[int | None, str] | None:
+    snapshot = work_dir / _OVERVIEW_FILE
+    try:
+        if overview is None:
+            snapshot.unlink(missing_ok=True)
+        else:
+            step, markdown = overview
+            raw = json.dumps({'wall_time': time.time(), 'step': step, 'markdown': markdown}).encode('ascii')
+            if len(raw) > _OVERVIEW_BYTES:
+                raise ValueError('oversized overview snapshot')
+            pending = snapshot.with_suffix('.next')
+            pending.write_bytes(raw)
+            pending.replace(snapshot)
+    except (OSError, ValueError):
+        with contextlib.suppress(OSError):
+            snapshot.unlink(missing_ok=True)
+        return None
+    return overview
+
+
 def _status(work_dir: Path, port: int, waiting: bool) -> None:
     pending = work_dir / 'status.next'
     pending.write_text(f'{port} {"waiting" if waiting else "ready"}', encoding='ascii')
@@ -173,6 +193,9 @@ def _overview_plugins(work_dir: Path) -> list[Any]:
 
 
 def _worker(root: Path, work_dir: Path, interval: float) -> None:
+    from gf_cli.hpo_campaign_progress import CampaignScalarHistory, read_native_campaign
+    from gf_cli.hpo_progress import read_progress
+
     program = importlib.import_module('tensorboard.program')
     event_pb2 = importlib.import_module('tensorboard.compat.proto.event_pb2')
     summary_pb2 = importlib.import_module('tensorboard.compat.proto.summary_pb2')
@@ -184,8 +207,12 @@ def _worker(root: Path, work_dir: Path, interval: float) -> None:
     board = program.TensorBoard(plugins=_overview_plugins(work_dir))
     board.configure(['tensorboard', '--host=127.0.0.1', '--port=0', '--load_fast=false',
                      '--logdir', str(logdir), '--reload_interval', str(interval)])
-    history = StandaloneScalarHistory(root)
-    writer = writer_module.EventFileWriter(str(logdir))
+    manifest = read_native_campaign(root)
+    campaign = CampaignScalarHistory(root, manifest) if manifest is not None else None
+    standalone = None if campaign is not None else StandaloneScalarHistory(root)
+    writer = writer_module.EventFileWriter(str(logdir)) if standalone is not None else None
+    writer_label = '.'
+    previous_overview = None
     try:
         port = urlsplit(board.launch()).port
         assert port is not None
@@ -195,10 +222,29 @@ def _worker(root: Path, work_dir: Path, interval: float) -> None:
         )
         previous_waiting = None
         while not select.select([sys.stdin], [], [], 0)[0]:
-            rows = history.poll()
+            label = '.'
+            if campaign is None:
+                assert standalone is not None
+                rows = standalone.poll()
+                waiting = rows is None
+            else:
+                observation = campaign.poll(read_progress(root))
+                rows = observation.rows
+                waiting = observation.step is None
+                overview = observation.step, observation.markdown
+                if overview != previous_overview:
+                    previous_overview = _write_overview(work_dir, overview)
+                if observation.parent is not None:
+                    label = observation.parent.label
             if select.select([sys.stdin], [], [], 0)[0]:
                 break
+            if writer is not None and writer_label != label:
+                writer.close()
+                writer = None
             if rows:
+                if writer is None:
+                    writer = writer_module.EventFileWriter(str(logdir / label))
+                    writer_label = label
                 observed = time.time()
                 for row in rows:
                     summary = summary_pb2.Summary(value=[
@@ -212,14 +258,14 @@ def _worker(root: Path, work_dir: Path, interval: float) -> None:
                 # No retry after a write or flush failure, which might have
                 # published a prefix to this event stream.
                 writer.flush()
-            waiting = rows is None
             if waiting != previous_waiting:
                 _status(work_dir, port, waiting)
                 previous_waiting = waiting
             if select.select([sys.stdin], [], [], interval)[0]:
                 break
     finally:
-        writer.close()
+        if writer is not None:
+            writer.close()
 
 
 def _main() -> None:

@@ -12,22 +12,27 @@ from gf_training.hpo_update_storage import update_name
 
 
 class HistoryFiles:
-    def __init__(self, root, *, compressed):
+    def __init__(self, root, *, compressed, campaign_sha=None, budget=500):
         self.root = root
         self.compressed = compressed
         for directory in ('.rust-player', 'generations', 'updates'):
             (root / directory).mkdir(parents=True)
         effective = {
             'training': {'max_updates': 1000},
-            'hpo_spec': {'schema_version': 6, 'decision_budget': 500,
+            'hpo_spec': {'schema_version': 6, 'decision_budget': budget,
                 'storage': {'hpo_diagnostics': {
                     'update_compression': 'zstd' if compressed else 'none',
                     'http_log_ram_root': '/tmp/ram', 'http_log_archive_root': '/tmp/archive',
                     'http_log_retention': 'errors', 'http_log_compression': 'zstd'}}},
         }
+        effective['model'] = {'model_id': 'mlp', 'version': '5', 'temporal': {'kind': 'parallel-window-mlp'}}
+        effective['hpo_spec'].update(encoder='canonical-rust',
+            runtime={'inference_recipe': 'batched-torch-parallel-window-v1'},
+            campaign_config_sha256=campaign_sha, effective_settings_sha256='f' * 64)
         self.state = {
             'schema_version': 5, 'run_variant': 'hpo-ppo-owned-rust-player-v1',
-            'run_id': root.name, 'model_id': 'mlp', 'seed': 17, 'status': 'running',
+            'run_id': root.name, 'model_id': 'mlp', 'model_version': '5', 'seed': 17, 'status': 'running',
+            'runtime_binding_sha256': 'a' * 64,
             'updates': 0, 'generation_sha256': None, 'effective_config': effective,
             'config_sha256': digest(effective),
         }
@@ -53,7 +58,7 @@ class HistoryFiles:
                     'explained_variance': None, 'pre_clip_grad_norm_mean': True,
                     'pre_clip_grad_norm_max': 17, 'learning_rate': .001}
             data = encode_update({
-                'schema_version': 8, 'status': 'complete', 'run_id': self.root.name,
+                'schema_version': 8, 'status': 'complete', 'run_id': self.root.name, 'model_id': 'mlp',
                 'generation': n, 'parent_sha256': update_parent or parent_sha,
                 'metrics': metrics, 'collection_seconds': 3.4, 'update_seconds': 1.2,
             }, compressed=self.compressed)
@@ -62,7 +67,7 @@ class HistoryFiles:
             update_sha = sha256(data).hexdigest()
         return self.write(f'generations/{n:06d}.json', {
             'schema_version': 6, 'run_id': self.root.name, 'generation': n,
-            'parent_sha256': parent_sha, 'update_sha256': update_sha,
+            'parent_sha256': parent_sha, 'update_sha256': update_sha, 'inference_sha256': 'b' * 64,
             'used_decisions': n * 2, 'collected_decisions': n * 3,
         })
 
@@ -491,3 +496,390 @@ def test_overview_reuses_native_text_routes_and_sanitizes_markdown(tmp_path, mon
     snapshot.write_text(json.dumps({**second, 'step': None}))
     unconfirmed = current_row()
     assert unconfirmed['step'] == 0 and 'Step 0 is an unconfirmed placeholder' in unconfirmed['text']
+
+
+class CampaignFiles:
+    campaign_id = '9bb8900a-2f58-4f2d-a654-56ce9884a534'
+    run_id = 'c308b121-66bf-48c0-b283-432cf05a7f57'
+    other_id = '83355bf4-1cf3-43c3-94be-9dae91de7290'
+    game_seed = '10000000-0000-0000-0000-000000000001'
+
+    def __init__(self, tmp_path, *, budget=500):
+        self.seats = {'eval-p000000-seat0': 1, 'eval-p000000-seat1': 2}
+        self.root = tmp_path / 'campaign'
+        self.root.mkdir()
+        self.supervision_id = 'a' * 32
+        self.control = self.root / 'supervision' / self.supervision_id
+        self.seed_folder = 'proposals/000000/seeds/17'
+        self.config = {'schema_version': 6, 'base_config_sha256': 'e' * 64,
+            'model_id': 'mlp', 'learning_seeds': [17], 'evaluation_game_seeds': [self.game_seed],
+            'decision_budget': budget, 'storage': {'parent_root': str(tmp_path), 'campaign_dir': str(self.root)},
+            'operating': {'max_updates': 1000, 'checkpoint_evaluation': {'enabled': True, 'updates': [0, 1]}}}
+        self.loaded_sha = digest({'campaign': self.config, 'base': self.config['base_config_sha256']})
+        conditions = {'decision_budget': budget, 'learning_seeds': [17], 'game_seeds': [self.game_seed]}
+        self.conditions_sha = digest(conditions)
+        self.put('campaign.json', {'schema_version': 1, 'kind': 'hpo-campaign', 'campaign_id': self.campaign_id,
+            'loaded_config_sha256': self.loaded_sha, 'effective_config': self.config,
+            'conditions': conditions, 'conditions_sha256': self.conditions_sha})
+        self.parent = self.new_run(self.run_id)
+        self.select(self.parent)
+        self.snapshot(self.parent)
+
+    def put(self, path, data):
+        full = self.root / path
+        full.parent.mkdir(parents=True, exist_ok=True)
+        raw = canonical(data).encode() + (b'' if full.is_relative_to(self.root / 'supervision') else b'\n')
+        full.write_bytes(raw)
+        return sha256(raw).hexdigest()
+
+    def new_run(self, run_id):
+        return HistoryFiles(self.root.parent / run_id, compressed=False, campaign_sha=self.loaded_sha,
+                            budget=self.config['decision_budget'])
+
+    def select(self, run, *, proposal=0):
+        if run is None:
+            awaiting_path = awaiting_sha = None
+        else:
+            awaiting_path = self.control / 'awaiting' / f'{self.supervision_id}.json'
+            awaiting_sha = self.put(awaiting_path, {
+                'kind': 'rust-player-training-awaiting-v1', 'schema_version': 1, 'campaign_id': self.campaign_id,
+                'proposal_no': proposal, 'learning_seed': 17, 'run_id': run.root.name, 'run_path': str(run.root),
+                'config_path': str(run.root / '.rust-player/effective-config.json'),
+                'config_sha256': run.state['config_sha256'], 'runtime_binding_sha256': run.state['runtime_binding_sha256'],
+                'operation_path': str(self.control / f'operation-{self.supervision_id}.json'),
+                'operation_sha256': 'd' * 64, 'supervision_id': self.supervision_id, 'session_clock_sha256': 'c' * 64,
+                'created_unix': 3,
+            })
+        self.put('supervision/current.json', {'kind': 'rust-player-campaign-supervision-v1', 'schema_version': 1,
+            'campaign_id': self.campaign_id, 'supervision_id': self.supervision_id, 'session_clock_sha256': 'c' * 64,
+            'awaiting_path': None if awaiting_path is None else str(awaiting_path),
+            'awaiting_sha256': awaiting_sha, 'phase': 'control' if run is None else 'awaiting-host',
+            'current_invocation_id': None})
+        if run is not None:
+            base = f'proposals/{proposal:06}'
+            intent_sha = self.put(base + '/intent.json', {'kind': 'hpo-proposal-intent', 'schema_version': 1,
+                'campaign_id': self.campaign_id, 'proposal_no': proposal})
+            self.proposal_sha = self.put(base + '/proposal.json', {'kind': 'hpo-proposal', 'schema_version': 1,
+                'intent_sha256': intent_sha, 'effective_settings_sha256': 'f' * 64})
+
+    def snapshot(self, run, *, proposal=0, **fields):
+        self.put('telemetry/progress.json', {'schema_version': 1, 'kind': 'hpo-progress',
+            'updated_unix': 1., 'phase': 'evaluate', 'status': 'running', 'campaign': True,
+            'run_id': run.root.name, 'proposal_no': proposal, 'seed': 17,
+            'evaluation_generation': 0, 'evaluation_kind': 'checkpoint',
+            'evaluation_games_archived': 1, 'evaluation_games_planned': 2, **fields})
+
+    def seal_link(self, link):
+        from gf_common.card_instance_collection import hpo_evaluation_groups
+        from gf_common.schedule import serialize_schedule
+
+        link.update(kind='hpo-evaluation-linkage', schema_version=2 if link['purpose'] == 'checkpoint' else 1,
+                    right_parent=None, schedule_digest='0' * 64, policy_registry_digest='1' * 64)
+        link['left_parent']['policy_label'] = 'frozen-model'
+        link['schedule_digest'] = digest(serialize_schedule(hpo_evaluation_groups(link), 4))
+
+    def termination(self, run_id, eval_id):
+        context = {'campaign_id': self.campaign_id, 'operation_id': eval_id, 'kind': 'evaluation',
+                   'run_id': run_id, 'evaluation_id': eval_id}
+        return {'schema_version': 1, 'kind': 'hpo-gpu-termination', 'ticket': 'b' * 32,
+                'admission_sha256': 'c' * 64, 'context_sha256': digest(context), 'boot_id': 'boot',
+                'confirmed_unix': 20., 'resources': [{'key': 1, 'kind': 'worker', 'outcome': 'reaped', 'pid': 100}]}
+
+    def checkpoint(self, run, generation, *, receipt_generation_sha=None, termination=None, intent_fields=None):
+        base = f'{self.seed_folder}/checkpoint-evaluations/{generation}'
+        facts = {'conditions_sha256': self.conditions_sha, 'run_id': run.root.name,
+            'generation': generation, 'training_seed': 17,
+            'generation_sha256': receipt_generation_sha or run.hashes[generation],
+            'inference_sha256': 'b' * 64, 'decision_budget': 500,
+            'runtime_binding_sha256': run.state['runtime_binding_sha256'], 'used_decisions': generation * 2,
+            'training_games': generation * 8}
+        boundary_sha = self.put(base + '/checkpoint.json', {'schema_version': 1,
+            'kind': 'hpo-checkpoint-boundary', 'config_sha256': run.state['config_sha256'],
+            'proposal_sha256': self.proposal_sha, 'run_path': str(run.root), **facts})
+        eval_id = '117dc230-d834-4bb3-8e32-f884ebcf9fd8'
+        gpu_ticket = 'b' * 32
+        directory = str(self.root / 'evaluations' / eval_id)
+        link = {'campaign_id': self.campaign_id, 'conditions_sha256': self.conditions_sha,
+            'evaluation_id': eval_id, 'gpu_ticket': gpu_ticket, 'purpose': 'checkpoint',
+            'game_seeds': [self.game_seed], 'learner_seats': self.seats,
+            'left_parent': {k: facts[k] for k in ('run_id', 'training_seed', 'generation',
+                                                   'generation_sha256', 'inference_sha256')}}
+        link['left_parent'].update(run_path=str(run.root), checkpoint_receipt_sha256=boundary_sha)
+        self.seal_link(link)
+        intent = {'kind': 'hpo-evaluation-intent', 'schema_version': 1,
+            'config_sha256': 'a' * 64, 'directory': directory, 'evaluation_id': eval_id}
+        intent_sha = self.put(base + '/evaluation.intent.json', {**intent,
+            'checkpoint_receipt_sha256': boundary_sha, 'conditions_sha256': self.conditions_sha,
+            'generation': generation, 'inference_sha256': 'b' * 64,
+            'game_seeds': [self.game_seed], 'training_games': facts['training_games'],
+            'used_decisions': facts['used_decisions'], **(intent_fields or {})})
+        gpu_sha = self.put(base + '/evaluation-gpu-termination.json',
+            termination or self.termination(run.root.name, eval_id))
+        games = [{'learner_seat': seat, 'episode_id': f'{eval_id}/{episode}', 'game_id': f'game-{seat}',
+            'outcome': {'win': {'winner': 1}}} for episode, seat in self.seats.items()]
+        self.put(base + '/evaluation.json', {**facts, 'schema_version': 1,
+            'kind': 'hpo-checkpoint-evaluation', 'status': 'complete', 'config_sha256': intent['config_sha256'],
+            'train_config_sha256': run.state['config_sha256'], 'directory': directory, 'linkage': link,
+            'linkage_sha256': digest(link), 'checkpoint_receipt_sha256': boundary_sha,
+            'evaluation_intent_sha256': intent_sha, 'gpu_termination_sha256': gpu_sha,
+            'panel': {'games': 2, 'wins': 1, 'losses': 1, 'draws': 0, 'score': .5, 'win_rate': .5,
+                'pairs': [{'game_seed': self.game_seed, 'games': games}]}})
+
+
+def test_campaign_history_pins_parent_and_ignores_live_counter_claims(tmp_path):
+    from gf_cli.hpo_campaign_progress import CampaignScalarHistory, read_native_campaign
+    from gf_cli.hpo_progress import read_progress
+
+    files = CampaignFiles(tmp_path)
+    files.parent.add(1)
+    files.checkpoint(files.parent, 0)
+    files.snapshot(files.parent, committed_updates=99, committed_used=500)
+    history = CampaignScalarHistory(files.root, read_native_campaign(files.root))
+    first = history.poll(read_progress(files.root, now=10.))
+    assert first.step == 1
+    assert first.parent.run_id == files.run_id
+    assert 'Stale' in first.markdown and '1970-01-01T00:00:01' in first.markdown
+    assert '1 / 1,000' in first.markdown
+    assert 'checkpoint G0' in first.markdown
+    assert {tag: row.step for row in first.rows for tag in row.values}['evaluation/checkpoint/paired_score'] == 0
+
+    other = files.new_run(files.other_id)
+    other.add(1)
+    files.snapshot(other)
+    second = history.poll(read_progress(files.root, now=1.))
+    assert second.parent == first.parent
+    assert second.rows == []
+    assert 'Different parent' in second.markdown
+    assert '1 / 2' not in second.markdown
+
+    files.select(other, proposal=1)
+    files.snapshot(other, proposal=1)
+    third = history.poll(read_progress(files.root, now=1.))
+    assert third.parent.run_id == files.other_id
+    assert third.parent.label != first.parent.label
+    assert third.rows[0].step == 1
+    assert '1 / 2' in third.markdown
+
+
+def test_campaign_history_after_host_retires_requires_linked_generation(tmp_path):
+    from gf_cli.hpo_campaign_progress import CampaignScalarHistory, read_native_campaign
+    from gf_cli.hpo_progress import read_progress
+
+    files = CampaignFiles(tmp_path)
+    files.parent.add(1)
+    files.checkpoint(files.parent, 0)
+    files.checkpoint(files.parent, 1, receipt_generation_sha='0' * 64)
+    files.select(None)
+    history = CampaignScalarHistory(files.root, read_native_campaign(files.root))
+    first = history.poll(read_progress(files.root))
+    assert first.step == 1
+    assert [(row.step, row.values['evaluation/checkpoint/win_rate']) for row in first.rows
+            if 'evaluation/checkpoint/win_rate' in row.values] == [(0, .5)]
+
+    files.checkpoint(files.parent, 1)
+    second = history.poll(read_progress(files.root))
+    assert [(row.step, row.values['evaluation/checkpoint/win_rate']) for row in second.rows] == [(1, .5)]
+    files.parent.add(2, publish=False)
+    transient = history.poll(read_progress(files.root))
+    assert transient.step == 1
+    assert transient.rows == []
+    assert 'Last verified' in transient.markdown
+
+
+def test_campaign_interactive_watch_starts_before_parent_exists(tmp_path, monkeypatch):
+    from gf_cli import hpo_progress, hpo_tensorboard
+
+    files = CampaignFiles(tmp_path)
+    files.select(None)
+    (files.root / 'telemetry/progress.json').unlink()
+
+    class Output(io.StringIO):
+        def isatty(self):
+            return True
+
+    started = []
+
+    class Session:
+        def __init__(self, root, *, interval):
+            started.append(root)
+
+        def line(self):
+            return 'TensorBoard: http://127.0.0.1:4321/'
+
+        def close(self):
+            started.append('closed')
+
+    async def stop(_interval):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(hpo_tensorboard, 'TensorBoardWatch', Session)
+    monkeypatch.setattr(hpo_progress, '_terminal_screen', lambda _: None)
+    monkeypatch.setattr(hpo_progress.asyncio, 'sleep', stop)
+    output = Output()
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(hpo_progress.watch(files.root, output=output))
+    assert started == [files.root, 'closed']
+    assert 'http://127.0.0.1:4321/' in output.getvalue()
+
+
+def test_campaign_final_scalar_requires_actual_final_training_and_same_cleanup(tmp_path):
+    from gf_cli.hpo_campaign_progress import CampaignScalarHistory, read_native_campaign
+    from gf_cli.hpo_progress import read_progress
+
+    files = CampaignFiles(tmp_path, budget=2)
+    run = files.parent
+    run.state['status'] = 'complete'
+    run.add(1)
+    files.select(None)
+    training = {key: 'e' * 64 for key in ('state_sha256', 'source_receipt_sha256', 'gpu_termination_sha256',
+        'completion_receipt_sha256', 'prepared_sha256', 'exit_sha256')}
+    training.update(schema_version=2, kind='hpo-rust-seed-training', run_id=files.run_id, run_path=str(run.root),
+        generation=1, training_seed=17, generation_sha256=run.hashes[1], inference_sha256='b' * 64,
+        used_decisions=2, proposal_sha256=files.proposal_sha, config_sha256=run.state['config_sha256'],
+        runtime_binding_sha256=run.state['runtime_binding_sha256'])
+    base = files.seed_folder
+    training_sha = files.put(base + '/training.json', training)
+    eval_id = '117dc230-d834-4bb3-8e32-f884ebcf9fd8'
+    directory = str(files.root / 'evaluations' / eval_id)
+    link = {'campaign_id': files.campaign_id, 'conditions_sha256': files.conditions_sha,
+        'evaluation_id': eval_id, 'gpu_ticket': 'b' * 32, 'purpose': 'objective',
+        'game_seeds': [files.game_seed], 'learner_seats': files.seats,
+        'left_parent': {key: training[key] for key in ('run_id', 'run_path', 'training_seed', 'generation',
+                                                       'generation_sha256', 'inference_sha256', 'source_receipt_sha256')}}
+    files.seal_link(link)
+    identity = [{'game_seed': files.game_seed, 'learner_seat': seat, 'episode_id': f'{eval_id}/{episode}',
+                 'game_id': f'game-{seat}'} for episode, seat in files.seats.items()]
+    projection = {'run': {'training_seed': 17, 'run_id': files.run_id, 'checkpoint_sha256': 'b' * 64,
+                          'source_receipt_sha256': training['source_receipt_sha256'], 'games': identity},
+        'conditions_sha256': files.conditions_sha, 'used_decisions': 2,
+        'completed_normally': True, 'source_ok': True, 'save_ok': True, 'cleanup_ok': True,
+        'games': [{'identity': game, 'result_json': '"draw"', 'end_kind': 'natural', 'transport_ok': True,
+                   'save_ok': True, 'cleanup_ok': True} for game in identity]}
+    files.put(base + '/evaluation.intent.json', {'kind': 'hpo-evaluation-intent', 'schema_version': 1,
+        'training_receipt_sha256': training_sha, 'config_sha256': 'a' * 64,
+        'evaluation_id': eval_id, 'directory': directory})
+    termination = files.termination(files.run_id, eval_id)
+    termination_path = base + '/evaluation-gpu-termination.json'
+    termination_sha = files.put(termination_path, termination)
+    files.put(base + '/evaluation.json', {'kind': 'hpo-seed-evaluation', 'schema_version': 1,
+        'config_sha256': 'a' * 64, 'directory': directory, 'gpu_termination_sha256': termination_sha,
+        'linkage_sha256': digest(link), 'linkage': link, 'conditions_sha256': files.conditions_sha,
+        'training_receipt_sha256': training_sha, 'projection': projection})
+    files.put(termination_path, {**termination, 'ticket': 'c' * 32})
+    (files.root / 'telemetry/progress.json').unlink()
+    history = CampaignScalarHistory(files.root, read_native_campaign(files.root))
+    first = history.poll(read_progress(files.root))
+    assert first.step == 1
+    assert 'final G1' not in first.markdown
+
+    files.put(termination_path, termination)
+    second = history.poll(read_progress(files.root))
+    assert [(row.step, row.values) for row in second.rows] == [(1, {
+        'evaluation/final/win_rate': 0, 'evaluation/final/paired_score': .5})]
+    assert 'final G1' in second.markdown
+
+
+@pytest.mark.parametrize('telemetry', [None, b'corrupt optional telemetry'])
+def test_idle_campaign_recovers_latest_verified_parent_without_progress(tmp_path, telemetry):
+    from gf_cli.hpo_campaign_progress import CampaignScalarHistory, read_native_campaign
+    from gf_cli.hpo_progress import read_progress
+
+    files = CampaignFiles(tmp_path)
+    files.parent.add(1)
+    files.checkpoint(files.parent, 0)
+    files.select(None)
+    path = files.root / 'telemetry/progress.json'
+    if telemetry is None:
+        path.unlink()
+    else:
+        path.write_bytes(telemetry)
+    # Canonical directory numbers are discovered from durable originals. The
+    # trial cap and uncommitted/symlinked future proposal cannot choose a parent.
+    future = files.root / 'proposals/1234567890'
+    future.mkdir()
+    (files.root / 'proposals/9876543210').symlink_to(future, target_is_directory=True)
+    history = CampaignScalarHistory(files.root, read_native_campaign(files.root))
+    observed = history.poll(read_progress(files.root))
+    assert observed.step == 1
+    assert observed.parent.run_id == files.run_id
+    assert 'checkpoint G0' in observed.markdown
+    assert 'Unavailable' in observed.markdown
+
+
+@pytest.mark.parametrize('fault', ['ticket-only', 'foreign-context', 'wrong-intent-generation'])
+def test_campaign_evaluation_rejects_hash_repinned_malformed_controls(tmp_path, fault):
+    from gf_cli.hpo_campaign_progress import CampaignScalarHistory, read_native_campaign
+    from gf_cli.hpo_progress import read_progress
+
+    files = CampaignFiles(tmp_path)
+    files.parent.add(1)
+    eval_id = '117dc230-d834-4bb3-8e32-f884ebcf9fd8'
+    options = {}
+    if fault == 'ticket-only':
+        options['termination'] = {'schema_version': 1, 'kind': 'hpo-gpu-termination', 'ticket': 'b' * 32}
+    elif fault == 'foreign-context':
+        options['termination'] = files.termination(files.other_id, eval_id)
+    else:
+        options['intent_fields'] = {'generation': 1}
+    files.checkpoint(files.parent, 0, **options)
+    history = CampaignScalarHistory(files.root, read_native_campaign(files.root))
+    first = history.poll(read_progress(files.root))
+    assert first.step == 1
+    assert '## Committed evaluation' not in first.markdown
+    assert all('evaluation/checkpoint/paired_score' not in row.values for row in first.rows)
+
+
+def test_dashboard_has_only_one_event_writer_during_campaign_handoff(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from gf_cli import hpo_campaign_progress, hpo_tensorboard
+    from gf_cli.hpo_progress_records import ScalarUpdate
+
+    program = pytest.importorskip('tensorboard.program')
+    writer_module = pytest.importorskip('tensorboard.summary.writer.event_file_writer')
+    labels = ['parent-a', 'parent-b', 'parent-b', 'parent-a', 'parent-a']
+    observations = iter(SimpleNamespace(parent=SimpleNamespace(label=label), step=1, markdown=label,
+        rows=[ScalarUpdate(1, {'ppo/total_loss': .25})] if index in (0, 2, 4) else [])
+        for index, label in enumerate(labels))
+    monkeypatch.setattr(hpo_campaign_progress, 'read_native_campaign', lambda _: True)
+    monkeypatch.setattr(hpo_campaign_progress, 'CampaignScalarHistory',
+                        lambda *_: SimpleNamespace(poll=lambda _: next(observations)))
+    monkeypatch.setattr(program.TensorBoard, 'launch', lambda self: 'http://127.0.0.1:4321/')
+    events = []
+
+    class Writer:
+        active = 0
+
+        def __init__(self, path):
+            assert self.active == 0
+            Writer.active += 1
+            self.label = Path(path).name
+            events.append(('open', self.label))
+
+        def add_event(self, event):
+            events.append(('emit', self.label))
+
+        def flush(self):
+            pass
+
+        def close(self):
+            assert self.active == 1
+            Writer.active -= 1
+            events.append(('close', self.label))
+
+    monkeypatch.setattr(writer_module, 'EventFileWriter', Writer)
+    polls = 0
+    real_select = hpo_tensorboard.select.select
+
+    def stop_after_handoff(readable, writable, exceptional, timeout):
+        nonlocal polls
+        if readable != [sys.stdin]:
+            return real_select(readable, writable, exceptional, timeout)
+        if timeout:
+            polls += 1
+        return (readable if polls == len(labels) else [], [], [])
+
+    monkeypatch.setattr(hpo_tensorboard.select, 'select', stop_after_handoff)
+    hpo_tensorboard._worker(tmp_path / 'campaign', tmp_path, 1.)
+    assert events == [(action, label) for label in ('parent-a', 'parent-b', 'parent-a')
+                      for action in ('open', 'emit', 'close')]

@@ -1361,6 +1361,11 @@ watcher's lifetime. The native Overview tab uses a single temporary snapshot
 from the same observation as terminal rendering. Training keeps ownership of
 the run directory and its records.
 
+[ADR0110](adr/0110-hpo-campaign-tensorboard.md) uses the same companion for
+Native HPO6 campaigns. The watcher resolves the owned parent from campaign
+records, verifies its committed update chain and evaluation receipts, and
+keeps separate curves per parent. The current telemetry remains observational.
+
 Use TOML/dataclasses with closed schemas and explicit type/domain checks.
 Reject unknown keys, bool-as-int, nonfinite numbers, unknown versions, bad
 references/cycles, unsupported models and model/training mismatches before I/O.

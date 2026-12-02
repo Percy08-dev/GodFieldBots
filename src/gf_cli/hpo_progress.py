@@ -561,6 +561,7 @@ async def watch(root: Path, *, interval: float = 1., once: bool = False,
     enter, leave, prefix = screen or ('', '', '')
     launch_dashboard = tensorboard and not (once or as_json) and output.isatty()
     dashboard: TensorBoardWatch | None = None
+    campaign_dashboard = False
     previous_line: str | None = None
     try:
         if enter:
@@ -580,16 +581,21 @@ async def watch(root: Path, *, interval: float = 1., once: bool = False,
                         and not _standalone_running(live, durable, value['availability'])):
                     live['eta_seconds'] = None
             frame = json.dumps(value, allow_nan=False) if as_json else render(value)
-            if launch_dashboard and dashboard is None and value.get('durable') is not None:
-                from gf_cli.hpo_tensorboard import TensorBoardWatch
+            if launch_dashboard and dashboard is None:
+                from gf_cli.hpo_campaign_progress import read_native_campaign
 
-                dashboard = TensorBoardWatch(root, interval=interval)
+                campaign_dashboard = read_native_campaign(root) is not None
+                if campaign_dashboard or value.get('durable') is not None:
+                    from gf_cli.hpo_tensorboard import TensorBoardWatch
+
+                    dashboard = TensorBoardWatch(root, interval=interval)
             if dashboard is not None:
-                try:
-                    overview = _standalone_overview(value)
-                except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
-                    overview = None
-                dashboard.publish_overview(overview)
+                if not campaign_dashboard:
+                    try:
+                        overview = _standalone_overview(value)
+                    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+                        overview = None
+                    dashboard.publish_overview(overview)
                 line = dashboard.line()
                 if screen is not None or line != previous_line:
                     frame = f'{frame}\n{line}'

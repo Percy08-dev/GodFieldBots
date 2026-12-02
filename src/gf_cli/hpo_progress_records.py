@@ -1,4 +1,4 @@
-"""Read-only observation of committed standalone HPO records."""
+"""Read-only observation of committed HPO records."""
 
 from __future__ import annotations
 
@@ -97,17 +97,26 @@ def _standalone_operation(root: Path, scan: SealedScan) -> Json | None:
 
 
 def _standalone_state(root: Path, operation: Json, scan: SealedScan) -> Json:
+    state = _run_state(root, scan)
+    if (operation.get('run_id') != state['run_id']
+            or operation.get('config_sha256') != state['config_sha256']):
+        raise ContractError('standalone progress Run5/operation identity differs')
+    return state
+
+
+def _run_state(root: Path, scan: SealedScan) -> Json:
     from gf_common.rust_player import validate_player_model
 
-    state = scan.object(root / 'run.json')
+    path = root / 'run.json'
+    safe_storage_path(path)
+    state = scan.object(path)
     effective = state['effective_config']
     config_sha = checksum(state['config_sha256'])
     spec = effective['hpo_spec']
     if (state.get('schema_version') != 5 or state.get('run_variant') != 'hpo-ppo-owned-rust-player-v1'
             or state.get('model_id') != effective['model']['model_id'] or spec.get('schema_version') != 6
-            or operation.get('run_id') != state['run_id'] or operation.get('config_sha256') != config_sha
             or digest(effective) != config_sha):
-        raise ContractError('standalone progress Run5/operation identity differs')
+        raise ContractError('HPO progress Run5 configuration differs')
     model = effective['model']
     if state['model_version'] != model['version']:
         raise ContractError('standalone progress model version differs')
@@ -122,7 +131,9 @@ def _standalone_state(root: Path, operation: Json, scan: SealedScan) -> Json:
 
 
 def _read_generation(root: Path, state: Json, number: int, sha: str, scan: SealedScan) -> Json:
-    generation = scan.object(generation_path(root, number), sha)
+    path = generation_path(root, number)
+    safe_storage_path(path)
+    generation = scan.object(path, sha)
     if (generation.get('schema_version') != 6 or generation.get('run_id') != state['run_id']
             or type(generation.get('generation')) is not int or generation['generation'] != number):
         raise ContractError('standalone progress generation identity differs')
@@ -132,6 +143,7 @@ def _read_generation(root: Path, state: Json, number: int, sha: str, scan: Seale
 def _read_update(
     root: Path, state: Json, number: int, generation: Json, scan: SealedScan,
 ) -> Json:
+    safe_storage_path(root / 'updates')
     update = read_hpo_update(root, number, state, generation['update_sha256'], scan=scan)
     if (update.get('schema_version') != 8 or update.get('status') != 'complete'
             or update.get('run_id') != state['run_id'] or update.get('model_id') != state['model_id']
@@ -165,12 +177,72 @@ def _scalars(number: int, generation: Json, update: Json, budget: int) -> Scalar
     return ScalarUpdate(number, values)
 
 
-class StandaloneScalarHistory:
-    """Incremental verified scalar history for one dashboard session."""
+class CommittedScalarHistory:
+    """An append-only verified suffix for a previously identified parent."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, evaluation_steps: tuple[int, ...] = ()) -> None:
         self.root = root.absolute()
         self._head: tuple[str, str, int, str] | None = None
+        self._evaluation_steps = frozenset(evaluation_steps)
+        self.evaluation_anchors: dict[int, tuple[str, str, int]] = {}
+
+    def read(self, state: Json, scan: SealedScan, *, finished: bool = False) -> list[ScalarUpdate] | None:
+        if state['generation_sha256'] is None:
+            return None
+        effective = state['effective_config']
+        number = integer(state['updates'], 0, effective['training']['max_updates'])
+        sha = checksum(state['generation_sha256'])
+        latest_path = self.root / 'latest.json'
+        safe_storage_path(latest_path)
+        latest = scan.object(latest_path)
+        if type(latest.get('generation')) is not int or latest != {'generation': number, 'sha256': sha}:
+            return None
+        head = (state['run_id'], state['config_sha256'], number, sha)
+        prior = self._head
+        if head == prior:
+            if finished and number not in self.evaluation_anchors:
+                generation = _read_generation(self.root, state, number, sha, _record_scan())
+                self.evaluation_anchors[number] = (sha, checksum(generation['inference_sha256']),
+                    integer(generation['used_decisions'], 0, effective['hpo_spec']['decision_budget']))
+            return []
+        if prior is not None and (head[:2] != prior[:2] or number <= prior[2]):
+            return None
+
+        rows: list[ScalarUpdate] = []
+        anchors: dict[int, tuple[str, str, int]] = {}
+
+        def remember(step: int, original_sha: str, generation: Json) -> None:
+            if step in self._evaluation_steps or finished and step == number:
+                anchors[step] = (original_sha, checksum(generation['inference_sha256']),
+                                 integer(generation['used_decisions'], 0, budget))
+
+        anchor = 0 if prior is None else prior[2]
+        budget = effective['hpo_spec']['decision_budget']
+        for step in range(number, anchor, -1):
+            record_scan = _record_scan()
+            generation = _read_generation(self.root, state, step, sha, record_scan)
+            remember(step, sha, generation)
+            sha = checksum(generation['parent_sha256'])
+            update = _read_update(self.root, state, step, generation, record_scan)
+            if update.get('parent_sha256') != sha:
+                return None
+            rows.append(_scalars(step, generation, update, budget))
+            del update
+        if prior is None:
+            initial = _read_generation(self.root, state, 0, sha, _record_scan())
+            if initial['parent_sha256'] is not None or initial['update_sha256'] is not None:
+                return None
+            remember(0, sha, initial)
+        elif sha != prior[3]:
+            return None
+        self.evaluation_anchors.update(anchors)
+        self._head = head
+        rows.reverse()
+        return rows
+
+
+class StandaloneScalarHistory(CommittedScalarHistory):
+    """Incremental verified scalar history for one dashboard session."""
 
     def poll(self) -> list[ScalarUpdate] | None:
         """Return new verified rows, or None while a consistent head is unavailable."""
@@ -185,42 +257,7 @@ class StandaloneScalarHistory:
         if operation is None:
             return None
         state = _standalone_state(self.root, operation, scan)
-        if state['generation_sha256'] is None:
-            return None
-        effective = state['effective_config']
-        number = integer(state['updates'], 0, effective['training']['max_updates'])
-        sha = checksum(state['generation_sha256'])
-        latest = scan.object(self.root / 'latest.json')
-        if type(latest.get('generation')) is not int or latest != {'generation': number, 'sha256': sha}:
-            return None
-        head = (state['run_id'], state['config_sha256'], number, sha)
-        prior = self._head
-        if head == prior:
-            return []
-        if prior is not None and (head[:2] != prior[:2] or number <= prior[2]):
-            return None
-
-        rows: list[ScalarUpdate] = []
-        anchor = 0 if prior is None else prior[2]
-        budget = effective['hpo_spec']['decision_budget']
-        for step in range(number, anchor, -1):
-            record_scan = _record_scan()
-            generation = _read_generation(self.root, state, step, sha, record_scan)
-            sha = checksum(generation['parent_sha256'])
-            update = _read_update(self.root, state, step, generation, record_scan)
-            if update.get('parent_sha256') != sha:
-                return None
-            rows.append(_scalars(step, generation, update, budget))
-            del update
-        if prior is None:
-            initial = _read_generation(self.root, state, 0, sha, _record_scan())
-            if initial['parent_sha256'] is not None or initial['update_sha256'] is not None:
-                return None
-        elif sha != prior[3]:
-            return None
-        self._head = head
-        rows.reverse()
-        return rows
+        return self.read(state, scan)
 
 
 class StandaloneProgressRecords:

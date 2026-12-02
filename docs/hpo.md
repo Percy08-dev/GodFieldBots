@@ -408,6 +408,20 @@ configs/uv/model5-v7/.venv/bin/gf-bots hpo watch \
 `hpo run --progress off` でも、この監視用スナップショットは保存されます。
 [設計と検証](adr/0109-native-hpo-campaign-progress.md)
 
+監視側に TensorBoard があると、対話端末の同じコマンドでブラウザ用 URL が表示されます。
+公開済みの v2 専用環境を使う場合も、TensorBoard を入れた別の監視環境から同じ保存先を指定できます。
+
+```sh
+uv sync --locked --inexact --extra tensorboard
+uv run --no-sync gf-bots hpo watch \
+  --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7/parents/campaign
+```
+
+**Overview** で現在の学習・評価フェーズ、評価点、保存済み試合数と観測時刻を確認できます。
+**Time Series** は親 run ごとに確定済み PPO 更新と、確定したチェックポイント・最終評価の
+勝率とペアスコアを表示します。停止したキャンペーンでも保存済みの履歴を読めます。
+進捗が古い場合は、最後の観測時刻を表示します。
+
 ### 単独 HPO6 ランの進捗
 
 `tools/rust_player_operation.py` は起動時に、そのランの保存先を指定した
