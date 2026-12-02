@@ -19,7 +19,7 @@ Control owners bind small manifests, inventory, size and original file identity.
 serving uses the learner's immutable inference snapshot. Explicit hash
 verification checks acquired payloads against their saved digests. Native
 collection registers a shared-server cohort before admission and uses its
-producer-owned compressed Pack through SQLite and durable publication.
+producer-owned compressed Pack through SQLite and staged HDD publication.
 Physical Pack and semantic Source audits retain their respective entry points.
 [Verification](verification/neural-pt-persistence.md)
 
@@ -128,10 +128,13 @@ tracks new-run and historical compatibility evidence.
 
 [ADR0065](adr/0065-staged-native-collection-storage.md) defines opt-in
 collection staging for supervised native PPO and HPO6. The existing writer
-collects on tmpfs, then verifies and synchronizes the closed SQLite Pack
-on dedicated ext4. It binds Source ownership to the durable files before
-projection. The collection transaction and the same-boot training resume
-boundary keep their existing roles.
+collects on tmpfs, then copies the closed SQLite Pack to dedicated ext4 and
+checks its seal metadata and identity.
+[ADR0102](adr/0102-staged-collection-writeback.md) replaces explicit
+synchronization of the successful copy and installation with
+OS writeback. The publisher commits the existing SQLite catalog transaction
+and binds Source ownership to the installed files before projection. Same-boot
+resume requires the intact collection artifacts associated with committed updates.
 
 [ADR0064](adr/0064-hpo-storage-and-compression.md) adds TOML-selected HPO
 destinations and checks live mount and write readiness before opening
@@ -267,9 +270,9 @@ retirement of the corresponding inference routes, it releases the wave's referen
 shared Torch lock within the existing execution deadline. Release failure
 blocks Source publication, and joined cleanup owns the remaining references.
 The SQLite writer commits the final result controls in one transaction.
-HDD promotion runs the independent audit alongside file sync on the private
-files, then rechecks their identity and metadata before publication. The existing
-durable publication and Source owners issue the verified collection.
+HDD promotion checks the private copy before installation and cross-checks
+the installed files' identity and metadata before handing them to the Source
+owner. The OS writes back the installed collection files.
 
 [ADR0093](adr/0093-actor-owned-rollout-journal.md) selects match-task-owned
 Journal validation for staged, full-wave Model5 W8 HPO6 collection with Tokio and

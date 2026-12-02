@@ -1,4 +1,4 @@
-"""Native PPO RAM collection becomes Source only after verified HDD publication."""
+"""Native PPO RAM collection becomes Source after its admitted HDD copy is registered."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import errno
 import json
 import os
 import sqlite3
-import threading
 import time
 from contextlib import closing
 from hashlib import sha256
@@ -100,7 +99,7 @@ def sealed(tmp_path: Path):
         original.close()
 
 
-def _promote(tmp_path: Path, sealed, *, overlap_file_sync: bool = False):
+def _promote(tmp_path: Path, sealed):
     from gf_training.rust_player_promotion import promote_collection
 
     source, descriptor, raw = sealed
@@ -108,7 +107,7 @@ def _promote(tmp_path: Path, sealed, *, overlap_file_sync: bool = False):
     owner = promote_collection(
         source, directory=final, descriptor=descriptor, raw=raw,
         settings=settings(tmp_path / "hdd"), deadline=source.deadline,
-        max_owned_bytes=512 * 1024**2, mount_root=tmp_path, overlap_file_sync=overlap_file_sync,
+        max_owned_bytes=512 * 1024**2, mount_root=tmp_path,
     )
     return final, owner
 
@@ -181,7 +180,7 @@ def test_failed_copy_leaves_no_completed_destination_and_can_reuse_same_seal(
     recovered.close()
 
 
-def test_corrupt_hdd_bytes_are_refused_before_sync_or_publication(
+def test_corrupt_hdd_bytes_are_refused_before_publication(
     tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     write = os.write
@@ -215,6 +214,19 @@ def test_stale_sealed_catalog_is_never_overwritten(tmp_path: Path, sealed) -> No
     assert not final.exists()
 
 
+@pytest.mark.parametrize("missing", [DATABASE, "collection.pending.json"])
+def test_catalog_row_cannot_admit_incomplete_collection(tmp_path: Path, sealed, missing: str) -> None:
+    final, owner = _promote(tmp_path, sealed)
+    descriptor_path = owner.path
+    owner.close()
+    (final / missing).unlink()
+    with closing(sqlite3.connect(tmp_path / "hdd/catalog/catalog.sqlite3")) as catalog:
+        assert catalog.execute("select state from collections").fetchall() == [("sealed",)]
+    with pytest.raises(ValueError, match="physical collection namespace changed"):
+        PackedOriginals(descriptor_path, allow_pending=True, deadline=time.monotonic() + 30,
+                        max_owned_bytes=512 * 1024**2)
+
+
 def test_existing_durable_batch_is_not_replaced(tmp_path: Path, sealed) -> None:
     final = tmp_path / "hdd/catalog/run-1/collections/batch-000000"
     final.mkdir(parents=True)
@@ -225,23 +237,26 @@ def test_existing_durable_batch_is_not_replaced(tmp_path: Path, sealed) -> None:
     assert (final / "sentinel").read_bytes() == b"prior"
 
 
-def test_durable_order_verifies_staged_inodes_before_publish(
+def test_promotion_registers_admitted_files_without_explicit_sync(
     tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from gf_training import rust_player_promotion as promotion
 
-    audit, sync, rename, catalog = promotion.admit_database, os.fsync, os.rename, promotion.catalog_update
+    copy, audit = promotion._copy, promotion.admit_database
+    rename, catalog = os.rename, promotion.catalog_update
     observed = []
 
+    def copy_database(*args, **kwargs):
+        observed.append("copy")
+        return copy(*args, **kwargs)
+
     def verification(*args, **kwargs):
-        observed.append("integrity")
+        observed.append("admit")
         return audit(*args, **kwargs)
 
-    def file_sync(fd):
+    def unexpected_sync(fd):
         path = Path(os.readlink(f"/proc/self/fd/{fd}"))
-        if path.name in {DATABASE, "collection.pending.json", "batch-000000"}:
-            observed.append("sync:" + path.name)
-        return sync(fd)
+        pytest.fail(f"explicit synchronization during staged promotion: {path}")
 
     def install(source, target, **kwargs):
         observed.append("rename:" + Path(target).name)
@@ -251,24 +266,24 @@ def test_durable_order_verifies_staged_inodes_before_publish(
         observed.append("catalog")
         return catalog(*args, **kwargs)
 
+    monkeypatch.setattr(promotion, "_copy", copy_database)
     monkeypatch.setattr(promotion, "admit_database", verification)
     monkeypatch.setattr(promotion, "catalog_update", catalog_seal)
-    monkeypatch.setattr(os, "fsync", file_sync)
+    monkeypatch.setattr(os, "fsync", unexpected_sync)
     monkeypatch.setattr(os, "rename", install)
     _, owner = _promote(tmp_path, sealed)
     owner.close()
     assert observed == [
-        "integrity", f"sync:{DATABASE}", "sync:collection.pending.json",
-        f"rename:{DATABASE}", "rename:collection.pending.json", "sync:batch-000000", "catalog",
+        "copy", "admit", f"rename:{DATABASE}", "rename:collection.pending.json", "catalog",
     ]
 
 
-def test_catalog_commit_then_sync_failure_retains_complete_descriptor(
+def test_catalog_commit_then_pending_recheck_failure_retains_complete_descriptor(
     tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from gf_training import rust_player_promotion as promotion
 
-    catalog, sync = promotion.catalog_update, os.fsync
+    catalog, recheck = promotion.catalog_update, promotion.PendingDescriptorOwner.recheck
     catalog_committed = False
 
     def catalog_seal(*args, **kwargs):
@@ -277,15 +292,14 @@ def test_catalog_commit_then_sync_failure_retains_complete_descriptor(
         catalog_committed = True
         return result
 
-    def fail_catalog_sync(fd):
-        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
-        if catalog_committed and path == tmp_path / "hdd/catalog":
-            raise OSError(errno.EIO, "injected catalog directory sync failure")
-        return sync(fd)
+    def fail_final_recheck(owner):
+        if catalog_committed:
+            raise OSError(errno.EIO, "injected final pending recheck failure")
+        return recheck(owner)
 
     monkeypatch.setattr(promotion, "catalog_update", catalog_seal)
-    monkeypatch.setattr(os, "fsync", fail_catalog_sync)
-    with pytest.raises(OSError, match="catalog directory sync"):
+    monkeypatch.setattr(promotion.PendingDescriptorOwner, "recheck", fail_final_recheck)
+    with pytest.raises(OSError, match="final pending recheck"):
         _promote(tmp_path, sealed)
     assert catalog_committed
     _, descriptor, raw = sealed
@@ -294,112 +308,58 @@ def test_catalog_commit_then_sync_failure_retains_complete_descriptor(
     assert sha256((final / DATABASE).read_bytes()).hexdigest() == descriptor["database_sha256"]
 
 
-@pytest.mark.parametrize("failure", [None, "audit", "sync", "both"])
-def test_overlap_joins_staged_file_sync_and_audit_before_publication_or_cleanup(
-    tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch, failure: str | None,
+def test_failed_staged_admission_leaves_no_publication(
+    tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from gf_training import rust_player_promotion as promotion
 
-    audit, sync, rename = promotion.admit_database, os.fsync, os.rename
-    audit_failure = ValueError("injected staged audit failure")
-    sync_failure = OSError(errno.EIO, "injected staged file sync failure")
-    sync_started, audit_done, sync_done = (threading.Event() for _ in range(3))
     final = tmp_path / "hdd/catalog/run-1/collections/batch-000000"
     catalog = tmp_path / "hdd/catalog/catalog.sqlite3"
-    final_renames = []
+    failure = ValueError("injected staged admission failure")
 
-    def verification(*args, **kwargs):
-        assert sync_started.wait(timeout=2)
+    def fail_admission(*_args, **_kwargs):
         assert not final.exists() and not catalog.exists()
-        try:
-            if failure in ("audit", "both"):
-                raise audit_failure
-            return audit(*args, **kwargs)
-        finally:
-            audit_done.set()
+        raise failure
 
-    def file_sync(fd):
-        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
-        if path.parent.name.endswith(".staging"):
-            if path.name == DATABASE:
-                assert not final.exists() and not catalog.exists()
-                sync_started.set()
-                assert audit_done.wait(timeout=2)
-                # Cleanup cannot unlink or close the exact file during sync.
-                assert os.fstat(fd).st_ino == path.stat().st_ino
-                if failure in ("sync", "both"):
-                    sync_done.set()
-                    raise sync_failure
-            elif path.name == "collection.pending.json":
-                sync(fd)
-                sync_done.set()
-                return
-        return sync(fd)
-
-    def install(source, target, **kwargs):
-        assert audit_done.is_set() and sync_done.is_set()
-        final_renames.append(target)
-        return rename(source, target, **kwargs)
-
-    monkeypatch.setattr(promotion, "admit_database", verification)
-    monkeypatch.setattr(os, "fsync", file_sync)
-    monkeypatch.setattr(os, "rename", install)
-    if failure is None:
-        _, owner = _promote(tmp_path, sealed, overlap_file_sync=True)
-        try:
-            owner.recheck()
-            assert final_renames == [DATABASE, "collection.pending.json"]
-            assert catalog.exists()
-        finally:
-            owner.close()
-    else:
-        expected = sync_failure if failure == "sync" else audit_failure
-        with pytest.raises(type(expected)) as observed:
-            _promote(tmp_path, sealed, overlap_file_sync=True)
-        assert observed.value is expected
-        if failure == "both":
-            assert any("injected staged file sync failure" in note for note in expected.__notes__)
-        assert sync_done.is_set()
-        assert not final_renames and not final.exists() and not catalog.exists()
-        assert list(final.parent.iterdir()) == []
+    monkeypatch.setattr(promotion, "admit_database", fail_admission)
+    with pytest.raises(ValueError, match="staged admission failure") as observed:
+        _promote(tmp_path, sealed)
+    assert observed.value is failure
+    assert not final.exists() and not catalog.exists()
+    assert list(final.parent.iterdir()) == []
 
 
-@pytest.mark.parametrize("affected", [DATABASE, "collection.pending.json"])
-def test_overlap_rejects_rewrite_and_restore_before_audit(
-    tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch, affected: str,
+@pytest.mark.parametrize(("affected", "message"), [
+    (DATABASE, "original file path identity changed"),
+    ("collection.pending.json", "staged HDD files changed during admission"),
+])
+def test_admission_rejects_rewrite_and_restore_of_staged_files(
+    tmp_path: Path, sealed, monkeypatch: pytest.MonkeyPatch, affected: str, message: str,
 ) -> None:
     from gf_training import rust_player_promotion as promotion
 
-    sync = promotion._sync_staged_files
-    original_file = promotion.OriginalFile
-    restored = threading.Event()
+    admit = promotion.admit_database
     final = tmp_path / "hdd/catalog/run-1/collections/batch-000000"
 
-    def sync_then_restore(database_fd, descriptor_fd):
-        fd = database_fd if affected == DATABASE else descriptor_fd
-        info = os.fstat(fd)
-        first = os.pread(fd, 1, 0)
-        wrong = bytes([first[0] ^ 1])
-        assert os.pwrite(fd, wrong, 0) == 1
-        sync(database_fd, descriptor_fd)
-        assert os.pwrite(fd, first, 0) == 1
-        # Guarantee a different timestamp even on a filesystem with coarse clocks.
-        os.utime(fd, ns=(info.st_atime_ns, info.st_mtime_ns - 1_000_000_000))
-        restored.set()
-
-    def open_original(path, *args, **kwargs):
-        if path.parent.name.endswith(".staging"):
-            assert restored.wait(timeout=2)
-        return original_file(path, *args, **kwargs)
+    def admit_then_rewrite(*args, **kwargs):
+        facts = admit(*args, **kwargs)
+        staged = next(final.parent.glob(".*.staging"))
+        with (staged / affected).open("r+b") as file:
+            fd = file.fileno()
+            info = os.fstat(fd)
+            first = os.pread(fd, 1, 0)
+            assert os.pwrite(fd, bytes([first[0] ^ 1]), 0) == 1
+            assert os.pwrite(fd, first, 0) == 1
+            os.utime(fd, ns=(info.st_atime_ns, info.st_mtime_ns - 1_000_000_000))
+        return facts
 
     def install(*_args, **_kwargs):
         pytest.fail("a modified staged file must never be renamed")
 
-    monkeypatch.setattr(promotion, "_sync_staged_files", sync_then_restore)
-    monkeypatch.setattr(promotion, "OriginalFile", open_original)
+    monkeypatch.setattr(promotion, "admit_database", admit_then_rewrite)
     monkeypatch.setattr(os, "rename", install)
-    with pytest.raises(ValueError, match="staged HDD files changed during sync or admission"):
-        _promote(tmp_path, sealed, overlap_file_sync=True)
+    with pytest.raises(ValueError, match=message):
+        _promote(tmp_path, sealed)
     assert not final.exists()
     assert not (tmp_path / "hdd/catalog/catalog.sqlite3").exists()
     assert list(final.parent.iterdir()) == []

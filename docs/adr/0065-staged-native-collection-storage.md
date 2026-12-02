@@ -3,6 +3,8 @@
 Status: Accepted. Independent design, conformance and correctness review
 cleared. [Physical-drive verification](../verification/staged-native-collection-storage.md)
 records the validated workload, failures and resume scope.
+[ADR0102](0102-staged-collection-writeback.md) supersedes the explicit
+synchronization requirement for successful staged publication.
 
 ## Context
 
