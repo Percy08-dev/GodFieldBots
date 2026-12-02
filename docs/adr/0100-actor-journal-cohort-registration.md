@@ -33,3 +33,4 @@
 固定入力で両席のヘッダー、乱数表現、候補列を照合し、無効な登録と取消競合で部分登録を残さないことを
 確認する。旧wheelの起動拒否、新wheelでの新規実行・再開、異なるproducerでの再開拒否を
 確認する。512試合では登録の短縮と行動・候補・終局結果の一致を測る。
+[製品wheelの検証](../verification/actor-journal-cohort-registration.md)
