@@ -135,3 +135,26 @@ def test_expected_manifest_must_cover_full_declared_training_seed_group():
     plan, projections = panel()
     with pytest.raises(ContractError):
         aggregate_evaluation(replace(plan, runs=plan.runs[:1]), projections)
+
+
+def test_unmeasured_duration_requires_explicit_evaluation_opt_in() -> None:
+    plan, projections = panel()
+    baseline = aggregate_evaluation(plan, projections)
+    assert aggregate_evaluation(plan, projections, allow_unmeasured_elapsed=True) == baseline
+    first, second = projections
+    unmeasured = replace(first, games=(replace(first.games[0], elapsed_seconds=None), *first.games[1:]))
+
+    with pytest.raises(ContractError, match="evaluation duration"):
+        aggregate_evaluation(plan, (unmeasured, second))
+
+    objective = aggregate_evaluation(plan, (unmeasured, second), allow_unmeasured_elapsed=True)
+    assert objective.value == baseline.value and objective.seed_scores == baseline.seed_scores
+    assert objective.projection_sha256 != baseline.projection_sha256
+
+
+@pytest.mark.parametrize("duration", [True, -0.1, float("nan"), float("inf")])
+def test_unmeasured_opt_in_still_rejects_invalid_observed_duration(duration: object) -> None:
+    plan, (first, second) = panel()
+    invalid = replace(first, games=(replace(first.games[0], elapsed_seconds=duration), *first.games[1:]))
+    with pytest.raises(ContractError, match="evaluation duration"):
+        aggregate_evaluation(plan, (invalid, second), allow_unmeasured_elapsed=True)

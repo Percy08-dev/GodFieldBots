@@ -64,7 +64,7 @@ class GameProjection:
     transport_ok: bool = True
     save_ok: bool = True
     cleanup_ok: bool = True
-    elapsed_seconds: float = 0.
+    elapsed_seconds: float | None = 0.
 
     @classmethod
     def from_result(cls, identity: GameIdentity, *, result: Any, decisions: int = 0) -> GameProjection:
@@ -159,7 +159,8 @@ def _healthy(*values: bool) -> None:
         raise ContractError("failed or unconfirmed evaluation evidence has no objective")
 
 
-def aggregate_evaluation(plan: EvaluationPlan, projections: tuple[SeedEvaluationProjection, ...]) -> EvaluationObjective:
+def aggregate_evaluation(plan: EvaluationPlan, projections: tuple[SeedEvaluationProjection, ...], *,
+                         allow_unmeasured_elapsed: bool = False) -> EvaluationObjective:
     """Score every planned result or raise; structural validation is not authority."""
     runs = _plan(plan)
     _tuple(projections)
@@ -188,7 +189,10 @@ def aggregate_evaluation(plan: EvaluationPlan, projections: tuple[SeedEvaluation
             if key in scores:
                 raise ContractError("duplicate game result")
             integer(game.decisions, 0)
-            if type(game.elapsed_seconds) not in (int, float) or not math.isfinite(game.elapsed_seconds) or game.elapsed_seconds < 0:
+            elapsed = game.elapsed_seconds
+            unmeasured = elapsed is None and allow_unmeasured_elapsed is True
+            if not unmeasured and (elapsed is None or type(elapsed) not in (int, float)
+                                   or not math.isfinite(elapsed) or elapsed < 0):
                 raise ContractError("nonfinite or negative evaluation duration")
             _healthy(game.transport_ok, game.save_ok, game.cleanup_ok)
             if game.end_kind != "natural" or type(game.result_json) is not str:

@@ -808,7 +808,10 @@ def _projection(manifest: Json, parent: Json, source_sha: str, conditions_sha: s
     evaluation_id = manifest['linkage']['evaluation_id']
     if type(evaluation_id) is not str or not evaluation_id or manifest['run_id'] != evaluation_id:
         raise ContractError('projection requires the actual original evaluation namespace')
+    native = manifest.get('schema_version') == 8
     for row in manifest['episodes']:
+        if native and 'elapsed_seconds' not in row:
+            raise ContractError('native evaluation requires the explicit duration observation')
         identity = GameIdentity(row['seed'], manifest['linkage']['learner_seats'][row['episode_id']],
             evaluation_id + '/' + row['episode_id'], row['game_id'])
         identities.append(identity)
@@ -1029,7 +1032,8 @@ def aggregate_trial_evaluation(store: object, loaded: LoadedHPOConfig, campaign:
         evaluation_hashes.append(evaluation_sha)
     plan = EvaluationPlan(loaded.config.learning_seeds, loaded.config.evaluation_game_seeds,
         loaded.config.decision_budget, campaign['conditions_sha256'], tuple(value.run for value in projections))
-    actual = aggregate_evaluation(plan, tuple(projections))
+    actual = aggregate_evaluation(plan, tuple(projections),
+        allow_unmeasured_elapsed=campaign_evaluation_runtime(loaded) == NATIVE_BATCHED_EVALUATION)
     return {'schema_version': 1, 'kind': 'hpo-evaluation', 'proposal_sha256': proposal.sha256,
         'training_receipts': training_hashes, 'evaluation_receipts': evaluation_hashes, 'value': actual.value,
         'projection_sha256': actual.projection_sha256, 'label': actual.label}
