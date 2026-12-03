@@ -12,6 +12,8 @@ from gf_common.domain import ContractError
 @pytest.mark.parametrize('primary_fails,cleanup_fails',[(True,True),(True,False),(False,True)])
 def test_project_preserves_primary_and_reachable_cleanup_owner(monkeypatch,tmp_path,used,primary_fails,cleanup_fails):
     import gf_training.hpo_ppo as module
+    from gf_models.pt import FORMAT
+
     primary=RuntimeError('original optimizer/parity failure')
     cleanup=OSError('original batch cleanup failure')
     owner=object()
@@ -21,8 +23,12 @@ def test_project_preserves_primary_and_reachable_cleanup_owner(monkeypatch,tmp_p
     class Rollout:
         def require_learning(self): return rollout.require_learning()
         def __len__(self): return 1
-    source=SimpleNamespace(proof={'manifest_sha256':'a'*64},learner_label='learner',
-        selection={'used_decisions':used},write_numeric=lambda _: {'data':{'files':{}}},
+    proof = {'manifest_sha256': 'a' * 64}
+    descriptor = {
+        'format': FORMAT, 'file': 'rollout.pt', 'size': 1024, 'tensor_bytes': 16, 'sha256': 'b' * 64,
+    }
+    source=SimpleNamespace(proof=proof,learner_label='learner',
+        selection={'used_decisions':used},write_numeric=lambda _: {'data': descriptor},
         read_numeric=lambda *_:Rollout(),issue=lambda *_:handle)
     @contextmanager
     def batch(*args,**kwargs): yield source
@@ -42,10 +48,13 @@ def test_project_preserves_primary_and_reachable_cleanup_owner(monkeypatch,tmp_p
         if cleanup_fails: raise cleanup
     operations.close_batch=close
     expected=primary if primary_fails else cleanup
+    files = {'rollout.json': 'a' * 64, 'rollout.pt': 'b' * 64} if used else None
+    projected_handle = handle if used else None
     with (pytest.raises(type(expected)) as raised,
             operations.project(None,tmp_path/'numeric',None,'learner',0,time.monotonic()+30,
                 expected_manifest_sha256='a'*64) as projected):
-        assert projected[0]==used
+        assert projected == (used, proof, files, projected_handle)
+        assert operations.projection is projected_handle
         if primary_fails: raise primary
     assert raised.value is expected
     assert operations.projection is None and closed==[owner]

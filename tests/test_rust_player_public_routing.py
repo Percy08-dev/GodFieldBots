@@ -79,4 +79,6 @@ def test_legacy_public_train_keeps_existing_handler(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(rust_player_entry, 'exec_ordinary', forbidden)
     assert gf_cli.main(['train', '--config', str(NORMAL_BASE), '--run-dir', str(tmp_path / 'legacy')]) == 0
     assert calls == [(tmp_path / 'legacy', {'mode': 'fresh', 'pause_after_update': None})]
-    assert json.loads(capsys.readouterr().out) == {'status': 'paused', 'updates': 0}
+    assert json.loads(capsys.readouterr().out) == {
+        'status': 'paused', 'updates': 0, 'pt_hash_verification': 'omitted',
+    }

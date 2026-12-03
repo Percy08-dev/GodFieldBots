@@ -402,7 +402,10 @@ def test_cli_explicitly_serializes_packed_result_scope_and_final_metrics(tmp_pat
     monkeypatch.setattr(gf_cli, "run_experiment", run)
     assert gf_cli.main(["collect", "--config", str(packed_config(tmp_path))]) == (0 if published else 1)
     output = json.loads(capsys.readouterr().out)
-    assert set(output) == {"directory", "report", "locator", "envelope_sha256", "storage_metrics"}
+    assert set(output) == {
+        "directory", "report", "locator", "envelope_sha256", "storage_metrics", "pt_hash_verification",
+    }
+    assert output["pt_hash_verification"] == "omitted"
     assert output["report"] == result.report
     assert output["locator"]["path"] == str(result.locator.path)
     assert output["envelope_sha256"] == result.envelope_sha256
