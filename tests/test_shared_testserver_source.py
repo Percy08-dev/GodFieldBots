@@ -41,6 +41,7 @@ def _sealed_claim():
     runtime = {"executed": {"pid": 18, "start_time": 1234}}
     slots = [{"slot_id": name, "state": "created", "game_id": game} for name, game in zip(names, games, strict=True)]
     return {
+        "schema_version": 13,
         "config": {"server": {"simulator_revision": SHARED_TESTSERVER_REVISION, "shared_max_active_games": 1}},
         "schedule": [{"seed": seed, "episodes": [{"episode_id": n} for n in names]}],
         "groups": [{"runtime_evidence": runtime, "shared_slots": slots,

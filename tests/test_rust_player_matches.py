@@ -162,6 +162,7 @@ def pump_fixture(tmp_path, monkeypatch, *, failure=None, concurrency=2, http_dia
     class Writer:
         def __init__(self):
             self.contexts = []
+            self.evaluation = False
             self._rollout = object() if native_rollout else None
             self._actor_owned_journal = prejoin
         def _finish_rollout_registration(self):
