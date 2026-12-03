@@ -626,6 +626,8 @@ Native HPO6の新規runでは、同じGameplay V3契約の
 再開時は親runが記録した元のプリセットと実行版を使用してください。
 [設計と互換性](design/single-shared-testserver.md)
 
+### Model5 v7 の新規 HPO
+
 Model5 W8・グループ探索 v7 の新規キャンペーンには、収束診断の版4を使います。
 版4は `operating.checkpoint_evaluation.runtime = "rust-player-batched-v1"` を指定し、チェックポイントと最終 D に
 Rust の対戦ランタイムと共有 CUDA バッチ推論を使います。同じ100シードで席を交換し、各評価点で200試合を
@@ -658,6 +660,8 @@ Fresh 経路が選ばれます。版2の環境と起動コマンドはプリセ�
 そこで示す `env -u` は、既に設定した `GF_BOTS_PERFORMANCE_*` をその実行だけ解除するときに使います。
 端末の `--progress plain` と性能診断の設定は独立しています。
 [v2 プリセット](../configs/hpo/model5-w8-grouped-v7.toml) · [Fresh 評価の設計](adr/0105-grouped-v7-checkpoint-evaluation.md)
+
+### キャンペーンの基本コマンド
 
 環境の追加依存を整えた後、同じ環境の`gf-bots`を使います。
 `python -m gf_cli hpo`も同じ入口です。

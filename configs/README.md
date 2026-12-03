@@ -17,10 +17,11 @@
 ## 後継版を追加する
 
 Native 評価に対応するモデルの新規 HPO プリセットでは、Rust の対戦ランタイムと
-共有 CUDA バッチ推論を標準の評価経路にする。新しいモデルの評価経路を実装するときも、
-この構成を基本にする。Model5 の収束診断では、版3の明示設定を後継版に引き継ぐ。
+共有 CUDA バッチ推論を標準の評価経路にする。Eval8 を保存する場合は、対応する Native wheel と
+`operating.checkpoint_evaluation.audit_workers` を指定し、保存後監査にも Rust を使う。
+Model5 の収束診断では、版4の明示設定を後継版に引き継ぐ。
 Python の Fresh 評価は、公開済みの旧版の実行と比較に使う。
-[実機での評価時間とメモリの比較](../docs/verification/model5-v7-native-batched-evaluation.md)
+[評価ランタイムの実測](../docs/verification/model5-v7-native-batched-evaluation.md) · [保存後監査の実測](../docs/adr/0112-rust-eval8-saved-audit.md)
 
 1. 直前版をもとに、種別に合った既存ディレクトリへ別名で TOML を追加する。公開済みの入口と参照先は元のパスと内容を保つ。
 2. 変更が必要な参照設定も新しいパスへ追加し、後継版から参照する。相対パスはその設定ファイルの位置から解決される。

@@ -209,6 +209,10 @@ model4のMLP・GRU・TransformerとPPO recipeを共同で調整する明示的�
 `hpo validate`、`run --mode fresh|resume`、`inspect`、`compare`の設定と保存・回復条件は
 [利用手順](docs/hpo.md)、実装の受入状況は[検証記録](docs/verification/ppo-hpo.md)を参照してください。
 
+Model5 W8・グループ探索 v7 の新規 HPO は、Rust の対戦・保存後監査と共有 CUDA バッチ推論を備えた
+[収束診断の版4](configs/hpo/model5-w8-grouped-v7-native-audit.toml)で起動します。
+[起動とブラウザ監視](docs/hpo.md#model5-v7-の新規-hpo)
+
 ## 固定データでのLightGBM比較
 
 事前指定したPPO seed 17／29／43を順番に正常終了させてから、最終方策のvalidationを収集します。
