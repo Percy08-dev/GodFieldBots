@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field
 from functools import cached_property
 from typing import Any
+from warnings import deprecated
 
 from gf_common.action_contract import PENDING_COVERAGE, ActionContract
 from gf_common.card_instance import (
@@ -1368,6 +1369,7 @@ class PublicCandidateGeneratorV3:
                            search_rng, numeric_costs, self.clock, game=True)
 
 
+@deprecated("Legacy Python candidate enumeration. Use Native grouped v7 for new HPO runs.", category=None)
 def _run_search(space_factory: Callable[[], _Space | _CardInstanceSpace], frame: DecisionFrame, bank_view: EventBankView,
                 search_rng: random.Random, numeric_costs: NumericCosts, clock: Callable[[], float], *, game: bool = False) -> Any:
     count_started = clock()

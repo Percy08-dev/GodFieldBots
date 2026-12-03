@@ -1,6 +1,6 @@
 //! Bounded public candidate search with explicit clocks and CPython streams.
 use super::{
-    Config, GROUPED_GENERATOR_V7, Input, InputBinding, Result, ensure, error, hash, is_grouped_generator,
+    Config, GROUPED_GENERATOR_V7, Input, InputBinding, Result, ensure, error, hash,
     history::{DeferredFrame, FramePosition, SealedFrame},
     rng::PythonRng,
     rules::{self, Analysis, Family},
@@ -8,6 +8,7 @@ use super::{
 use crate::{
     budget::{Budget, Control},
     python_formatter::PythonFormatter,
+    structured_journal::card_instance::GROUPED_GENERATOR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1895,6 +1896,10 @@ pub(super) fn generate_deferred(
     })
 }
 
+#[allow(
+    deprecated,
+    reason = "dispatch the existing released generator recipes"
+)]
 fn generate_columns(
     input: &Input,
     config: &Config,
@@ -1902,9 +1907,21 @@ fn generate_columns(
     rng: &mut PythonRng,
     clock: &mut Clock,
 ) -> Result<(SearchColumns, SearchEvidence)> {
-    if is_grouped_generator(&config.generator) {
-        return grouped::generate(input, config, costs, rng, clock);
+    match config.generator.as_str() {
+        GROUPED_GENERATOR_V7 => grouped::generate_v7(input, config, costs, rng, clock),
+        GROUPED_GENERATOR => grouped::generate_v6(input, config, costs, rng, clock),
+        _ => generate_legacy_columns(input, config, costs, rng, clock),
     }
+}
+
+#[deprecated(note = "Legacy v5 enumeration. Use Native grouped v7 for new HPO runs.")]
+fn generate_legacy_columns(
+    input: &Input,
+    config: &Config,
+    costs: &Costs,
+    rng: &mut PythonRng,
+    clock: &mut Clock,
+) -> Result<(SearchColumns, SearchEvidence)> {
     let count_started = clock.now()?;
     let space = Space::new(input, config)?;
     costs.estimate(0, 0, config.max_sequence_length, 0, 0, 0)?;

@@ -686,7 +686,28 @@ fn precount_grouped(
     ))
 }
 
-pub(super) fn generate(
+pub(super) fn generate_v7(
+    input: &Input,
+    config: &Config,
+    costs: &Costs,
+    rng: &mut PythonRng,
+    clock: &mut Clock,
+) -> Result<(SearchColumns, SearchEvidence)> {
+    generate(input, config, costs, rng, clock)
+}
+
+#[deprecated(note = "Legacy grouped v6 enumeration. Use Native grouped v7 for new HPO runs.")]
+pub(super) fn generate_v6(
+    input: &Input,
+    config: &Config,
+    costs: &Costs,
+    rng: &mut PythonRng,
+    clock: &mut Clock,
+) -> Result<(SearchColumns, SearchEvidence)> {
+    generate(input, config, costs, rng, clock)
+}
+
+fn generate(
     input: &Input,
     config: &Config,
     costs: &Costs,
