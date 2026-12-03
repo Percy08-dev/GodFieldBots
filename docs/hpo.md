@@ -395,11 +395,11 @@ device全体ピークは別に扱います。進捗保存・表示の失敗は�
 
 ### 定期評価付き Native HPO6 キャンペーンの進捗
 
-`hpo watch` の `--path` にはプリセットの `storage.campaign_dir` を指定します。Model5 W8・グループ探索 v7 の例です。
+`hpo watch` の `--path` にはプリセットの `storage.campaign_dir` を指定します。Model5 W8・グループ探索 v7 の版3の例です。
 
 ```sh
-configs/uv/model5-v7/.venv/bin/gf-bots hpo watch \
-  --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7/parents/campaign
+configs/uv/model5-v7-native-eval/.venv/bin/gf-bots hpo watch \
+  --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7-native-eval/parents/campaign
 ```
 
 学習中は更新数と対象バッチの終了試合数、評価中は対象の更新番号と保存済み試合数を確認できます。
@@ -409,7 +409,7 @@ configs/uv/model5-v7/.venv/bin/gf-bots hpo watch \
 [設計と検証](adr/0109-native-hpo-campaign-progress.md)
 
 監視側に TensorBoard があると、対話端末の同じコマンドでブラウザ用 URL が表示されます。
-公開済みの v2 専用環境を使う場合も、TensorBoard を入れた別の監視環境から同じ保存先を指定できます。
+公開済みの v2 の保存済み run は、TensorBoard を入れた別の監視環境から v2 の保存先を指定できます。
 
 ```sh
 uv sync --locked --inexact --extra tensorboard
@@ -626,33 +626,13 @@ Native HPO6の新規runでは、同じGameplay V3契約の
 再開時は親runが記録した元のプリセットと実行版を使用してください。
 [設計と互換性](design/single-shared-testserver.md)
 
-[Model5 W8・グループ探索 v7 のプリセット](../configs/hpo/model5-w8-grouped-v7.toml) は、
-`gf-bots hpo run` で更新0・1・10・50・100・200・350・500・750・1,000を定期評価します。
-各点で同じ100シードを使い、設定した割合で相手を割り当て、席を交換して200試合を行います。
-
-性能診断用の変数を設定していないシェルでは、リポジトリ直下から次のコマンドで起動できます。
-
-```sh
-uv sync --locked --project configs/uv/model5-v7
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-  configs/uv/model5-v7/.venv/bin/gf-bots hpo run \
-  --config configs/hpo/model5-w8-grouped-v7.toml \
-  --mode fresh --progress plain
-```
-
-プリセット冒頭の4つの `env -u` は、以前の計測で `export` した `GF_BOTS_PERFORMANCE_*` の値を
-その実行だけ解除するときに使います。4つとも未設定なら省略できます。
-`--progress plain` による進捗の端末表示は、この性能診断の設定とは独立しています。
-[設計](adr/0105-grouped-v7-checkpoint-evaluation.md)
-
-Model5 W8・グループ探索 v7 の新規キャンペーンには、対応する Native wheel と
-`operating.checkpoint_evaluation.runtime = "rust-player-batched-v1"` を組み合わせる評価経路があります。
-チェックポイントと最終 D に適用され、`game_concurrency` は席交換ペアの同時実行数です。
-各ペアは一度に1試合を実行し、複数の試合から届いた Model5 の判断を1個の CUDA 推論サービスで処理します。
-設定を省略した場合は Fresh 評価を使います。評価点と学習 run の記録は従来どおり `hpo watch` で読めます。
-
-収束診断の版3は評価16組を指定します。TensorBoard 付きの環境と起動コマンドは以下のとおりです。
+Model5 W8・グループ探索 v7 の新規キャンペーンには、収束診断の版3を使います。
+版3は `operating.checkpoint_evaluation.runtime = "rust-player-batched-v1"` を指定し、チェックポイントと最終 D に
+Rust の対戦ランタイムと共有 CUDA バッチ推論を使います。同じ100シードで席を交換し、各評価点で200試合を
+最大16組ずつ実行します。定期評価は更新0・1・10・50・100・200・350・500・750・1,000で行います。
 [v3 プリセット](../configs/hpo/model5-w8-grouped-v7-native-eval.toml) · [実機検証](verification/model5-v7-native-batched-evaluation.md)
+
+TensorBoard 付きの環境を同期し、リポジトリ直下で起動します。
 
 ```sh
 uv sync --locked --project configs/uv/model5-v7-native-eval --extra tensorboard
@@ -668,6 +648,12 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
 configs/uv/model5-v7-native-eval/.venv/bin/gf-bots hpo watch \
   --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7-native-eval/parents/campaign
 ```
+
+Python の Fresh 評価は旧版の実行と比較に使います。評価の `runtime` を省略したときは、従来の
+Fresh 経路が選ばれます。版2の環境と起動コマンドはプリセット冒頭を参照してください。
+そこで示す `env -u` は、既に設定した `GF_BOTS_PERFORMANCE_*` をその実行だけ解除するときに使います。
+端末の `--progress plain` と性能診断の設定は独立しています。
+[v2 プリセット](../configs/hpo/model5-w8-grouped-v7.toml) · [Fresh 評価の設計](adr/0105-grouped-v7-checkpoint-evaluation.md)
 
 環境の追加依存を整えた後、同じ環境の`gf-bots`を使います。
 `python -m gf_cli hpo`も同じ入口です。
