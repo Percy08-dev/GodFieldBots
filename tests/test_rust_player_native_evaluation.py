@@ -201,7 +201,13 @@ def test_conditions_identify_native_route_and_original_wheel_without_altering_fr
     monkeypatch.setattr(arrays, "sha256", lambda *args: "b" * 64)
     monkeypatch.setattr(ppo_run, "source_identity", lambda *args: {})
     identity = {"extension_sha256": "c" * 64, "build": {"abi": "cp314-gil"}}
-    monkeypatch.setattr(native, "native_evaluation_identity", lambda: identity, raising=False)
+    checked_audit: list[bool] = []
+
+    def binary_identity(*, require_saved_audit: bool = False):
+        checked_audit.append(require_saved_audit)
+        return identity
+
+    monkeypatch.setattr(native, "native_evaluation_identity", binary_identity)
     raw = _campaign_file("model5-w8-grouped-v7")
     fresh = hpo._conditions(campaign_config(raw, origin=tmp_path))
     assert fresh["evaluation_runtime"] is None
@@ -218,6 +224,9 @@ def test_conditions_identify_native_route_and_original_wheel_without_altering_fr
         (), {})
     _parent_conditions(inspected, {"conditions": selected})
     assert selected["evaluation_native_identity"] == identity and "native_identity" not in selected
+    raw["operating"]["checkpoint_evaluation"]["audit_workers"] = 8
+    assert hpo._conditions(campaign_config(raw, origin=tmp_path)) == selected
+    assert checked_audit == [False, True]
 
 
 def test_native_child_retirement_attempts_later_independent_owners(tmp_path: Path) -> None:
@@ -255,3 +264,28 @@ def test_native_evaluation_preflight_refuses_wheel_without_pair_scheduler(
     monkeypatch.setattr(native_backend, "load_native", lambda: SimpleNamespace(PlayerRuntime=object))
     with pytest.raises(ContractError, match="lacks the evaluation pair scheduler"):
         native_evaluation_identity()
+
+
+
+@pytest.mark.parametrize(('marker', 'callable_audit'), [
+    (None, True), ('eval8-pair-audit-v1', False), ('old-audit', True), ('eval8-pair-audit-v1', True),
+])
+def test_selected_native_evaluation_requires_the_saved_audit_abi(
+    monkeypatch: pytest.MonkeyPatch, marker: str | None, callable_audit: bool,
+) -> None:
+    from gf_cli.rust_player_native_evaluation import native_evaluation_identity
+    from gf_training import native_backend
+
+    native = SimpleNamespace(
+        PlayerRuntime=SimpleNamespace(_start_evaluation_pairs=lambda: None),
+        build_info=lambda: [('card_instance_eval8_audit', marker)],
+        audit_eval8_pairs=(lambda: b'[]') if callable_audit else None,
+    )
+    monkeypatch.setattr(native_backend, 'load_native', lambda: native)
+    monkeypatch.setattr(native_backend, 'binary_identity', lambda module: {'same_binary': module is native})
+    assert native_evaluation_identity() == {'same_binary': True}
+    if marker == 'eval8-pair-audit-v1' and callable_audit:
+        assert native_evaluation_identity(require_saved_audit=True) == {'same_binary': True}
+    else:
+        with pytest.raises(ContractError, match='Eval8 pair audit capability'):
+            native_evaluation_identity(require_saved_audit=True)

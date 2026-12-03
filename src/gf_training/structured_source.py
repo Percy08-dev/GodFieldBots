@@ -503,7 +503,8 @@ def _component_source_snapshot(directory: Path, *, actions: ActionConfigV2, sett
 def _inspect_component_collection(owner: _SourceOwner, actions: Any,
                                   expected_split: str | None, *, _game: bool = False,
                                   _game_role: Any = None, _game_pending: Any = None,
-                                  _summary_only: bool = False) -> ComponentCollection:
+                                  _summary_only: bool = False,
+                                  _native_audit_workers: int | None = None) -> ComponentCollection:
     from gf_training.group_pack_game_source import PackedSourceOwner
     packed = type(owner) is PackedSourceOwner
     if packed and not _game:
@@ -527,21 +528,34 @@ def _inspect_component_collection(owner: _SourceOwner, actions: Any,
         raise ContractError('summary verification requires independent Eval6 or Eval8 originals')
     if not _game and _game_role is not None:
         raise ContractError('corrected role cannot cross the engineering Source boundary')
-    if _game:
-        from gf_common.card_instance_collection import PPO_BATCH
-        from gf_training.card_instance_collection_source import inspect_game_manifest
-        episodes, specs = inspect_game_manifest(owner, manifest, actions, expected_split,
-            role=PPO_BATCH if _game_role is None else _game_role, _pending=_game_pending)
+    if _native_audit_workers is not None:
+        from gf_training.card_instance_collection_source import inspect_native_eval8_manifest
+
+        if not _game or _game_pending is not None or _summary_only:
+            raise ContractError('native pair verification requires original packed Native Eval8')
+        games, accepted_count = inspect_native_eval8_manifest(owner, manifest, actions, expected_split,
+            role=_game_role, workers=_native_audit_workers)
+        outputs: list[ComponentEpisode] = []
+        closure_counts: Json = {'natural': games}
+        missing_replays: list[str] = []
+        owner.finalize()
     else:
-        episodes, specs = _manifest(manifest, actions, expected_split)
-    outputs, accepted_count, closure_counts, missing_replays = _inspect_collection_content(
-        owner, actions, manifest, episodes, specs, _game=_game, packed=packed, _summary_only=_summary_only)
+        if _game:
+            from gf_common.card_instance_collection import PPO_BATCH
+            from gf_training.card_instance_collection_source import inspect_game_manifest
+            episodes, specs = inspect_game_manifest(owner, manifest, actions, expected_split,
+                role=PPO_BATCH if _game_role is None else _game_role, _pending=_game_pending)
+        else:
+            episodes, specs = _manifest(manifest, actions, expected_split)
+        games = len(specs)
+        outputs, accepted_count, closure_counts, missing_replays = _inspect_collection_content(
+            owner, actions, manifest, episodes, specs, _game=_game, packed=packed, _summary_only=_summary_only)
     from gf_common.card_instance_rules import card_instance_rules
     from gf_models.structured_binding import input_binding_game_v3
     proof = {'schema_version': 1, 'kind': 'card-instance-original-source-proof' if _game else 'structured-component-source-proof',
              **(input_binding_game_v3(actions.action_contract, card_instance_rules()) if _game else input_binding(actions.action_contract, 'component', False)), 'qualified': False,
              'parent_qualification': 'not_performed', 'manifest_sha256': owner.files[manifest_name]['sha256'],
-             'source_set_sha256': digest(owner.files), 'files': owner.files, 'games': len(specs),
+             'source_set_sha256': digest(owner.files), 'files': owner.files, 'games': games,
              'accepted_decisions': accepted_count, 'closure_counts': closure_counts, 'missing_replays': missing_replays}
     if packed:
         from gf_common.group_pack_game import PROOF_KIND

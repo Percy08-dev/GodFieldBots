@@ -8,7 +8,7 @@ use crate::{
     validation,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 // Pure corrected DTOs only. No public Python ABI or Source authority.
 #[path = "card_instance_dto.rs"]
@@ -1324,11 +1324,34 @@ impl<'a> OriginalHeader<'a> {
 enum Destination<'a, 'm> {
     Diagnostic,
     CorrectedDiagnostic,
+    Eval8Audit,
     Original {
         declaration: &'a OriginalHeader<'m>,
         stage: Option<(&'a mut crate::structured_staging::Stage, usize)>,
         tree_window: Option<usize>,
     },
+}
+
+pub(crate) trait JournalInputs {
+    fn root(&self) -> &Path;
+    fn bytes(&mut self, path: &Path, limit: usize) -> Result<crate::budget::BudgetVec<u8>>;
+    fn parse_json(&self, bytes: &[u8]) -> Result<json::Document>;
+    fn recheck(&self) -> Result<()>;
+}
+
+impl JournalInputs for crate::structured_session::Sources {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+    fn bytes(&mut self, path: &Path, limit: usize) -> Result<crate::budget::BudgetVec<u8>> {
+        Self::bytes(self, path, limit)
+    }
+    fn parse_json(&self, bytes: &[u8]) -> Result<json::Document> {
+        Self::parse_json(self, bytes)
+    }
+    fn recheck(&self) -> Result<()> {
+        Self::recheck(self)
+    }
 }
 
 fn header(
@@ -1787,8 +1810,25 @@ impl Journal {
         )?;
         Ok(Self { sources, data })
     }
+    pub(crate) fn parse_eval8(
+        sources: &mut impl JournalInputs,
+        journal_file: &str,
+        budget: Arc<Budget>,
+        control: Control,
+        max_json: usize,
+        max_record: usize,
+    ) -> Result<ParsedJournal> {
+        let parsed = Self::parse_destination(
+            sources, journal_file, budget, control, max_json, max_record, Destination::Eval8Audit,
+        )?;
+        if parsed.accepted.len() != parsed.decisions.len() {
+            return fail("natural Eval8 Journal contains an unaccepted decision");
+        }
+        Ok(parsed)
+    }
+
     fn parse_destination(
-        sources: &mut crate::structured_session::Sources,
+        sources: &mut impl JournalInputs,
         journal_file: &str,
         budget: Arc<Budget>,
         control: Control,
@@ -1800,13 +1840,13 @@ impl Journal {
             &destination,
             Destination::Diagnostic | Destination::CorrectedDiagnostic
         );
-        let corrected = matches!(&destination, Destination::CorrectedDiagnostic)
+        let corrected = matches!(&destination, Destination::CorrectedDiagnostic | Destination::Eval8Audit)
             || matches!(&destination,Destination::Original{declaration,..} if declaration.corrected);
         crate::structured_controls::basename(journal_file)?;
         if max_record == 0 || max_record > max_json {
             return fail("journal5 record bound invalid");
         }
-        let bytes = sources.bytes(&sources.root.join(journal_file), max_json)?;
+        let bytes = sources.bytes(&sources.root().join(journal_file), max_json)?;
         let mut documents = crate::budget::BudgetVec::new(&budget);
         for line in bytes.split_inclusive(|&v| v == b'\n') {
             control.check()?;
@@ -1830,7 +1870,7 @@ impl Journal {
                 &budget,
                 &control,
                 match &destination {
-                    Destination::Diagnostic | Destination::CorrectedDiagnostic => None,
+                    Destination::Diagnostic | Destination::CorrectedDiagnostic | Destination::Eval8Audit => None,
                     Destination::Original { declaration, .. } => Some(declaration),
                 },
             )?;
@@ -2054,7 +2094,7 @@ impl Journal {
                         return fail("foreign actor/decision sidecar");
                     }
                     let raw =
-                        sources.bytes(&sources.root.join(&expected_file), 64 * 1024 * 1024)?;
+                        sources.bytes(&sources.root().join(&expected_file), 64 * 1024 * 1024)?;
                     let table = columns_context(
                         &raw,
                         descriptor,
@@ -2246,7 +2286,7 @@ impl Journal {
                                 let original = &documents[d.document].root;
                                 let descriptor = original.require("table")?;
                                 let payload = sources.bytes(
-                                    &sources.root.join(descriptor.require("file")?.string()?),
+                                    &sources.root().join(descriptor.require("file")?.string()?),
                                     64 * 1024 * 1024,
                                 )?;
                                 stage.final_decision(

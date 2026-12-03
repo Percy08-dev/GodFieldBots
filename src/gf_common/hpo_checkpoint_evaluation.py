@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 _DEFAULT_UPDATES = (0, 100, 250, 500, 1000, 2000, 3000, 5000, 7500, 10000)
 _OPTIONAL_FIELDS = {"updates", "retain_updates", "final_test_game_seeds"}
-_HPO6_OPTIONAL_FIELDS = {"game_concurrency", "opponent", "runtime"}
+_HPO6_OPTIONAL_FIELDS = {"game_concurrency", "opponent", "runtime", "audit_workers"}
 NATIVE_BATCHED_EVALUATION: Literal["rust-player-batched-v1"] = "rust-player-batched-v1"
 _PANEL_DIGEST = "evaluation_game_seeds_sha256"
 _EVALUATION_REFRESH = RefreshOptions(version="1", attack_threshold=12)
@@ -77,6 +77,17 @@ class BoundedWeightedHPOCheckpointEvaluationConfig(
 class NativeHPOCheckpointEvaluationConfig(BoundedHPOCheckpointEvaluationConfig):
     opponent: EvaluationOpponent
     runtime: Literal["rust-player-batched-v1"] = field(default=NATIVE_BATCHED_EVALUATION, init=False)
+
+
+@dataclass(frozen=True)
+class NativeAuditedHPOCheckpointEvaluationConfig(NativeHPOCheckpointEvaluationConfig):
+    audit_workers: int
+
+
+def checkpoint_evaluation_audit_workers(config: HPOCheckpointEvaluationConfig | None) -> int | None:
+    if isinstance(config, NativeAuditedHPOCheckpointEvaluationConfig):
+        return config.audit_workers
+    return None
 
 
 def checkpoint_native_evaluation(config: HPOCheckpointEvaluationConfig | None) -> bool:
@@ -203,10 +214,19 @@ def checkpoint_evaluation_config(value: Any, *, schema_version: int, max_updates
     holdout = game_seeds(value.get("final_test_game_seeds", ()), allow_empty=True)
     if not set(holdout).isdisjoint(evaluation_game_seeds):
         raise ContractError("checkpoint_evaluation final-test seeds must be disjoint from evaluation_game_seeds")
+    if "audit_workers" in value and value.get("runtime") != NATIVE_BATCHED_EVALUATION:
+        raise ContractError("checkpoint_evaluation.audit_workers requires explicit native batched HPO6 runtime")
     if "runtime" in value:
         if value["runtime"] != NATIVE_BATCHED_EVALUATION or training_concurrency is None:
             raise ContractError("checkpoint_evaluation.runtime requires the native batched HPO6 recipe")
         width = integer(value.get("game_concurrency", training_concurrency), 1, training_concurrency)
+        if "audit_workers" in value:
+            try:
+                workers = integer(value["audit_workers"], 1)
+            except ContractError as error:
+                raise ContractError("checkpoint_evaluation.audit_workers requires a positive integer") from error
+            return NativeAuditedHPOCheckpointEvaluationConfig(float(wall), updates, retained, holdout,
+                width, opponent, workers)
         return NativeHPOCheckpointEvaluationConfig(float(wall), updates, retained, holdout, width, opponent)
     if "game_concurrency" in value:
         if training_concurrency is None:

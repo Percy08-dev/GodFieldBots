@@ -250,7 +250,22 @@ def _evaluation_report_health(manifest: Json, report: Json, games: int) -> None:
 def inspect_game_manifest(owner: _SourceOwner, manifest: Json, actions: ActionConfigV3,
                    expected_split: str | None, *, role: GameCollectionRole = PPO_BATCH,
                    _pending: object = None) -> tuple[Json, list[tuple[Json, Json]]]:
-    return _inspect_game_manifest(owner, manifest, actions, expected_split, role=role, _pending=_pending)
+    episodes, specs, _ = _inspect_game_manifest(owner, manifest, actions, expected_split, role=role, _pending=_pending)
+    return episodes, specs
+
+
+def inspect_native_eval8_manifest(owner: _SourceOwner, manifest: Json, actions: ActionConfigV3,
+                                  expected_split: str | None, *, role: object, workers: int) -> tuple[int, int]:
+    """Return only verified game and decision counts for the selected saved Eval8."""
+    from gf_training.group_pack_game_source import PackedSourceOwner
+
+    if (type(owner) is not PackedSourceOwner or type(role) is not HpoEvaluationRole
+            or expected_split != 'validation' or manifest.get('schema_version') != 8):
+        raise ContractError('native pair verification requires original packed Native Eval8')
+    _, specs, accepted = _inspect_game_manifest(owner, manifest, actions, expected_split, role=role,
+        _native_audit_workers=workers)
+    assert accepted is not None
+    return len(specs), accepted
 
 
 def inspect_rust_game_manifest(owner: object, manifest: Json, actions: ActionConfigV3,
@@ -269,12 +284,14 @@ def inspect_rust_game_manifest(owner: object, manifest: Json, actions: ActionCon
     validate_record_shape(manifest, 'collection', hpo=type(role) is HpoCollectionRole)
     if type(manifest['actor_protocol_version']) is not int or manifest['actor_protocol_version'] != 11:
         raise ContractError('actual Rust actor11 collection context required')
-    return _inspect_game_manifest(owner, manifest, actions, expected_split, role=role, _rust=True)
+    episodes, specs, _ = _inspect_game_manifest(owner, manifest, actions, expected_split, role=role, _rust=True)
+    return episodes, specs
 
 
 def _inspect_game_manifest(owner: Any, manifest: Json, actions: ActionConfigV3,
                    expected_split: str | None, *, role: GameCollectionRole = PPO_BATCH,
-                   _pending: object = None, _rust: bool = False) -> tuple[Json, list[tuple[Json, Json]]]:
+                   _pending: object = None, _rust: bool = False,
+                   _native_audit_workers: int | None = None) -> tuple[Json, list[tuple[Json, Json]], int | None]:
     role = checked_role(role)
     evaluation = type(role) is HpoEvaluationRole
     hpo = type(role) in (HpoCollectionRole, HpoEvaluationRole)
@@ -421,7 +438,8 @@ def _inspect_game_manifest(owner: Any, manifest: Json, actions: ActionConfigV3,
     if _rust or type(owner) is PackedSourceOwner:
         if config.get('storage', {}).get('format') != 'sqlite-group-pack-v1':
             raise ContractError('packed original requires explicit original storage Config')
-        owner.validate_index(manifest)
+        if _native_audit_workers is None:
+            owner.validate_index(manifest)
     elif 'storage' in config:
         raise ContractError('directory original cannot reinterpret packed Config')
     actual = owner.inventory('**/*')
@@ -433,5 +451,7 @@ def _inspect_game_manifest(owner: Any, manifest: Json, actions: ActionConfigV3,
             raise ContractError('original HPO evaluation report hash differs')
         report = _json(raw_report)
         _evaluation_report_health(manifest, report, role.games)
-    return {row['episode_id']: row for row in episodes}, specs
+    accepted = (None if _native_audit_workers is None
+                else owner.audit_eval8_pairs(manifest, workers=_native_audit_workers))
+    return {row['episode_id']: row for row in episodes}, specs, accepted
 

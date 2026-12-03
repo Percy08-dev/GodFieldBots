@@ -5,6 +5,7 @@ import hashlib
 import importlib
 import sys
 import sysconfig
+from collections.abc import Callable
 from dataclasses import asdict
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
@@ -211,6 +212,16 @@ def load_native() -> ModuleType:
             or information.get('json_memory_policy') != 'json-document-32x-plus64kib-v1'):
         raise ContractError('incompatible native JSON parser/resource contract')
     return native
+
+
+def require_native_eval8_audit(native: ModuleType | None = None) -> Callable[..., bytes]:
+    """Require the declared saved Eval8 audit protocol and its actual callable."""
+    module = load_native() if native is None else native
+    audit = getattr(module, 'audit_eval8_pairs', None)
+    build_info = dict(getattr(module, 'build_info', lambda: ())())
+    if not callable(audit) or build_info.get('card_instance_eval8_audit') != 'eval8-pair-audit-v1':
+        raise ContractError('native Eval8 pair audit capability unavailable')
+    return audit
 
 
 def binary_identity(native: ModuleType | None = None) -> Json:

@@ -2,16 +2,24 @@
 from __future__ import annotations
 
 import fnmatch
+import sys
+import traceback
 from pathlib import Path
 from typing import Any
 
+from gf_common.artifacts import json_bound
 from gf_common.domain import ContractError, Json, canonical, closed, digest, integer
-from gf_common.group_pack import MAX_JSON, parse_json, safe_name
+from gf_common.group_pack import MAX_JSON, MIB, canonical_json, parse_json, safe_name
 from gf_common.group_pack_game import checked_storage_binding, same_storage_custody
 from gf_training.group_pack_pool import OriginalArtifactReader, PackedArtifactPool
-from gf_training.group_pack_resources import close_resources, retain_cleanup
+from gf_training.group_pack_resources import StorageReservation, close_resources, retain_cleanup
 from gf_training.group_pack_source import OriginalFile, PackedSource, _no_symlink_path, _stat_key
-from gf_training.structured_source import _SourceOwner
+from gf_training.structured_source import _json, _SourceOwner
+
+_AUDIT_REF_BYTES = sys.getsizeof((None,)) - sys.getsizeof(())
+_AUDIT_PAIR_MEMBERS = frozenset({
+    'native-terminal.json', 'player-1.jsonl', 'player-2.jsonl', 'replay-player-1.json', 'replay-player-2.json',
+})
 
 
 def parent_external_roots(state: Json) -> tuple[Path, ...]:
@@ -269,17 +277,26 @@ class PackedSourceOwner(_SourceOwner):
             self.charge(512 + sum(512 + 4 * len(name) for name in names))
         return names
 
-    def validate_index(self, manifest: Json) -> None:
+    def _collection_index(self, manifest: Json) -> tuple[Json, Json, Json]:
         assert self.artifacts is not None
         index = self.artifacts._index
         groups = {row['group_id']: row for row in index['groups']}
         episodes = {row['episode_id']: row for row in index['episodes']}
-        native_eval = manifest.get("schema_version") == 8 and manifest.get("collection_role") == "hpo-evaluation"
         expected_episodes = {row['episode_id']: row for row in manifest['episodes']}
         expected_groups = {group['episodes'][0]['episode_id'] for group in manifest['schedule']}
         if set(groups) != expected_groups or set(episodes) != set(expected_episodes):
             raise ContractError('packed group/episode index differs from original complete schedule')
-        episode_groups = {}
+        episode_groups = {spec['episode_id']: group['episodes'][0]['episode_id']
+                          for group in manifest['schedule'] for spec in group['episodes']}
+        for row in index['members']:
+            prefix = row['name'].split('/')[0]
+            if prefix in episode_groups and row['group_id'] != episode_groups[prefix]:
+                raise ContractError('packed own episode member belongs to a different group')
+        return groups, episodes, expected_episodes
+
+    def validate_index(self, manifest: Json) -> None:
+        groups, episodes, expected_episodes = self._collection_index(manifest)
+        native_eval = manifest.get("schema_version") == 8 and manifest.get("collection_role") == "hpo-evaluation"
         for schedule, health in zip(manifest['schedule'], manifest['groups'], strict=True):
             group_id = schedule['episodes'][0]['episode_id']
             expected_group = ({"seed": schedule["seed"], "episode_ids": [
@@ -308,11 +325,170 @@ class PackedSourceOwner(_SourceOwner):
                 if (row['group_id'] != group_id or row['game_id'] != original['game_id']
                         or canonical(row['record']) != canonical(expected_record)):
                     raise ContractError('packed episode index differs from original result')
-                episode_groups[name] = group_id
-        for row in index['members']:
-            prefix = row['name'].split('/')[0]
-            if prefix in episode_groups and row['group_id'] != episode_groups[prefix]:
-                raise ContractError('packed own episode member belongs to a different group')
+
+    @staticmethod
+    def _audit_json(value: Json, staged: StorageReservation) -> bytes:
+        # Use the Source's existing JSON graph allowance through serialization;
+        # only the resulting byte object remains when the encoder returns.
+        encoded_bound = json_bound(value)
+        previous = staged.size
+        staged.resize(previous + 32 * encoded_bound + sys.getsizeof(b''))
+        raw = canonical_json(value, limit=encoded_bound)
+        staged.resize(previous + sys.getsizeof(raw))
+        return raw
+
+    def _audit_pair_snapshot(
+        self, group_id: str, ids: tuple[str, ...], staged: StorageReservation,
+    ) -> tuple[tuple[str, bytes], ...]:
+        assert self.artifacts is not None
+        source = self.artifacts
+        with self.borrow_group(group_id) as loan:
+            names = loan.names()
+            count = len(names) + len(ids)
+            # The staged list and final tuple coexist during the transfer.
+            staged.resize(staged.size + sys.getsizeof([]) + sys.getsizeof(())
+                          + count * (sys.getsizeof((None, None)) + 3 * _AUDIT_REF_BYTES))
+            members: list[tuple[str, bytes]] = []
+            for name in names:
+                episode, _, leaf = name.partition('/')
+                if not (leaf.endswith('.columns') or (episode in ids and leaf in _AUDIT_PAIR_MEMBERS)):
+                    continue
+                raw = loan.read(name)
+                if len(raw) > self.settings.max_source_file_mib * MIB:
+                    raise ContractError('bounded original Eval8 Pack member required')
+                # Copy before the actual loan ends. Its cache and the detached
+                # input own different allocations during this handoff.
+                staged.resize(staged.size + sys.getsizeof(raw))
+                members.append((name, memoryview(raw).tobytes()))
+            for episode_id in ids:
+                name = f'{episode_id}/result.json'
+                self._safe(self.root / name)
+                if (name not in source._controls
+                        or source._controls[name]['bytes'] > self.settings.max_source_file_mib * MIB):
+                    raise ContractError('bounded original Eval8 result control required')
+                # PackedSource.read verifies and funds the actual control bytes.
+                members.append((name, source.read(name)))
+        return tuple(members)
+
+    def audit_eval8_pairs(self, manifest: Json, *, workers: int) -> int:
+        """Run joined Rust checks on bounded immutable snapshots of original pairs."""
+        from gf_training.native_backend import require_native_eval8_audit
+
+        integer(workers, 1)
+        if manifest.get('schema_version') != 8 or manifest.get('collection_role') != 'hpo-evaluation':
+            raise ContractError('Rust pair audit requires Native Eval8 originals')
+        audit = require_native_eval8_audit()
+        groups, index_episodes, episodes = self._collection_index(manifest)
+        if not groups:
+            raise ContractError('complete original Eval8 pairs required')
+        require_journals = {f'{name}/player-{seat}.jsonl' for name in episodes for seat in (1, 2)}
+        require_replays = {f'{name}/replay-player-{seat}.json' for name in episodes for seat in (1, 2)}
+        if (set(self.inventory('*/player-*.jsonl')) != require_journals
+                or self.inventory('*/player-*.partial.jsonl')
+                or set(self.inventory('*/result.json')) != {f'{name}/result.json' for name in episodes}
+                or set(self.inventory('*/replay-player-*.json')) != require_replays):
+            raise ContractError('incomplete original Eval8 journal/result/replay inventory')
+        column_count = len(self.inventory('*/*.columns'))
+        budget = self.pool.budget
+        width = min(workers, len(groups))
+        with budget.reserve(0) as static:
+            shared = self._audit_json({
+                'run_id': manifest['run_id'], 'actions': manifest['config']['actions'],
+                'policy_bindings': manifest['policy_bindings'], 'neural_inputs': manifest['neural_inputs'],
+            }, static)
+            try:
+                plans = zip(manifest['schedule'], manifest['groups'], manifest['runtime_evidence'], strict=True)
+                accepted = referenced_columns = 0
+                for offset in range(0, len(groups), width):
+                    count = min(width, len(groups) - offset)
+                    window_bytes = 2 * sys.getsizeof([]) + sys.getsizeof(()) + 5 * count * _AUDIT_REF_BYTES
+                    with budget.reserve(window_bytes) as staged:
+                        pairs: list[tuple[bytes, tuple[tuple[str, bytes], ...]]] = []
+                        group_ids: list[str] = []
+                        ctx = None
+                        try:
+                            for _ in range(count):
+                                group, health, runtime = next(plans)
+                                ids = tuple(spec['episode_id'] for spec in group['episodes'])
+                                staged.resize(staged.size + sys.getsizeof((None, None)))
+                                ctx = self._audit_json({
+                                    'group': group, 'group_health': health, 'runtime_evidence': runtime,
+                                    'episodes': [episodes[name] for name in ids],
+                                    'index_group': groups[ids[0]]['record'],
+                                    'index_episodes': [index_episodes[name] for name in ids],
+                                }, staged)
+                                group_ids.append(ids[0])
+                                pairs.append((ctx, self._audit_pair_snapshot(ids[0], ids, staged)))
+                                ctx = None
+                            assert self.artifacts is not None
+                            self.artifacts.evict_group()
+                            verified, referenced = self._audit_eval8_window(audit, shared, group_ids, pairs)
+                            accepted += verified
+                            referenced_columns += referenced
+                        except BaseException as error:
+                            # Rust joins before returning. Drop any staged aliases
+                            # held by already unwound frames before refunding.
+                            traceback.clear_frames(error.__traceback__)
+                            raise
+                        finally:
+                            ctx = None
+                            pairs.clear()
+                            group_ids.clear()
+                if referenced_columns != column_count:
+                    raise ContractError('missing original Eval8 candidate sidecar evidence')
+                if accepted != sum(episode['decisions'] for episode in episodes.values()):
+                    raise ContractError('native Eval8 accepted count differs from original terminal results')
+                self.check()
+                self.pool.check()
+                return accepted
+            finally:
+                del shared
+
+    def _audit_eval8_window(
+        self, audit: Any, shared: bytes, group_ids: list[str],
+        pairs: list[tuple[bytes, tuple[tuple[str, bytes], ...]]],
+    ) -> tuple[int, int]:
+        from gf_training.preparation import ResourceLimit
+
+        self.check()
+        self.pool.check()
+        budget = self.pool.budget
+        with budget._condition:
+            scratch = budget.limit - budget.used
+            if scratch <= 0:
+                raise ResourceLimit('shared Source budget cannot admit native Eval8 work')
+            grant = budget.reserve(scratch)
+        raw = facts = None
+        row: Json | None = None
+        expected: list[str] | None = None
+        try:
+            raw = audit(shared, tuple(pairs), len(pairs), scratch, self.settings.max_source_file_mib * MIB,
+                        self.settings.max_record_mib * MIB, min(self.deadline, self.pool.deadline))
+            self.check()
+            self.pool.check()
+            # All Rust workers have joined, so the actual reply replaces their
+            # scratch inside the same grant while Python checks compact facts.
+            if type(raw) is not bytes or 32 * len(raw) + sys.getsizeof(raw) > scratch:
+                raise ResourceLimit('native Eval8 reply exceeds admitted scratch')
+            facts = _json(raw)
+            if type(facts) is not list or len(facts) != len(pairs):
+                raise ContractError('incomplete native Eval8 pair facts')
+            accepted = referenced = 0
+            for group_id, (_, members), fact in zip(group_ids, pairs, facts, strict=True):
+                row = closed(fact, {'group_id', 'accepted_decisions', 'candidate_names'})
+                expected = sorted(name for name, _ in members if name.endswith('.columns'))
+                if row['group_id'] != group_id or row['candidate_names'] != expected:
+                    raise ContractError('native Eval8 pair or candidate evidence differs from staged originals')
+                # The verified physical index guarantees globally unique member names.
+                referenced += len(expected)
+                accepted += integer(row['accepted_decisions'], 0)
+            return accepted, referenced
+        except BaseException as error:
+            traceback.clear_frames(error.__traceback__)
+            raise
+        finally:
+            raw = facts = row = fact = expected = None
+            grant.close()
 
     def retire_decoded(self, *, retained_bytes: int = 0) -> None:
         """Refund retired graphs only, preserving all exported control metadata."""

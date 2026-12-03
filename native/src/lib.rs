@@ -3859,6 +3859,7 @@ fn build_info() -> Vec<(&'static str, &'static str)> {
             "card_instance_tree_raw",
             "journal6;lightgbm3;inference4;codec2",
         ),
+        ("card_instance_eval8_audit", "eval8-pair-audit-v1"),
     ]
 }
 
@@ -3889,6 +3890,7 @@ fn gf_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<player_runtime::training::PlayerPpoEpisode>()?;
     module.add_class::<player_runtime::training::PlayerPpoBatch>()?;
     module.add_function(wrap_pyfunction!(player_runtime::training::build_player_ppo_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(structured_source::eval8_audit::audit_eval8_pairs, module)?)?;
     module.add_function(wrap_pyfunction!(player_search_v5, module)?)?;
     module.add_function(wrap_pyfunction!(player_select_v5, module)?)?;
     module.add_function(wrap_pyfunction!(player_rng_v5, module)?)?;

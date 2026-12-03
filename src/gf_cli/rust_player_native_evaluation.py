@@ -23,13 +23,15 @@ _MAX_REQUEST = 16 * 1024**2
 _MAX_REPLY_LINE = 65536
 
 
-def native_evaluation_identity() -> Json:
+def native_evaluation_identity(*, require_saved_audit: bool = False) -> Json:
     """Preflight the actual compatible extension without constructing a GPU service."""
-    from gf_training.native_backend import binary_identity, load_native
+    from gf_training.native_backend import binary_identity, load_native, require_native_eval8_audit
 
     native = load_native()
     if not callable(getattr(native.PlayerRuntime, "_start_evaluation_pairs", None)):
         raise ContractError("installed Native wheel lacks the evaluation pair scheduler")
+    if require_saved_audit:
+        require_native_eval8_audit(native)
     return binary_identity(native)
 
 

@@ -121,6 +121,7 @@ def _conditions(loaded: LoadedHPOConfig) -> Json:
     from gf_common.card_instance_rules import card_instance_rules, rule_signature
     from gf_common.hpo_checkpoint_evaluation import (
         NATIVE_BATCHED_EVALUATION,
+        checkpoint_evaluation_audit_workers,
         checkpoint_evaluation_opponent,
     )
     from gf_models.arrays import sha256
@@ -156,7 +157,8 @@ def _conditions(loaded: LoadedHPOConfig) -> Json:
         if runtime == NATIVE_BATCHED_EVALUATION:
             from gf_cli.rust_player_native_evaluation import native_evaluation_identity
 
-            value['evaluation_native_identity'] = native_evaluation_identity()
+            value['evaluation_native_identity'] = native_evaluation_identity(
+                require_saved_audit=checkpoint_evaluation_audit_workers(loaded.config.checkpoint_evaluation) is not None)
         baseline = hpo_evaluation_baseline_fields(config.actions,
             checkpoint_evaluation_opponent(loaded.config.checkpoint_evaluation), checkpoint=False)
         if 'baseline_opponent' in baseline:

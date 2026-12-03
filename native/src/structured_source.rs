@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 #[path = "card_instance_source.rs"]
 mod card_instance;
+#[path = "eval8_audit.rs"]
+pub(crate) mod eval8_audit;
 #[path = "hpo_source.rs"]
 mod hpo;
 use crate::structured_controls::SourceFormat;

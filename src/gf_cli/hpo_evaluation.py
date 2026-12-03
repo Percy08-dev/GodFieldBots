@@ -41,6 +41,7 @@ from gf_common.domain import (
 )
 from gf_common.hpo_checkpoint_evaluation import (
     NATIVE_BATCHED_EVALUATION,
+    checkpoint_evaluation_audit_workers,
     checkpoint_evaluation_opponent,
     checkpoint_native_evaluation,
     scheduled_evaluation_opponent_bindings,
@@ -627,12 +628,21 @@ def verify_saved_evaluation(directory: Path, loaded: LoadedHPOConfig, linkage: J
                             deadline: float, extra_owned_bytes: int = 0,
                             _cleanup_observation: _HpoEvaluationCleanupObservation | None = None,
                             evaluation_runtime: Json | str | None = None, _pool: Any = None,
-                            _audit_owner: Any = None) -> tuple[Json, Json]:
+                            _audit_owner: Any = None, _native_audit_workers: int | None = None) -> tuple[Json, Json]:
     """Reopen actual packed members and reconcile BOTH original participant views."""
     from gf_common.group_pack_game import storage_binding
     from gf_common.preprocessing import preparation_config
     from gf_training.group_pack_game_source import PackedSourceOwner
     from gf_training.structured_source import _inspect_component_collection
+
+    audit_workers = checkpoint_evaluation_audit_workers(loaded.config.checkpoint_evaluation)
+    if _native_audit_workers is not None:
+        if audit_workers is not None:
+            raise ContractError('configured Eval8 audit_workers cannot be overridden')
+        audit_workers = integer(_native_audit_workers, 1)
+    if audit_workers is not None and (evaluation_runtime != NATIVE_BATCHED_EVALUATION
+            or campaign_evaluation_runtime(loaded) != NATIVE_BATCHED_EVALUATION):
+        raise ContractError('native pair verification requires selected Native Eval8')
 
     require_hpo_evaluation_opponent(linkage, loaded.base.config.actions,
         checkpoint_evaluation_opponent(loaded.config.checkpoint_evaluation))
@@ -684,7 +694,9 @@ def verify_saved_evaluation(directory: Path, loaded: LoadedHPOConfig, linkage: J
     try:
         collection = _inspect_component_collection(owner, loaded.base.config.actions, 'validation', _game=True,
             _game_role=hpo_evaluation_role(2 * len(linkage['game_seeds'])),
-            _summary_only=_pool is None and evaluation_runtime in (None, NATIVE_BATCHED_EVALUATION))
+            _summary_only=(audit_workers is None and _pool is None
+                           and evaluation_runtime in (None, NATIVE_BATCHED_EVALUATION)),
+            **({} if audit_workers is None else {'_native_audit_workers': audit_workers}))
         manifest = collection.manifest
         check_evaluation_execution(manifest,evaluation_runtime)
         if canonical(manifest['linkage']) != canonical(linkage):

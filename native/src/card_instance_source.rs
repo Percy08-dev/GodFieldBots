@@ -556,24 +556,6 @@ pub(super) fn role<'a>(
     c: &Control,
 ) -> Result<(Value, Option<&'a Value>)> {
     dto::header6(header, b, c)?;
-    require(
-        header.require("run_id")? == m.require("run_id")?
-            && header.require("episode_id")? == spec.require("episode_id")?
-            && header.require("game_id")? == ep.require("game_id")?
-            && header.require("viewer")?.integer(1, 2)? == viewer
-            && header.require("policy")?
-                == &spec.require("policies")?.array()?[(viewer - 1) as usize]
-            && header.require("sampling_seed")?
-                == &spec.require("sampling_seeds")?.array()?[(viewer - 1) as usize]
-            && header.require("actions")? == m.require("config")?.require("actions")?,
-        "corrected original participant/stream mismatch",
-    )?;
-    let label = field(header, "policy")?;
-    let binding = m.require("policy_bindings")?.require(label)?;
-    require(
-        header.require("model_id")? == binding.require("model_id")?,
-        "corrected original model role mismatch",
-    )?;
     let group = m
         .require("schedule")?
         .array()?
@@ -587,39 +569,17 @@ pub(super) fn role<'a>(
                 })
         })
         .ok_or_else(|| Error::contract("original role schedule missing"))?;
-    require(
-        header.require("runtime_evidence")? == &m.require("runtime_evidence")?.array()?[group],
-        "original participant runtime declaration differs",
-    )?;
-    let refresh = field(binding, "model_id")? == "heuristic_refresh";
-    let model = if refresh {
-        require(
-            header.require("baseline_options")? == binding.require("policy_options")?
-                && label
-                    == dto::refresh_label(
-                        header.require("actions")?,
-                        binding.require("policy_options")?,
-                        b,
-                        c,
-                    )?,
-            "original configured baseline header/registry mismatch",
-        )?;
-        None
-    } else if binding.require("policy_options")?.is_null() {
-        None
-    } else {
-        let tree = field(binding, "model_id")? == "lightgbm";
-        let raw = m
-            .require(if tree { "tree_inputs" } else { "neural_inputs" })?
-            .require("policies")?
-            .require(label)?;
-        require(
-            header.require(if tree { "tree" } else { "neural" })? == raw
-                && raw.require("policy_options")? == binding.require("policy_options")?,
-            "original neural role differs from registry",
-        )?;
-        Some(raw.require("policy_options")?.require("model")?)
+    let runtime = m.require("runtime_evidence")?.array()?.get(group)
+        .ok_or_else(|| Error::contract("original role runtime declaration missing"))?;
+    let context = RoleContext {
+        run_id: m.require("run_id")?,
+        actions: m.require("config")?.require("actions")?,
+        policy_bindings: m.require("policy_bindings")?,
+        neural_inputs: m.get("neural_inputs"),
+        tree_inputs: m.get("tree_inputs"),
+        runtime,
     };
+    let model = check_role(header, &context, ep, spec, viewer, b, c)?;
     let mut identity = json::object([]);
     for key in [
         "run_id",
@@ -646,13 +606,86 @@ pub(super) fn role<'a>(
             .unwrap()
             .insert(key.into(), json::copy(header.require(key)?, c)?);
     }
-    if refresh {
+    if field(header, "model_id")? == "heuristic_refresh" {
         identity.as_object_mut().unwrap().insert(
             "baseline_options".into(),
             json::copy(header.require("baseline_options")?, c)?,
         );
     }
     Ok((identity, model))
+}
+
+pub(super) struct RoleContext<'a> {
+    pub run_id: &'a Value,
+    pub actions: &'a Value,
+    pub policy_bindings: &'a Value,
+    pub neural_inputs: Option<&'a Value>,
+    pub tree_inputs: Option<&'a Value>,
+    pub runtime: &'a Value,
+}
+
+/// Bind a structurally validated Journal header to the original schedule and
+/// frozen registry. The caller must already have run the Journal6 header checks.
+pub(super) fn check_role<'a>(
+    header: &Value,
+    context: &RoleContext<'a>,
+    ep: &Value,
+    spec: &Value,
+    viewer: i128,
+    b: &Arc<Budget>,
+    c: &Control,
+) -> Result<Option<&'a Value>> {
+    let slot = (viewer - 1) as usize;
+    require(
+        header.require("run_id")? == context.run_id
+            && header.require("episode_id")? == spec.require("episode_id")?
+            && header.require("game_id")? == ep.require("game_id")?
+            && header.require("viewer")?.integer(1, 2)? == viewer
+            && Some(header.require("policy")?) == spec.require("policies")?.array()?.get(slot)
+            && Some(header.require("sampling_seed")?) == spec.require("sampling_seeds")?.array()?.get(slot)
+            && header.require("actions")? == context.actions,
+        "corrected original participant/stream mismatch",
+    )?;
+    let label = field(header, "policy")?;
+    let binding = context.policy_bindings.require(label)?;
+    require(
+        header.require("model_id")? == binding.require("model_id")?,
+        "corrected original model role mismatch",
+    )?;
+    require(
+        header.require("runtime_evidence")? == context.runtime,
+        "original participant runtime declaration differs",
+    )?;
+    let refresh = field(binding, "model_id")? == "heuristic_refresh";
+    let model = if refresh {
+        require(
+            header.require("baseline_options")? == binding.require("policy_options")?
+                && label
+                    == dto::refresh_label(
+                        header.require("actions")?,
+                        binding.require("policy_options")?,
+                        b,
+                        c,
+                    )?,
+            "original configured baseline header/registry mismatch",
+        )?;
+        None
+    } else if binding.require("policy_options")?.is_null() {
+        None
+    } else {
+        let tree = field(binding, "model_id")? == "lightgbm";
+        let raw = (if tree { context.tree_inputs } else { context.neural_inputs })
+            .ok_or_else(|| Error::contract("original policy inputs missing"))?
+            .require("policies")?
+            .require(label)?;
+        require(
+            header.require(if tree { "tree" } else { "neural" })? == raw
+                && raw.require("policy_options")? == binding.require("policy_options")?,
+            "original neural role differs from registry",
+        )?;
+        Some(raw.require("policy_options")?.require("model")?)
+    };
+    Ok(model)
 }
 
 #[cfg(test)]

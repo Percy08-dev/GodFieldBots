@@ -1440,6 +1440,13 @@ keep the Eval6 representation. The version 3 convergence preset selects 16
 pairs under the same 12 GiB budget, with the wheel and operating evidence
 recorded in the [hardware verification](verification/model5-v7-native-batched-evaluation.md).
 
+[ADR0112](adr/0112-rust-eval8-saved-audit.md) adds the opt-in saved Eval8 audit
+via `audit_workers`. The original SQLite owner admits one immutable snapshot
+per pair. Rust verifies its terminals, journals, candidate columns and
+participant Replays within the shared Source allowance, and joins before the
+campaign receives the ordered verification facts. The campaign still binds
+those facts to the original receipt and storage custody.
+
 [ADR0066](adr/0066-strength-powder-simulator-contract.md) binds the Strength
 Powder correction to a new shared Action profile and therefore a new
 `rule_signature`. Python and Rust complete an offense containing visible

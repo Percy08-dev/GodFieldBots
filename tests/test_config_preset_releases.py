@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -99,6 +100,27 @@ def test_native_batched_evaluation_is_an_additive_successor_capability(repo: Pat
     (repo / entry).write_text(selected)
     successor = inspect_preset(repo, "hpo", entry)
     assert set(successor.features) == set(predecessor.features) | {"native-batched-evaluation"}
+
+
+def test_native_saved_evaluation_audit_is_an_additive_v4_capability(repo: Path) -> None:
+    from tools.check_config_presets import inspect_preset
+
+    catalog = tomllib.loads((repo / CATALOG).read_text())
+    release = next(row for row in catalog["hpo"] if row["lineage"] == "mlp-convergence" and row["version"] == 3)
+    predecessor = inspect_preset(repo, "hpo", release["entry"])
+    assert predecessor.features == tuple(release["features"])
+    assert "native-batched-evaluation" in predecessor.features
+    assert "native-saved-evaluation-audit" not in predecessor.features
+
+    entry = "configs/hpo/model5-w8-native-audit-successor.toml"
+    selected = (repo / release["entry"]).read_text().replace(
+        "[operating.checkpoint_evaluation]\n",
+        "[operating.checkpoint_evaluation]\naudit_workers = 8\n",
+        1,
+    )
+    (repo / entry).write_text(selected)
+    successor = inspect_preset(repo, "hpo", entry)
+    assert set(successor.features) == set(predecessor.features) | {"native-saved-evaluation-audit"}
 
 
 def test_hpo_only_base_is_not_an_ordinary_training_entry() -> None:

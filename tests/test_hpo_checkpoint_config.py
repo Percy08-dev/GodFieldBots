@@ -358,7 +358,8 @@ def test_owned_paused_initial_generation_requires_schedule_commit_and_zero_count
             hpo_state(state)
 
 
-def test_batched_evaluation_roundtrips_and_admits_one_service(tmp_path: Path) -> None:
+@pytest.mark.parametrize('audit_workers', [None, 8])
+def test_batched_evaluation_roundtrips_and_admits_one_service(tmp_path: Path, audit_workers: int | None) -> None:
     from gf_cli.hpo_evaluation import prospective_evaluation_admission
     from gf_cli.rust_player_campaign import campaign_snapshot, load_campaign_snapshot
 
@@ -367,13 +368,23 @@ def test_batched_evaluation_roundtrips_and_admits_one_service(tmp_path: Path) ->
     options = raw["operating"]["checkpoint_evaluation"]
     assert "runtime" not in fresh.effective["operating"]["checkpoint_evaluation"]
     selected = dict(options, runtime="rust-player-batched-v1", game_concurrency=16)
+    original = campaign_config(_schedule(raw, selected, cap=1000), origin=tmp_path)
+    assert 'audit_workers' not in original.effective['operating']['checkpoint_evaluation']
+    if audit_workers is not None:
+        selected['audit_workers'] = audit_workers
     native = campaign_config(_schedule(raw, selected, cap=1000), origin=tmp_path)
     assert native.config.study_identity != fresh.config.study_identity
+    assert native.effective['operating']['checkpoint_evaluation'].get('audit_workers') == audit_workers
+    if audit_workers is not None:
+        assert native.config.study_identity != original.config.study_identity
     assert load_campaign_snapshot(campaign_snapshot(native)).effective == native.effective
     run = _run(native)
     path = tmp_path / "native-eval.json"
     path.write_text(canonical(run.effective))
     assert load_rust_player_effective(path, expected_sha256=run.sha256).effective == run.effective
+    options = run.effective['hpo_spec']['operating']['checkpoint_evaluation']
+    assert options.get('audit_workers') == audit_workers
+    assert ('audit_workers' in options) is (audit_workers is not None)
 
     admission = prospective_evaluation_admission(native)
     assert admission["workers"] == 1
@@ -388,3 +399,21 @@ def test_batched_evaluation_rejects_other_profiles(stem: str | None, tmp_path: P
         campaign_config(_schedule(raw, {
             "enabled": True, "wall_seconds": 100, "runtime": "rust-player-batched-v1",
         }), origin=tmp_path)
+
+
+
+@pytest.mark.parametrize(
+    ('runtime', 'workers'),
+    [(None, 8), ('rust-player-batched-v1', 0), ('rust-player-batched-v1', -1),
+     ('rust-player-batched-v1', True), ('rust-player-batched-v1', 2.0)],
+)
+def test_saved_pair_audit_refuses_fresh_and_invalid_workers(tmp_path: Path, runtime, workers) -> None:
+    raw = _campaign_file('model5-w8-grouped-v7')
+    options = raw['operating']['checkpoint_evaluation']
+    if runtime is None:
+        options.pop('runtime', None)
+    else:
+        options['runtime'] = runtime
+    options['audit_workers'] = workers
+    with pytest.raises(ContractError, match='audit_workers'):
+        campaign_config(raw, origin=tmp_path)
