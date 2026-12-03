@@ -1445,7 +1445,8 @@ via `audit_workers`. The original SQLite owner admits one immutable snapshot
 per pair. Rust verifies its terminals, journals, candidate columns and
 participant Replays within the shared Source allowance, and joins before the
 campaign receives the ordered verification facts. The campaign still binds
-those facts to the original receipt and storage custody.
+those facts to the original receipt and storage custody. Version 4 of the
+convergence preset selects eight audit workers and 16 evaluation pairs.
 
 [ADR0066](adr/0066-strength-powder-simulator-contract.md) binds the Strength
 Powder correction to a new shared Action profile and therefore a new

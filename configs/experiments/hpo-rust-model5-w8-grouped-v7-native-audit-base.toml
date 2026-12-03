@@ -1,0 +1,46 @@
+# Model5 W8 のグループ探索 v7 用の単一共有 TestServer。
+schema_version = 1
+kind = "experiment"
+
+[references]
+actions = "../actions/card-instance-v3-shared-server-grouped-v7.toml"
+model = "../models/card-instance-mlp.toml"
+opponent = "../models/random.toml"
+preprocessing = "../preprocessing/card-instance-python.toml"
+
+[run]
+name = "hpo-rust-model5-w8-grouped-v7-native-audit-base"
+output_dir = "/mnt/gf_data/ppo-hpo/model5-w8-grouped-v7-native-audit/parents"
+split = "train"
+wall_seconds = 3600
+admission_seconds = 2400
+execution_seconds = 2700
+finalization_seconds = 900
+sampling_seeds = [17]
+
+[server]
+gameplay_api = "v3"
+simulator_revision = "2e8435ee912bd0bf0587c33e16fb1172ce4737a7"
+source_dir = "/mnt/gf_data/simulator-releases/2e8435e/simulator"
+binary = "/mnt/gf_data/simulator-releases/2e8435e/simulator/target/release/gf-test-server"
+config = "../test-server-startup-v2.toml"
+fixed_seed_experiment = true
+shared_max_active_games = 512
+shared_tokio_workers = 1
+
+[model.inference]
+device = "cuda:0"
+
+[training]
+algorithm = "ppo"
+device = "cuda:0"
+seeds = [17]
+
+[storage]
+budget_mib = 8192
+db_root = "/mnt/gf_data/ppo-hpo/model5-w8-grouped-v7-native-audit/originals"
+ram_root = "/dev/shm/godfieldbots/model5-w8-grouped-v7-native-audit/pack-work"
+collection_work_root = "/dev/shm/godfieldbots/model5-w8-grouped-v7-native-audit/collections"
+
+[preprocessing]
+memory_budget_mib = 12288
