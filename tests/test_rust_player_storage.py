@@ -2009,3 +2009,129 @@ def test_fix2_known_preprimitive_failure_is_not_reported_as_joined(tmp_path, mon
     finally:
         runtime.cancel("fix2 prelaunch cleanup")
         runtime.join()
+
+
+@pytest.mark.parametrize("fault", ["commit", "seal", "cancel-first", "post-custody"])
+def test_writer_failure_detail_preserves_original_phase_and_cancellation_precedence(
+    tmp_path, monkeypatch, fault,
+):
+    import errno
+    from contextlib import suppress
+    from types import SimpleNamespace
+
+    from gf_cli.rust_player_failure import failure_detail
+    from gf_training import rust_player_storage as module
+
+    runtime, source, kwargs = _fix1_idle_inputs(tmp_path)
+    kwargs["cleanup_deadline"] = time.monotonic() + 5
+    failing_command = {"seal": "seal-metrics", "commit": "submit", "cancel-first": "submit"}.get(fault)
+    reached, release = threading.Event(), threading.Event()
+    execute = module.GroupPackDatabase.execute
+
+    def failing_db(owner, request, payload):
+        if request["command"] == failing_command:
+            reached.set()
+            if fault == "cancel-first":
+                assert release.wait(2)
+            raise OSError(errno.ENOSPC, "private DB error", "/private/database.sqlite")
+        return execute(owner, request, payload)
+
+    monkeypatch.setattr(module.GroupPackDatabase, "execute", failing_db)
+    writer = module.RustPlayerStorage(**kwargs)
+    try:
+        encoder = writer.encoders["idle"]
+
+        def encode_terminal(_bundle):
+            encoder.game = "game"
+            encoder.terminal = {"end_kind": "natural"}
+
+        class BookkeepingBundle:
+            episode = "idle"
+            reads = 0
+
+            @property
+            def reserved_bytes(self):
+                self.reads += 1
+                if self.reads == 1:
+                    return 0
+                assert writer.committed == {"g"}
+                reached.set()
+                raise OSError(errno.ENOSPC, "private DB error", "/private/database.sqlite")
+
+        monkeypatch.setattr(encoder, "consume", encode_terminal)
+        # Exercise the actual writer command and group transaction. This
+        # disposable fixture does not issue a Native storage capability.
+        bundle = BookkeepingBundle() if fault == "post-custody" else SimpleNamespace(episode="idle", reserved_bytes=0)
+        assert writer._rpc("bundle", bundle) is None
+        if fault == "seal":
+            failing_call = writer.seal
+        else:
+            assert reached.wait(2)
+            if fault == "cancel-first":
+                writer.cancel("caller timeout")
+                release.set()
+            failing_call = writer.close
+        with pytest.raises(RuntimeError, match="storage failed") as caught:
+            failing_call()
+        assert caught.value.cleanup_owner is writer
+        detail = failure_detail(caught.value)
+        if fault == "cancel-first":
+            assert "caller timeout" in str(caught.value)
+            assert "writer" not in detail
+        else:
+            assert "private DB error" in str(caught.value)
+            assert detail["writer"] == {
+                "stage": "group-commit" if fault == "commit" else fault,
+                "exception": "OSError",
+                "errno": errno.ENOSPC,
+                "frame": {
+                    "module": "gf_training.rust_player_storage",
+                    "function": "_run" if fault == "post-custody" else "_db",
+                    "line": detail["writer"]["frame"]["line"],
+                },
+            }
+            assert detail["writer"]["frame"]["line"] > 0
+            assert "private" not in str(detail)
+        assert not writer._sealed
+    finally:
+        release.set()
+        with suppress(RuntimeError):
+            writer.close()
+        runtime.cancel("diagnostic fixture cleanup")
+        runtime.join()
+    assert not writer._thread.is_alive() and source.used == 0
+
+
+def test_writer_retains_original_encoding_frame_across_recording_buffer_retirement(tmp_path, monkeypatch):
+    from contextlib import suppress
+    from types import SimpleNamespace
+
+    from gf_cli.rust_player_failure import failure_detail
+    from gf_training import rust_player_storage as module
+
+    runtime, source, kwargs = _fix1_idle_inputs(tmp_path)
+    kwargs["cleanup_deadline"] = time.monotonic() + 5
+    writer = module.RustPlayerStorage(**kwargs)
+    try:
+        encoder = writer.encoders["idle"]
+
+        def duplicate_member(_bundle):
+            encoder.sink.write("idle/result.json", b"original")
+            encoder.sink.json("idle/result.json", {"private": "unpublished candidate"})
+
+        monkeypatch.setattr(encoder, "consume", duplicate_member)
+        with pytest.raises(RuntimeError, match="artifact destination is closed, duplicate or invalid") as caught:
+            writer._rpc("bundle", SimpleNamespace(episode="idle", reserved_bytes=0))
+        assert caught.value.cleanup_owner is writer
+        detail = failure_detail(caught.value)["writer"]
+        assert detail["stage"] == "encoding" and detail["exception"] == "ValueError"
+        assert detail["frame"]["module"] == "gf_training.rust_player_storage"
+        assert detail["frame"]["function"] == "write"
+        assert "unpublished candidate" not in str(detail)
+        assert not writer.committed and not writer._sealed
+    finally:
+        with suppress(RuntimeError):
+            writer.close()
+        runtime.cancel("encoding diagnostic fixture cleanup")
+        runtime.join()
+    assert not writer._thread.is_alive() and source.used == 0

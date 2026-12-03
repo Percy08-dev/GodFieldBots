@@ -428,6 +428,12 @@ HPO の一次例外の診断は、`hpo watch --once --json` が読む `telemetry
 `failure_detail` でも確認できます。ホストがシグナルで終了した場合などは、監督側の `exit-*.json` を確認します。
 [失敗時の診断項目](adr/0114-rust-player-failure-diagnostics.md)
 
+対戦収集で失敗した場合は、収集側のキャンセルを始める前に一次診断が更新されます。診断には、取得できた保存段階と
+ワーカー内の一次例外、試合の終局内訳、TestServer の終了状態や HTTP 保管の状態が含まれます。
+Simulator の規定形式の拒否応答が Actor の結果にあれば、試合識別子と拒否コードも確認できます。
+収集のキャンセル処理で失敗した場合は、後続の診断に二次例外が記録されます。
+[収集失敗の検証](adr/0115-rust-player-collection-failure-evidence.md)
+
 ### 単独 HPO6 ランの進捗
 
 `tools/rust_player_operation.py` は起動時に、そのランの保存先を指定した

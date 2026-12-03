@@ -137,6 +137,9 @@ def pump_fixture(tmp_path, monkeypatch, *, failure=None, concurrency=2, http_dia
                 'responses': 7 if shared else 2, 'error_responses': 0,
                 'transport_errors': 6 if shared else 2}
             events.append(('http-settle', self.index))
+            if failure == "shared-http":
+                return {"status": "archived", "capture_error": "private capture path", "observed_responses": 7,
+                        "transport_errors": 6, "logged_error_responses": 0, "raw_bytes": 0, "archive_bytes": 18}
             return {'status': 'archived'}
     class Evidence:
         def preflight(self): raise AssertionError('preflight belongs to caller before try')
@@ -199,7 +202,12 @@ def pump_fixture(tmp_path, monkeypatch, *, failure=None, concurrency=2, http_dia
 def test_shared_testserver_owns_whole_plan_and_stops_after_native_drain(tmp_path, monkeypatch):
     from gf_common.hpo_storage import HPODiagnosticsConfig
     from gf_simulator_client.http import seed_fingerprint
+    from gf_training import rust_player_matches
 
+    def forbidden(*args, **kwargs):
+        pytest.fail("successful shared collection entered failure diagnostics")
+
+    monkeypatch.setattr(rust_player_matches, "_shared_health_error", forbidden)
     pump, runtime, writer, _, servers, events, execute = pump_fixture(
         tmp_path, monkeypatch, concurrency=2, shared_capacity=2,
         http_diagnostics=HPODiagnosticsConfig(str(tmp_path / 'ram'), str(tmp_path / 'archive')))
@@ -315,14 +323,33 @@ def test_shared_native_journal_accepts_plan_larger_than_concurrent_games(
 @pytest.mark.parametrize(("condition", "message"), (
     ("shared-stop", "graceful shutdown"),
     ("shared-slot", "slot receipt"),
+    ("shared-http", "HTTP diagnostic custody"),
 ))
 def test_shared_testserver_requires_stop_and_matching_slot_receipts(tmp_path, monkeypatch, condition, message):
+    from gf_cli.rust_player_failure import failure_detail
     from gf_common.domain import ContractError
+    from gf_common.hpo_storage import HPODiagnosticsConfig
 
+    diagnostics = HPODiagnosticsConfig(str(tmp_path / "ram"), str(tmp_path / "archive")) if condition == "shared-http" else None
     _, _, _, _, servers, _, execute = pump_fixture(
-        tmp_path, monkeypatch, concurrency=2, shared_capacity=2, failure=condition)
-    with pytest.raises(ContractError, match=message):
+        tmp_path, monkeypatch, concurrency=2, shared_capacity=2, failure=condition, http_diagnostics=diagnostics)
+    with pytest.raises(ContractError, match=message) as failed:
         asyncio.run(execute())
+    detail = failure_detail(failed.value)
+    if condition == "shared-stop":
+        assert detail["observations"]["simulator"] == {
+            "stopped": True, "exit_code": 0, "shutdown": "exited_before_stop",
+            "log_error": False, "reap_failure": False, "budget_overrun": False,
+        }
+    elif condition == "shared-http":
+        assert detail["observations"]["simulator"]["shutdown"] == "stdin_eof"
+        assert detail["observations"]["http"] == {
+            "status": "archived", "capture_error": True, "observed_responses": 7,
+            "transport_errors": 6, "logged_error_responses": 0, "raw_bytes": 0, "archive_bytes": 18,
+        }
+        assert "private capture path" not in str(detail)
+    else:
+        assert "observations" not in detail
     assert len(servers) == 1 and servers[0].stopped
 
 
@@ -715,6 +742,9 @@ def test_match_pump_failure_keeps_original_handles_and_error_for_caller_cleanup(
 @pytest.mark.parametrize('cleanup_failure', [False, True])
 @pytest.mark.parametrize('failure_stage', ['preflight', 'pump'])
 def test_collector_keeps_original_preflight_try_cleanup_order_aliases_and_loans(tmp_path, monkeypatch, cleanup_failure, failure_stage):
+    import errno
+
+    from gf_cli.rust_player_failure import failure_detail
     from gf_common.card_instance import ActionConfigV3, defense_v3_card_instance_contract
     from gf_common.group_pack import StorageSettings
     from gf_common.rust_player import deadline_bits
@@ -725,15 +755,33 @@ def test_collector_keeps_original_preflight_try_cleanup_order_aliases_and_loans(
     deadline = time.monotonic()+30
     budget = StorageBudget(StorageSettings(), deadline)
     primary = OSError('original '+failure_stage+' failure')
+    runtime_error = OSError(errno.EIO, "private runtime")
+    writer_error = ValueError("private writer")
+    runtime_error.cleanup_owner = object()
+    writer_error.cleanup_owner = object()
+    snapshot = {"batch_games_ended": 2}
+
+    def progress(facts):
+        snapshot.update(facts)
+        events.append("failure-progress")
+        if cleanup_failure:
+            raise KeyboardInterrupt
+
     class Runtime:
         diagnostics = None
         def recording_account(self): return object()
-        def cancel(self, reason): events.append('runtime-cancel')
+        def cancel(self, reason):
+            assert snapshot["status"] == "failed"
+            events.append('runtime-cancel')
+            if cleanup_failure: raise runtime_error
     class Writer:
         def __init__(self, *args, **kwargs): events.append('writer-acquire')
+        def _attach_writer_failure(self, error):
+            error.rust_player_writer_failure = {"stage": "group-commit", "exception": "OSError", "errno": errno.ENOSPC}
         def cancel(self, reason):
             assert primary.rust_player_collection_failure == ('batch-000000', 0)
             events.append('writer-cancel')
+            if cleanup_failure: raise writer_error
         def close(self):
             events.append('writer-close')
             if cleanup_failure: raise OSError('uncertain writer')
@@ -788,14 +836,27 @@ def test_collector_keeps_original_preflight_try_cleanup_order_aliases_and_loans(
         output=tmp_path/'output', execution_deadline=deadline)
     try:
         with pytest.raises(OSError, match='original') as failed:
-            asyncio.run(collector._collect_owned(plan))
+            asyncio.run(collector._collect_owned(plan, progress=progress))
         assert failed.value is primary
         if failure_stage == 'pump':
             assert failed.value.cleanup_owner is collector
-            assert events == ['writer-acquire', 'evidence-acquire', 'preflight', 'pump',
+            assert events == ['writer-acquire', 'evidence-acquire', 'preflight', 'pump', 'failure-progress',
                 'runtime-cancel', 'writer-cancel', 'server-stop', 'writer-close']
+            assert snapshot["phase"] == "collect" and snapshot["batch_games_ended"] == 2
+            assert snapshot["failure_detail"]["batch_id"] == "batch-000000"
+            assert snapshot["failure_detail"]["writer"] == {"stage": "group-commit", "exception": "OSError",
+                                                            "errno": errno.ENOSPC}
             assert collector.server_history[0]['server'] is collector._servers[0]
-            if cleanup_failure: assert len(primary.__notes__) == 2
+            if cleanup_failure:
+                assert len(primary.__notes__) == 2
+                assert primary.rust_player_runtime_cancel_error is runtime_error
+                assert primary.rust_player_writer_cancel_error is writer_error
+                detail = failure_detail(primary)
+                assert detail["failed_cleanup"] == [
+                    {"action": "runtime-cancel", "exception": "OSError", "errno": errno.EIO},
+                    {"action": "writer-cancel", "exception": "ValueError"},
+                ]
+                assert "private" not in str(detail)
         else:
             assert events == ['writer-acquire', 'evidence-acquire', 'preflight']
             assert not hasattr(primary, 'cleanup_owner') and not collector._servers

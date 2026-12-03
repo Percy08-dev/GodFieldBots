@@ -17,6 +17,8 @@ import threading
 import time
 import weakref
 from collections import deque
+from contextlib import suppress
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Self
@@ -177,6 +179,23 @@ def _utf8_size(text: str) -> int:
     )
 
 
+def _recording_failure_facts(error: BaseException) -> Json:
+    for original in (error, error.__cause__, error.__context__):
+        if original is not None:
+            saved = vars(original).get("_rust_player_recording_failure")
+            if type(saved) is dict:
+                return saved
+    from gf_common.rust_player_failure import exception_facts
+
+    return exception_facts(error)
+
+
+def _retain_recording_failure(owner: RecordingArtifacts, error: BaseException) -> None:
+    # Preserve only the first bounded projection before retiring nested frames.
+    with suppress(BaseException):
+        vars(error)["_rust_player_recording_failure"] = _recording_failure_facts(error)
+    _retain_failure(owner, error, clear_frames=True)
+
 class RecordingArtifacts:
     """Owned canonical chunks and exact byte leases, without filesystem authority."""
 
@@ -210,7 +229,7 @@ class RecordingArtifacts:
             data = text.encode("utf-8")
             self.chunks[name].append((data, lease))
         except BaseException as error:
-            _retain_failure(self, error, clear_frames=True)
+            _retain_recording_failure(self, error)
             if "data" in locals():
                 del data
             lease.close()
@@ -222,7 +241,7 @@ class RecordingArtifacts:
         try:
             self.write(name, text.encode("utf-8"), lease)
         except BaseException as error:
-            _retain_failure(self, error, clear_frames=True)
+            _retain_recording_failure(self, error)
             lease.close()
             raise
 
@@ -241,7 +260,7 @@ class RecordingArtifacts:
                 try:
                     joined = b"".join(data for data, _ in chunks)
                 except BaseException as error:
-                    _retain_failure(self, error, clear_frames=True)
+                    _retain_recording_failure(self, error)
                     lease.close()
                     raise
                 self.chunks[name] = [(joined, lease)]
@@ -371,7 +390,7 @@ class _Journal(CardInstanceJournal):
                 candidate_count=report.selected, action=reconstruct, publish=publish, owned_bank=True,
             )
         except BaseException as error:
-            _retain_failure(self.sink, error, clear_frames=True)
+            _retain_recording_failure(self.sink, error)
             if lease is not None:
                 payload = None
                 lease.close()
@@ -391,7 +410,7 @@ class _Journal(CardInstanceJournal):
             self.sink.write(self.path.parent.name + "/" + descriptor["file"], payload, lease)
             return descriptor
         except BaseException as error:
-            _retain_failure(self.sink, error, clear_frames=True)
+            _retain_recording_failure(self.sink, error)
             if "payload" in locals():
                 del payload
             lease.close()
@@ -869,7 +888,7 @@ class CanonicalEpisodeEncoder:
                     self.first_player = first
                 self.sink.write(member_name, member, lease)
             except BaseException as error:
-                _retain_failure(self.sink, error, clear_frames=True)
+                _retain_recording_failure(self.sink, error)
                 lease.close()
                 raise
         packet.release_members()
@@ -1296,6 +1315,8 @@ class RustPlayerStorage:
         self._queued_bytes = 0
         self._active: _Command | None = None
         self._failure: str | None = None
+        self._writer_failure: Json | None = None
+        self._commit_failure: Json | None = None
         self._closing = False
         self._sealed = False
         self._retry = False
@@ -1380,10 +1401,18 @@ class RustPlayerStorage:
                 self._rollout_loan.close()
                 self._rollout_loan = None
 
+    def _attach_writer_failure(self, error: BaseException) -> None:
+        with self._condition:
+            snapshot = self._writer_failure
+        if snapshot is not None:
+            vars(error)["rust_player_writer_failure"] = deepcopy(snapshot)
+
     def _check(self) -> None:
         if self._failure is not None:
             error = RuntimeError(self._failure)
             error.__dict__["cleanup_owner"] = self
+            with suppress(BaseException):
+                self._attach_writer_failure(error)
             raise error
 
     def _rpc(self, kind: str, value: Any = None) -> Any:
@@ -1627,8 +1656,12 @@ class RustPlayerStorage:
                 and self._rollout_loan is None)
 
     def cancel(self, reason: str) -> None:
+        self._cancel(reason)
+
+    def _cancel(self, reason: str, *, writer_failure: Json | None = None) -> None:
         with self._condition:
             if self._failure is None:
+                self._writer_failure = writer_failure
                 self._failure = "storage failed: " + reason
             self._closing = True
             for command in self._queue:
@@ -1734,6 +1767,9 @@ class RustPlayerStorage:
             )
             del episodes
         except BaseException as error:
+            # Snapshot the failing project frame before its private buffers clear.
+            with suppress(BaseException):
+                self._commit_failure = _recording_failure_facts(error) | {"stage": "group-commit"}
             # Do not refund while a failed DB/codec traceback still owns bytes.
             _retain_failure(self, error, clear_frames=True)
             raise
@@ -1900,6 +1936,7 @@ class RustPlayerStorage:
     def _run(self) -> None:
         self.thread_identity = threading.get_ident()
         command = None
+        initialized = False
         try:
             self._workspace_lease = _WriterWorkspace(
                 self.workspace.reserve(self.workspace_bytes), frame_scratch_bytes=self.workspace_bytes,
@@ -1928,6 +1965,7 @@ class RustPlayerStorage:
             self._publication_database = OriginalFile(
                 self._work_directory / DATABASE, self.deadline, mutable=True
             )
+            initialized = True
             self._ready.set()
             while True:
                 with self._condition:
@@ -2024,10 +2062,24 @@ class RustPlayerStorage:
                 else:
                     self._db("close")
         except BaseException as error:  # noqa: BLE001 -- actual owner cleanup/failure boundary
-            # Adopt every actual nested resource before discarding exception
-            # chains. Keep only generic status, never dead private buffer frames.
+            snapshot, self._commit_failure = self._commit_failure, None
+            if snapshot is None:
+                with suppress(BaseException):
+                    from gf_common.rust_player_failure import WRITER_STAGES
+
+                    stage = "idle-close" if initialized else "initialization"
+                    if command is not None:
+                        if command.kind in ("bundle", "rollout"):
+                            stage = "post-custody" if command.accepted else "encoding"
+                        elif command.kind in WRITER_STAGES:
+                            stage = command.kind
+                    snapshot = _recording_failure_facts(error) | {"stage": stage}
+            # Adopt the actual nested resources before discarding private frames.
             _retain_failure(self, error, clear_frames=True)
-            self.cancel(type(error).__name__ + ": " + str(error))
+            reason = type(error).__name__
+            with suppress(BaseException):
+                reason += ": " + str(error)
+            self._cancel(reason, writer_failure=snapshot)
         finally:
             self._ready.set()
             if command is not None:

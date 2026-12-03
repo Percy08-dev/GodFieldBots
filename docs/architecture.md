@@ -1358,6 +1358,12 @@ and operation context on the existing host stderr. Campaign telemetry retains
 the primary failure observation under the existing private writer, outside the
 authoritative campaign inventory and the policy input boundary.
 
+[ADR0115](adr/0115-rust-player-collection-failure-evidence.md) captures the writer's
+first bounded failure facts and publishes collection failures through the
+existing progress owner before teardown. It projects outcome, server-stop and
+HTTP custody facts only on failure. Writer custody ACKs, durable commits, and
+the recorded eligibility checks retain their existing owners.
+
 [ADR0071](adr/0071-hpo-tensorboard-watch.md) adds an optional TensorBoard
 companion for interactive monitoring of standalone HPO6 parents. The companion
 reads a hash-verified prefix of the committed generation chain and appends only

@@ -193,3 +193,78 @@ def test_campaign_failure_is_available_in_existing_watch_json(tmp_path, monkeypa
         assert detail["exception"] == "ContractError" and detail["bootstrap_phase"] == "cold"
         assert detail["operation_type"] == "campaign-continue"
         assert "message" not in detail and "run_id" not in detail
+
+
+def test_unhealthy_terminal_summary_counts_without_original_data() -> None:
+    from gf_cli.rust_player_failure import failure_detail
+    from gf_training.rust_player_collection import _unhealthy_collection
+
+    def terminal(kind, *, released=True, accepted=True, error=None, cleanup=()):
+        return {"report": {"end_kind": kind, "inference_released": released, "storage_accepted": accepted,
+                           "error": error, "cleanup_errors": cleanup, "game": _PRIVATE}}
+
+    detail = failure_detail(_unhealthy_collection([
+        terminal("natural"),
+        terminal("truncated", released=False),
+        terminal("aborted", accepted=False, error=_PRIVATE, cleanup=(_PRIVATE,)),
+        terminal(_PRIVATE),
+    ], {0: {"process": {"shutdown": "stdin_eof", "exit_code": 0}},
+        1: {"process": {"shutdown": "kill", "exit_code": -9, "log_error": _PRIVATE}}}))
+    assert detail["message"] == _SAFE_MESSAGE
+    assert detail["observations"]["terminal"] == {
+        "natural": 1, "truncated": 1, "aborted": 1, "cancelled": 0, "incomplete": 0, "other": 1,
+        "storage_not_accepted": 1, "inference_not_released": 1, "episode_failures": 1,
+        "episode_cleanup_failures": 1, "group_health_failures": 1,
+    }
+    assert _PRIVATE not in str(detail)
+
+
+def test_collection_rejection_diagnostics_use_bounded_original_report_facts() -> None:
+    from gf_cli.rust_player_failure import failure_detail
+    from gf_training.rust_player_collection import _unhealthy_collection
+
+    prefix = "simulator HTTP 422 diagnostic "
+    reproduced = prefix + (
+        '{"error":{"code":"INVALID_ACTION","details":{"invalid_attempt_count":1,'
+        '"max_invalid_attempts_per_decision":3,"rejection_code":"illegal_combination",'
+        '"state_revision":97,"status":"active"},"message":"action rejected"}}'
+    )
+    failed_episode = "b000054-p53-seat1"
+
+    def terminal(episode, reason):
+        return {"episode": episode, "report": {"end_kind": "incomplete", "error": reason,
+            "storage_accepted": True, "inference_released": True, "cleanup_errors": [], "game": _PRIVATE}}
+
+    reports = [
+        terminal("b000054-p0-seat1", prefix + "{"),
+        terminal("b000054-p1-seat1", reproduced.replace("INVALID_ACTION", "UNKNOWN_ACTION")),
+        terminal("b000054-p2-seat1", reproduced.replace("illegal_combination", "unrecognized_reason")),
+        terminal("b000054-p3-seat1", reproduced.replace('"state_revision":97', '"state_revision":true')),
+        terminal("b000054-p4-seat1", reproduced + " " * 4096),
+        terminal(_PRIVATE, reproduced),
+        terminal("b000054-p5-seat1", reproduced.replace("HTTP 422", "HTTP 409")),
+        terminal(failed_episode, reproduced),
+        terminal("b000054-p54-seat0", reproduced.replace("INVALID_ACTION", "INVALID_ACTION_LIMIT_EXCEEDED").replace(
+            '"status":"active"', '"status":"aborted"').replace("action rejected", _PRIVATE)),
+        *(terminal(f"b000054-p{pair}-seat1", reproduced) for pair in range(56, 61)),
+    ]
+    error = _unhealthy_collection(reports, {})
+    observed = failure_detail(error)["observations"]
+    assert observed["terminal"]["episode_failures"] == observed["terminal"]["incomplete"] == len(reports)
+    assert [row["episode_id"] for row in observed["action_rejections"]] == [
+        failed_episode, "b000054-p54-seat0", "b000054-p56-seat1", "b000054-p57-seat1",
+    ]
+    assert observed["action_rejections"][0] == {
+        "episode_id": failed_episode, "http_status": 422, "code": "INVALID_ACTION", "rejection_code": "illegal_combination",
+        "invalid_attempt_count": 1, "max_invalid_attempts_per_decision": 3, "state_revision": 97,
+    }
+    assert observed["action_rejections"][1]["code"] == "INVALID_ACTION_LIMIT_EXCEEDED"
+
+    saved = error.rust_player_failure_observations["action_rejections"]
+    saved[0]["message"] = _PRIVATE
+    saved[1]["episode_id"] = _PRIVATE
+    saved[2]["http_status"] = 422.0
+    saved[3]["http_status"] = 409
+    checked = failure_detail(error)["observations"]
+    assert checked["action_rejections"] == [observed["action_rejections"][0]]
+    assert _PRIVATE not in str(checked)

@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 import traceback
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
@@ -15,7 +16,7 @@ from typing import Any
 from gf_common.card_instance import is_grouped_generator
 from gf_common.diverse_actions import NumericCosts
 from gf_common.domain import ContractError, Json, digest, group_health_failures
-from gf_common.hpo_progress import ProgressCallback
+from gf_common.hpo_progress import ProgressCallback, observe
 from gf_common.hpo_storage import (
     check_collection_destinations,
     check_staged_collection_destinations,
@@ -48,6 +49,37 @@ from gf_training.rust_player_storage import (
 
 _ISSUER = object()
 
+
+def _unhealthy_collection(reports: list[Json], groups: dict[int, Json]) -> ContractError:
+    error = ContractError("native training requires healthy natural completion of every game")
+    with suppress(BaseException):
+        from gf_common.rust_player_failure import (
+            MAX_ACTION_REJECTIONS,
+            TERMINAL_CLOSURES,
+            action_rejection,
+            attach_failure_observations,
+        )
+
+        counts = dict.fromkeys(TERMINAL_CLOSURES, 0)
+        counts.update(storage_not_accepted=0, inference_not_released=0, episode_failures=0,
+                      episode_cleanup_failures=0)
+        rejections: list[Json] = []
+        for row in reports:
+            report = row["report"]
+            closure = report["end_kind"]
+            counts[closure if closure in TERMINAL_CLOSURES else "other"] += 1
+            counts["storage_not_accepted"] += report["storage_accepted"] is not True
+            counts["inference_not_released"] += report["inference_released"] is not True
+            failure = report["error"]
+            counts["episode_failures"] += failure is not None
+            counts["episode_cleanup_failures"] += bool(report["cleanup_errors"])
+            if failure is not None and len(rejections) < MAX_ACTION_REJECTIONS:
+                rejected = action_rejection(row.get("episode"), failure)
+                if rejected is not None:
+                    rejections.append(rejected)
+        counts["group_health_failures"] = sum(bool(group_health_failures(group)) for group in groups.values())
+        attach_failure_observations(error, {"terminal": counts, "action_rejections": rejections})
+    return error
 
 class RustCollectedBatch:
     def __init__(self, issuer: object, collector: RustPlayerCollector, plan: Any,
@@ -591,7 +623,7 @@ class RustPlayerCollector:
             planned_names = tuple(key[2] for key in keys)
             if self.mode is not None:
                 if not healthy:
-                    raise ContractError("native training requires healthy natural completion of every game")
+                    raise _unhealthy_collection(reports, completed_groups)
                 training_facts = writer.training_evidence(inventory, planned_names)
                 for fact, row in zip(training_facts, rows, strict=True):
                     if (fact['episode_id'] != row['episode_id'] or fact['game_id'] != row['game_id']
@@ -627,13 +659,31 @@ class RustPlayerCollector:
             if (type(collection_generation) is int and 0 <= collection_generation <= 999999
                     and type(batch_id) is str and batch_id == f"batch-{collection_generation:06d}"):
                 vars(error)["rust_player_collection_failure"] = (batch_id, collection_generation)
+            with suppress(BaseException):
+                writer._attach_writer_failure(error)
+            if progress is not None:
+                failed: Json = {"phase": "collect", "status": "failed"}
+                with suppress(BaseException):
+                    from gf_common.rust_player_failure import failure_facts
+
+                    failed["failure_detail"] = failure_facts(error, operation=actual,
+                        supervision_id=actual.get("supervision_id"), invocation_id=actual.get("invocation_id"))
+                with suppress(BaseException):
+                    observe(progress, failed)
             if diagnostics is not None:
-                diagnostics.error("collection_interrupted")
-                if self.runtime._profile_status is not None:
-                    self.runtime._profile_status.end()
+                with suppress(BaseException):
+                    diagnostics.error("collection_interrupted")
+                    if self.runtime._profile_status is not None:
+                        self.runtime._profile_status.end()
             vars(error)["cleanup_owner"] = self
-            self.runtime.cancel("collection failed")
-            writer.cancel("collection failed")
+            try:
+                self.runtime.cancel("collection failed")
+            except BaseException as cleanup:  # noqa: BLE001 -- preserve primary and the actual secondary owner.
+                vars(error)["rust_player_runtime_cancel_error"] = cleanup
+            try:
+                writer.cancel("collection failed")
+            except BaseException as cleanup:  # noqa: BLE001 -- preserve primary and the actual secondary owner.
+                vars(error)["rust_player_writer_cancel_error"] = cleanup
             for server in self._servers.values():
                 if not server.stopped:
                     try:

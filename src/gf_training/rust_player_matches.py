@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -43,6 +44,25 @@ class RustMatchResult:
     reports: list[Json]
     total: int
 
+
+def _shared_health_error(message: str, *, stopped: bool, health: Json, diagnostic: Json | None) -> ContractError:
+    error = ContractError(message)
+    with suppress(BaseException):
+        from gf_common.rust_player_failure import attach_failure_observations
+
+        observations: Json = {"simulator": {
+            "stopped": stopped, "exit_code": health.get("exit_code"), "shutdown": health.get("shutdown"),
+            "log_error": bool(health.get("log_error")), "reap_failure": bool(health.get("reap_failure")),
+            "budget_overrun": bool(health.get("budget_overrun_seconds")),
+        }}
+        if diagnostic is not None:
+            observations["http"] = {key: diagnostic.get(key) for key in (
+                "status", "observed_responses", "observed_error_responses", "transport_errors",
+                "logged_responses", "logged_error_responses", "raw_bytes", "archive_bytes",
+            )}
+            observations["http"]["capture_error"] = "capture_error" in diagnostic
+        attach_failure_observations(error, observations)
+    return error
 
 class RustMatchPump:
     """Retain original server handles/history beside one borrowed runtime."""
@@ -462,10 +482,12 @@ class RustMatchPump:
             health = clone(await managed.stop())
             diagnostic = await self.settle_http(managed, deadline=cleanup_deadline, abnormal=bool(abnormal_pairs))
             if not managed.stopped or group_health_failures({"process": health}):
-                raise ContractError("Shared TestServer did not confirm graceful shutdown and durable storage")
+                raise _shared_health_error("Shared TestServer did not confirm graceful shutdown and durable storage",
+                    stopped=managed.stopped, health=health, diagnostic=diagnostic)
             if (diagnostic is not None
                     and (diagnostic["status"] not in ("archived", "discarded") or "capture_error" in diagnostic)):
-                raise ContractError("Shared TestServer HTTP diagnostic custody is incomplete")
+                raise _shared_health_error("Shared TestServer HTTP diagnostic custody is incomplete",
+                    stopped=managed.stopped, health=health, diagnostic=diagnostic)
             observed = iter(reports)
             games = set()
             for index, group in enumerate(groups):
