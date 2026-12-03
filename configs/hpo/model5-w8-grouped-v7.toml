@@ -1,21 +1,18 @@
-# Model5 W8・グループ探索 v7 の1更新256試合、最大1,000更新の収束診断です。
-# HPO6、Journal 6、candidate-columns-v2、GroupPack 1、HPO collection 13、Native HPO rollout 10。
-# リポジトリのルートから実行します。専用の uv 環境は /mnt/gf_data の検証済み Native wheel を使います。
-# 検証記録は docs/verification/overlap-journal-and-shared-create.md にあります。
+# Model5 W8・グループ探索 v7（プリセット版5）。1更新256試合、各評価点で席を交換して200試合を実行します。
+# 評価は共有 TestServer・Rust ランタイム・CUDA バッチ推論、保存後監査は Rust 8ワーカーを使います。
+# リポジトリのルートから起動します。
 #
-# uv sync --locked --project configs/uv/model5-v7
-# env -u GF_BOTS_PERFORMANCE_DIAGNOSTICS_DIR -u GF_BOTS_PERFORMANCE_OBSERVATION_ID \
-#   -u GF_BOTS_PERFORMANCE_PROFILE -u GF_BOTS_PERFORMANCE_TIMING \
-#   OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-#   configs/uv/model5-v7/.venv/bin/gf-bots hpo run \
+# uv sync --locked --project configs/uv/model5-v7-native-audit
+# OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+#   configs/uv/model5-v7-native-audit/.venv/bin/gf-bots hpo run \
 #   --config configs/hpo/model5-w8-grouped-v7.toml \
 #   --mode fresh --progress plain
 #
-# 性能診断が必要な回は、対象の -u オプションを外し、次の環境変数を設定します。
-# GF_BOTS_PERFORMANCE_DIAGNOSTICS_DIR は、あらかじめ作成した自分が所有する絶対パスです。
-# 例は /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7/performance/<観測ID> です。
-# GF_BOTS_PERFORMANCE_OBSERVATION_ID に同じ観測IDを指定します。
-# その回の accounting-*.json と cuda-*.json は親runの retirement/ に保存されます。
+# ブラウザで見る場合は同じ uv sync に --extra tensorboard を指定し、別端末から実行します。
+# configs/uv/model5-v7-native-audit/.venv/bin/gf-bots hpo watch \
+#   --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7/parents/campaign
+#
+# 性能診断の環境変数とHTTPログの運用は docs/hpo.md を参照してください。
 
 schema_version = 6
 kind = "ppo-hpo"
@@ -198,7 +195,9 @@ enabled = true
 opponent = { heuristic = 0.5, heuristic_refresh = 0.5 }
 updates = [0, 1, 10, 50, 100, 200, 350, 500, 750, 1000]
 wall_seconds = 1_200
-game_concurrency = 8
+game_concurrency = 16
+runtime = "rust-player-batched-v1"
+audit_workers = 8
 
 [storage]
 # 一時収集は基礎実験の tmpfs に置き、確定データを専用 ext4 に保存します。

@@ -17,7 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 CATALOG = Path("configs/preset-releases.toml")
 TRAIN = "configs/experiments/ppo.toml"
 OLD_HPO = "configs/hpo/mlp-256-convergence-1000-v3-startup-v2.toml"
-V7_HPO = "configs/hpo/model5-w8-grouped-v7.toml"
+V7_HPO = "configs/hpo/model5-w8-grouped-v7-v2.toml"
+MODEL5_DEFAULT = "configs/hpo/model5-w8-grouped-v7.toml"
+MODEL5_TRANSITION_ADR = "docs/adr/0113-model5-v7-default-entry-transition.md"
 V7_BASE = "configs/experiments/hpo-rust-model5-w8-grouped-v7-base.toml"
 ADR = "docs/adr/0105-grouped-v7-checkpoint-evaluation.md"
 
@@ -78,7 +80,7 @@ def test_entry_inspection_distinguishes_hpo_training_and_file_closure() -> None:
     assert "standalone-pause-resume" in ref.features
     assert "standalone-pause-resume" not in v7.features
     assert {"checkpoint-evaluation", "weighted-evaluation-opponents", "native-ppo-source"} <= set(v7.features)
-    assert {"configs/hpo/model5-w8-grouped-v7.toml", "configs/test-server-startup-v2.toml",
+    assert {V7_HPO, "configs/test-server-startup-v2.toml",
             "configs/uv/model5-v7/uv.lock"} <= set(v7.files)
     assert "ppo-training" in train.features
     assert "configs/training/ppo.toml" in train.files
@@ -244,3 +246,100 @@ def test_versions_and_existing_git_snapshot(repo: Path) -> None:
         check_catalog(repo)
     with pytest.raises(ContractError, match="base ref"):
         check_catalog(repo, base_ref="unknown-revision")
+
+
+
+@pytest.fixture
+def model5_entry_transition(repo: Path) -> tuple[Path, dict[str, list[dict[str, Any]]]]:
+    from tools.check_config_presets import check_catalog
+
+    catalog = tomllib.loads((repo / CATALOG).read_text())
+    lineage = [row for row in catalog["hpo"] if row["lineage"] == "mlp-convergence" and row["version"] <= 4]
+    releases = {row["version"]: row for row in lineage}
+    rows = {"hpo": lineage, "training": [_release(repo, "training", TRAIN)]}
+    removal = repo / ADR
+    removal.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / ADR, removal)
+
+    archive, default = repo / V7_HPO, repo / MODEL5_DEFAULT
+    approved_v5 = default.read_bytes()
+    shutil.copyfile(archive, default)
+    archive.unlink()
+    releases[2]["entry"] = MODEL5_DEFAULT
+    _write(repo, rows)
+    check_catalog(repo)
+    _git(repo, "add", "configs", "docs")
+    _git(repo, "commit", "-qm", "publish pre-transition presets")
+    _git(repo, "tag", "pre-transition")
+
+    default.rename(archive)
+    default.write_bytes(approved_v5)
+    releases[2]["entry"] = V7_HPO
+    lineage.append({**releases[4], "version": 5, "entry": MODEL5_DEFAULT})
+    (repo / MODEL5_TRANSITION_ADR).write_text("# Decision\n\n- Status: Accepted\n")
+    return repo, rows
+
+
+def test_model5_transition_allows_only_the_approved_git_migration(
+    model5_entry_transition: tuple[Path, dict[str, list[dict[str, Any]]]],
+) -> None:
+    from tools.check_config_presets import check_catalog
+
+    repo, rows = model5_entry_transition
+    _write(repo, rows)
+    checked = check_catalog(repo, base_ref="pre-transition")
+    assert checked.releases["hpo", "mlp-convergence", 2].entry == V7_HPO
+    assert checked.releases["hpo", "mlp-convergence", 5].entry == MODEL5_DEFAULT
+
+    _git(repo, "add", "configs", "docs")
+    _git(repo, "commit", "-qm", "publish migrated entry")
+    check_catalog(repo)
+    for path in (V7_HPO, MODEL5_DEFAULT):
+        target = repo / path
+        original = target.read_bytes()
+        target.write_bytes(original + b"\n# Rewrite a published pin\n")
+        _write(repo, rows)
+        with pytest.raises(ContractError, match="existing preset file pin"):
+            check_catalog(repo)
+        target.write_bytes(original)
+    _write(repo, rows)
+    check_catalog(repo)
+
+
+@pytest.mark.parametrize("fault", [
+    "archive-path", "archive-bytes", "v2-metadata", "v5-metadata", "v5-destination",
+    "v5-effective-settings", "adr", "unrelated-release",
+])
+def test_model5_transition_does_not_waive_other_catalog_checks(
+    model5_entry_transition: tuple[Path, dict[str, list[dict[str, Any]]]], fault: str,
+) -> None:
+    from tools.check_config_presets import check_catalog
+
+    repo, rows = model5_entry_transition
+    releases = {row["version"]: row for row in rows["hpo"]}
+    if fault in {"archive-path", "v5-destination"}:
+        row = releases[2 if fault == "archive-path" else 5]
+        other = "configs/hpo/unapproved-entry.toml"
+        (repo / row["entry"]).rename(repo / other)
+        row["entry"] = other
+    elif fault == "archive-bytes":
+        with (repo / V7_HPO).open("a") as archive:
+            archive.write("\n# Changed archive\n")
+    elif fault in {"v2-metadata", "v5-metadata"}:
+        releases[2 if fault == "v2-metadata" else 5]["support_files"] = []
+    elif fault == "v5-effective-settings":
+        default = repo / MODEL5_DEFAULT
+        original = default.read_text()
+        changed = original.replace("audit_workers = 8", "audit_workers = 7", 1)
+        assert changed != original
+        default.write_text(changed)
+    elif fault == "adr":
+        (repo / MODEL5_TRANSITION_ADR).write_text("# Decision\n\n- Status: Proposed\n")
+    else:
+        rows["training"][0]["lineage"] = "renamed"
+    _write(repo, rows)
+    expected = {"adr": "Accepted ADR", "v5-effective-settings": "v5 pin differs from the entry approved by ADR0113"}.get(
+        fault, "existing preset release",
+    )
+    with pytest.raises(ContractError, match=expected):
+        check_catalog(repo, base_ref="pre-transition")

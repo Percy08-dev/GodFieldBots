@@ -3,7 +3,7 @@
 [版台帳](preset-releases.toml)で HPO と通常訓練を分けて管理する。版は種別・系統・整数の組で識別する。
 たとえば `hpo/mlp-convergence` の版1は旧1,000更新設定、版2は Model5 W8・グループ探索 v7、
 版3は同じモデルと評価編成を Rust・共有 CUDA バッチ推論で実行する設定、
-版4はこの構成に Rust での保存済み原本監査を加えた設定を指す。
+版4はこの構成に Rust での保存済み原本監査を加えた設定、版5は版2のファイル名と保存先で同じ評価設定を使う構成を指す。
 プリセットの版は TOML の `schema_version`、モデルの版、Simulator リビジョンとは独立している。
 
 | 台帳の種別 | 実行する設定 | 入口 |
@@ -19,7 +19,7 @@
 Native 評価に対応するモデルの新規 HPO プリセットでは、Rust の対戦ランタイムと
 共有 CUDA バッチ推論を標準の評価経路にする。Eval8 を保存する場合は、対応する Native wheel と
 `operating.checkpoint_evaluation.audit_workers` を指定し、保存後監査にも Rust を使う。
-Model5 の収束診断では、版4の明示設定を後継版に引き継ぐ。
+Model5 の収束診断では、版5の明示設定を後継版に引き継ぐ。
 Python の Fresh 評価は、公開済みの旧版の実行と比較に使う。
 [評価ランタイムの実測](../docs/verification/model5-v7-native-batched-evaluation.md) · [保存後監査の実測](../docs/adr/0112-rust-eval8-saved-audit.md)
 
@@ -28,6 +28,9 @@ Python の Fresh 評価は、公開済みの旧版の実行と比較に使う。
 3. 直前版の実行経路と機能を確認し、後継版に引き継ぐ。機能を削除する場合は、対象の系統と版、削除理由、利用者への影響と旧版の扱いを Accepted ADR に記録し、台帳の `removed_features` から参照する。
 4. 台帳に同じ種別・系統の次の版を追加する。`features` には検査対象の機能、`support_files` には専用の uv 設定などローダーの参照外にある起動補助設定、`[files]` には設定の SHA-256 を記録する。複数の版が同じパスを参照する場合は一つのハッシュを共有する。
 5. 実効設定と実行経路をレビューし、記録の読取りや再開の互換性を必要な対象試験で確認する。既存層の制約を変える場合は [AGENTS.md](../AGENTS.md) のアーキテクチャレビューを適用する。
+
+Model5 v7 の既定のファイル名を版5に引き継ぐ際は、版2の入口を元の内容で保管した。
+[対象ファイルと一度限りの移行条件](../docs/adr/0113-model5-v7-default-entry-transition.md)
 
 ## 検査する
 

@@ -395,11 +395,11 @@ device全体ピークは別に扱います。進捗保存・表示の失敗は�
 
 ### 定期評価付き Native HPO6 キャンペーンの進捗
 
-`hpo watch` の `--path` にはプリセットの `storage.campaign_dir` を指定します。Model5 W8・グループ探索 v7 の版4の例です。
+`hpo watch` の `--path` にはプリセットの `storage.campaign_dir` を指定します。Model5 W8・グループ探索 v7 の版5の例です。
 
 ```sh
 configs/uv/model5-v7-native-audit/.venv/bin/gf-bots hpo watch \
-  --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7-native-audit/parents/campaign
+  --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7/parents/campaign
 ```
 
 学習中は更新数と対象バッチの終了試合数、評価中は対象の更新番号と保存済み試合数を確認できます。
@@ -628,12 +628,12 @@ Native HPO6の新規runでは、同じGameplay V3契約の
 
 ### Model5 v7 の新規 HPO
 
-Model5 W8・グループ探索 v7 の新規キャンペーンには、収束診断の版4を使います。
-版4は `operating.checkpoint_evaluation.runtime = "rust-player-batched-v1"` を指定し、チェックポイントと最終 D に
+Model5 W8・グループ探索 v7 の新規キャンペーンには、収束診断の版5を使います。
+版5は `operating.checkpoint_evaluation.runtime = "rust-player-batched-v1"` を指定し、チェックポイントと最終 D に
 Rust の対戦ランタイムと共有 CUDA バッチ推論を使います。同じ100シードで席を交換し、各評価点で200試合を
 最大16組ずつ実行します。定期評価は更新0・1・10・50・100・200・350・500・750・1,000で行います。
 `operating.checkpoint_evaluation.audit_workers = 8` は保存後監査の並列数を指定します。
-[v4 プリセット](../configs/hpo/model5-w8-grouped-v7-native-audit.toml) · [監査の実測](adr/0112-rust-eval8-saved-audit.md)
+[v5 プリセット](../configs/hpo/model5-w8-grouped-v7.toml) · [監査の実測](adr/0112-rust-eval8-saved-audit.md)
 
 TensorBoard 付きの環境を同期し、リポジトリ直下で起動します。
 
@@ -641,7 +641,7 @@ TensorBoard 付きの環境を同期し、リポジトリ直下で起動しま�
 uv sync --locked --project configs/uv/model5-v7-native-audit --extra tensorboard
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   configs/uv/model5-v7-native-audit/.venv/bin/gf-bots hpo run \
-  --config configs/hpo/model5-w8-grouped-v7-native-audit.toml \
+  --config configs/hpo/model5-w8-grouped-v7.toml \
   --mode fresh --progress plain
 ```
 
@@ -649,17 +649,19 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
 
 ```sh
 configs/uv/model5-v7-native-audit/.venv/bin/gf-bots hpo watch \
-  --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7-native-audit/parents/campaign
+  --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7/parents/campaign
 ```
 
-版3で作成したキャンペーンには、その版のプリセットと専用 uv 環境を使います。
-[v3 プリセット](../configs/hpo/model5-w8-grouped-v7-native-eval.toml) · [実機検証](verification/model5-v7-native-batched-evaluation.md)
+版3・版4で作成したキャンペーンには、実行記録と一致するプリセットのパスと専用 uv 環境を使います。
+版5は版2と同じ保存先を使います。新規起動には空の保存先が必要です。
+[v3 プリセット](../configs/hpo/model5-w8-grouped-v7-native-eval.toml) · [v4 プリセット](../configs/hpo/model5-w8-grouped-v7-native-audit.toml)
 
 Python の Fresh 評価は旧版の実行と比較に使います。評価の `runtime` を省略したときは、従来の
-Fresh 経路が選ばれます。版2の環境と起動コマンドはプリセット冒頭を参照してください。
-そこで示す `env -u` は、既に設定した `GF_BOTS_PERFORMANCE_*` をその実行だけ解除するときに使います。
+Fresh 経路が選ばれます。版2を新たに再現する場合は専用 uv 環境 `configs/uv/model5-v7` から
+`--config configs/hpo/model5-w8-grouped-v7-v2.toml` を指定します。
+版2のコメントにある `env -u` は、既に設定した `GF_BOTS_PERFORMANCE_*` をその実行だけ解除するときに使います。
 端末の `--progress plain` と性能診断の設定は独立しています。
-[v2 プリセット](../configs/hpo/model5-w8-grouped-v7.toml) · [Fresh 評価の設計](adr/0105-grouped-v7-checkpoint-evaluation.md)
+[v2 プリセット](../configs/hpo/model5-w8-grouped-v7-v2.toml) · [入口の移行記録](adr/0113-model5-v7-default-entry-transition.md)
 
 ### キャンペーンの基本コマンド
 

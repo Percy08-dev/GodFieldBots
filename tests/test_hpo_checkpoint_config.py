@@ -363,7 +363,7 @@ def test_batched_evaluation_roundtrips_and_admits_one_service(tmp_path: Path, au
     from gf_cli.hpo_evaluation import prospective_evaluation_admission
     from gf_cli.rust_player_campaign import campaign_snapshot, load_campaign_snapshot
 
-    raw = _campaign_file("model5-w8-grouped-v7")
+    raw = _campaign_file("model5-w8-grouped-v7-v2")
     fresh = campaign_config(raw, origin=tmp_path)
     options = raw["operating"]["checkpoint_evaluation"]
     assert "runtime" not in fresh.effective["operating"]["checkpoint_evaluation"]
@@ -408,7 +408,7 @@ def test_batched_evaluation_rejects_other_profiles(stem: str | None, tmp_path: P
      ('rust-player-batched-v1', True), ('rust-player-batched-v1', 2.0)],
 )
 def test_saved_pair_audit_refuses_fresh_and_invalid_workers(tmp_path: Path, runtime, workers) -> None:
-    raw = _campaign_file('model5-w8-grouped-v7')
+    raw = _campaign_file('model5-w8-grouped-v7-v2')
     options = raw['operating']['checkpoint_evaluation']
     if runtime is None:
         options.pop('runtime', None)

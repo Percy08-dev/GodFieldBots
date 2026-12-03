@@ -208,7 +208,7 @@ def test_conditions_identify_native_route_and_original_wheel_without_altering_fr
         return identity
 
     monkeypatch.setattr(native, "native_evaluation_identity", binary_identity)
-    raw = _campaign_file("model5-w8-grouped-v7")
+    raw = _campaign_file("model5-w8-grouped-v7-v2")
     fresh = hpo._conditions(campaign_config(raw, origin=tmp_path))
     assert fresh["evaluation_runtime"] is None
     assert not {"native_identity", "evaluation_native_identity"} & fresh.keys()

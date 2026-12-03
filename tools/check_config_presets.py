@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +47,15 @@ _ADR_STATUS = re.compile(
     re.IGNORECASE,
 )
 
+
+_MODEL5_V2 = ("hpo", "mlp-convergence", 2)
+_MODEL5_V4 = ("hpo", "mlp-convergence", 4)
+_MODEL5_V5 = ("hpo", "mlp-convergence", 5)
+_MODEL5_DEFAULT = "configs/hpo/model5-w8-grouped-v7.toml"
+_MODEL5_ARCHIVE = "configs/hpo/model5-w8-grouped-v7-v2.toml"
+_MODEL5_V2_SHA = "9189ea16ccae689dcf9d5f15b871060ccd45e460340dd2efdc1b266097a7aaf0"
+_MODEL5_V5_SHA = "ac1248f74d2e06d7b480f5a95b1117dc1ef9cb8be499da26ae10c67934404e3a"
+_MODEL5_TRANSITION_ADR = "docs/adr/0113-model5-v7-default-entry-transition.md"
 
 @dataclass(frozen=True)
 class PresetInspection:
@@ -281,7 +290,7 @@ def _base_catalog(root: Path, base_ref: str) -> PresetCatalog:
     return _parse_catalog(_git(root, "show", f"{commit}:{CATALOG.as_posix()}"))
 
 
-def _check_adr(root: Path, relative: str, *, historical: bool) -> None:
+def _check_adr(root: Path, relative: str, *, historical: bool, change: str = "feature removal") -> None:
     content = _file_path(root, Path(relative)).read_text()
     statuses = []
     for line in content.splitlines()[1:]:
@@ -293,7 +302,31 @@ def _check_adr(root: Path, relative: str, *, historical: bool) -> None:
     allowed = r"(?:Accepted|Superseded)\b" if historical else r"Accepted\b"
     if len(statuses) == 1 and re.match(allowed, statuses[0], re.IGNORECASE):
         return
-    raise ContractError(f"{relative}: feature removal requires an Accepted ADR")
+    raise ContractError(f"{relative}: {change} requires an Accepted ADR")
+
+
+def _model5_transition_base(root: Path, base: PresetCatalog, catalog: PresetCatalog) -> PresetCatalog:
+    """Apply the one entry relocation authorized by ADR0113 to the expected base."""
+    original, predecessor = base.releases.get(_MODEL5_V2), base.releases.get(_MODEL5_V4)
+    if (original is None or original.entry != _MODEL5_DEFAULT
+            or base.files.get(_MODEL5_DEFAULT) != _MODEL5_V2_SHA
+            or _MODEL5_ARCHIVE in base.files or _MODEL5_V5 in base.releases
+            or predecessor is None or predecessor.entry != "configs/hpo/model5-w8-grouped-v7-native-audit.toml"):
+        return base
+    archived = replace(original, entry=_MODEL5_ARCHIVE)
+    replacement = replace(predecessor, version=5, entry=_MODEL5_DEFAULT)
+    if (catalog.releases.get(_MODEL5_V2) != archived or catalog.releases.get(_MODEL5_V5) != replacement
+            or catalog.files.get(_MODEL5_ARCHIVE) != _MODEL5_V2_SHA):
+        return base
+    if catalog.files.get(_MODEL5_DEFAULT) != _MODEL5_V5_SHA:
+        raise ContractError(f"{_MODEL5_DEFAULT}: v5 pin differs from the entry approved by ADR0113")
+    archive = _file_path(root, Path(_MODEL5_ARCHIVE))
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != _MODEL5_V2_SHA:
+        raise ContractError(f"{_MODEL5_ARCHIVE}: relocated preset bytes differ from the original v2 pin")
+    _check_adr(root, _MODEL5_TRANSITION_ADR, historical=False, change="Model5 default entry transition")
+    files = base.files.copy()
+    files[_MODEL5_ARCHIVE] = files.pop(_MODEL5_DEFAULT)
+    return PresetCatalog(base.releases | {_MODEL5_V2: archived}, files)
 
 
 def check_catalog(root: Path, *, base_ref: str = "HEAD") -> PresetCatalog:
@@ -301,10 +334,11 @@ def check_catalog(root: Path, *, base_ref: str = "HEAD") -> PresetCatalog:
     root = root.resolve()
     catalog = _parse_catalog(_file_path(root, CATALOG).read_bytes())
     base = _base_catalog(root, base_ref)
-    for key, release in base.releases.items():
+    expected = _model5_transition_base(root, base, catalog)
+    for key, release in expected.releases.items():
         if catalog.releases.get(key) != release:
             raise ContractError(f"{release.entry}: existing preset release may not change or disappear")
-    for path, sha in base.files.items():
+    for path, sha in expected.files.items():
         if catalog.files.get(path) != sha:
             raise ContractError(f"{path}: existing preset file pin may not change or disappear")
 
@@ -319,6 +353,8 @@ def check_catalog(root: Path, *, base_ref: str = "HEAD") -> PresetCatalog:
         for adr in release.removed_features.values():
             _check_adr(root, adr, historical=release.key in base.releases)
         inspected = inspect_preset(root, release.kind, release.entry, release.support_files)
+        if expected is not base and release.key != _MODEL5_V5 and _MODEL5_DEFAULT in inspected.files:
+            raise ContractError(f"{release.entry}: transitioned Model5 entry is reserved for v5")
         if inspected.features != release.features:
             raise ContractError(f"{release.entry}: features must match actual capabilities {list(inspected.features)}")
         for path, sha in inspected.files.items():

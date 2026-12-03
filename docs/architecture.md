@@ -1366,6 +1366,12 @@ Native HPO6 campaigns. The watcher resolves the owned parent from campaign
 records, verifies its committed update chain and evaluation receipts, and
 keeps separate curves per parent. The current telemetry remains observational.
 
+[ADR0113](adr/0113-model5-v7-default-entry-transition.md) permits the one-time
+Model5 v7 preset entry transition. Version 5 selects the evaluation runtime,
+concurrency and audit workers from version 4 with the base and output paths
+from version 2. The catalog checks the byte-identical version 2 archive and
+applies independent pins to both entries after the transition.
+
 Use TOML/dataclasses with closed schemas and explicit type/domain checks.
 Reject unknown keys, bool-as-int, nonfinite numbers, unknown versions, bad
 references/cycles, unsupported models and model/training mismatches before I/O.
