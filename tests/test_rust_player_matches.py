@@ -731,7 +731,9 @@ def test_collector_keeps_original_preflight_try_cleanup_order_aliases_and_loans(
         def cancel(self, reason): events.append('runtime-cancel')
     class Writer:
         def __init__(self, *args, **kwargs): events.append('writer-acquire')
-        def cancel(self, reason): events.append('writer-cancel')
+        def cancel(self, reason):
+            assert primary.rust_player_collection_failure == ('batch-000000', 0)
+            events.append('writer-cancel')
         def close(self):
             events.append('writer-close')
             if cleanup_failure: raise OSError('uncertain writer')
@@ -754,6 +756,7 @@ def test_collector_keeps_original_preflight_try_cleanup_order_aliases_and_loans(
         events.append('pump')
         pump.servers[0] = Server()
         pump.server_history.append({'server': pump.servers[0], 'runtime_evidence': None})
+        plan.linkage.clear()
         raise primary
     monkeypatch.setattr(pump, 'execute', fail)
     monkeypatch.setattr(module, 'RustPlayerStorage', Writer)
@@ -781,7 +784,7 @@ def test_collector_keeps_original_preflight_try_cleanup_order_aliases_and_loans(
         admission=SimpleNamespace(observation={'deadlines': {'execution_bits': deadline_bits(deadline)}}))
     monkeypatch.setattr(collector, '_contexts', lambda plan: {})
     monkeypatch.setattr(collector, '_counters', dict)
-    plan = SimpleNamespace(groups=(), bindings={}, linkage={'collection_generation': 0, 'batch_id': 'batch'},
+    plan = SimpleNamespace(groups=(), bindings={}, linkage={'collection_generation': 0, 'batch_id': 'batch-000000'},
         output=tmp_path/'output', execution_deadline=deadline)
     try:
         with pytest.raises(OSError, match='original') as failed:

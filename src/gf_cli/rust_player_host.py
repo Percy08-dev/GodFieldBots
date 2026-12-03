@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import sys
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -120,6 +121,16 @@ def _dispatch(control: HostControl, phase: str) -> str | None:
     return None
 
 
+def _report_failure(banner: str, error: BaseException, *, owner: HostControl | None,
+                    phase: str, stage: str) -> None:
+    with suppress(BaseException):
+        print(banner, file=sys.stderr)
+    with suppress(BaseException):
+        from gf_cli.rust_player_failure import failure_detail
+
+        print(canonical(failure_detail(error, control=owner, phase=phase, stage=stage)), file=sys.stderr)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--control-fd", type=int, required=True)
@@ -136,10 +147,8 @@ def main() -> int:
     except BaseException as error:  # noqa: BLE001 - retain actual cleanup graph through control close
         failure = error
         failed = True
-        print(
-            "Rust-player host failed; no training eligibility is granted by bootstrap",
-            file=sys.stderr,
-        )
+        _report_failure("Rust-player host failed; no training eligibility is granted by bootstrap",
+            error, owner=owner, phase=args.phase, stage="primary")
     finally:
         if owner is not None:
             try:
@@ -151,13 +160,15 @@ def main() -> int:
                 else:
                     failure = cleanup
                 failed = True
-                print("Rust-player host control cleanup failed", file=sys.stderr)
+                _report_failure("Rust-player host control cleanup failed", cleanup,
+                    owner=owner, phase=args.phase, stage="control-close")
     if not failed and failure is None and output is not None:
         try:
             print(output)
         except BaseException:  # noqa: BLE001 -- output failure cannot report command success
             failed = True
-            print('Rust-player finalized result output failed', file=sys.stderr)
+            with suppress(BaseException):
+                print('Rust-player finalized result output failed', file=sys.stderr)
     return 1 if failed or failure is not None else 0
 
 

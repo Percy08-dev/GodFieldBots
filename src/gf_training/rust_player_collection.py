@@ -378,11 +378,12 @@ class RustPlayerCollector:
         configured_work = getattr(self.config.storage, "collection_work_root", None)
         if (self.current is not None and not self.current._closed
                 or configured_work is not None and self._work is not None
-                or plan.linkage["collection_generation"] != self.registry.state["updates"]
+                or (collection_generation := plan.linkage["collection_generation"]) != self.registry.state["updates"]
                 or plan.execution_deadline != deadline_seconds(actual["deadlines"]["execution_bits"])):
             raise ContractError("collection differs from actual current generation/original deadline")
         originals = Path(self.config.storage.db_root)
-        db_directory = originals / self.registry.state["run_id"] / "collections" / plan.linkage["batch_id"]
+        batch_id = plan.linkage["batch_id"]
+        db_directory = originals / self.registry.state["run_id"] / "collections" / batch_id
         work_mount_config = None
         durable_mount = None
         if configured_work is not None:
@@ -623,6 +624,9 @@ class RustPlayerCollector:
             return RustCollectedBatch(_ISSUER, self, plan, writer, pending, manifest_sha,
                 capture_sha, retirement_sha, **extras)
         except BaseException as error:
+            if (type(collection_generation) is int and 0 <= collection_generation <= 999999
+                    and type(batch_id) is str and batch_id == f"batch-{collection_generation:06d}"):
+                vars(error)["rust_player_collection_failure"] = (batch_id, collection_generation)
             if diagnostics is not None:
                 diagnostics.error("collection_interrupted")
                 if self.runtime._profile_status is not None:

@@ -1353,6 +1353,11 @@ Training and evaluation use the current authorized host's aggregate callbacks.
 Host transitions derive committed counts from verified run state and retain the
 existing training and evaluation authority.
 
+[ADR0114](adr/0114-rust-player-failure-diagnostics.md) reports bounded exception
+and operation context on the existing host stderr. Campaign telemetry retains
+the primary failure observation under the existing private writer, outside the
+authoritative campaign inventory and the policy input boundary.
+
 [ADR0071](adr/0071-hpo-tensorboard-watch.md) adds an optional TensorBoard
 companion for interactive monitoring of standalone HPO6 parents. The companion
 reads a hash-verified prefix of the committed generation chain and appends only

@@ -1483,6 +1483,7 @@ def run_campaign(control: Any, operation: Json) -> str | None:
     if type(control) is not HostControl:
         raise ContractError('actual authenticated campaign HostControl required')
     control._require()
+    bootstrap_phase = control._phase
     if (control.initial_operation['operation_type'] != 'campaign-continue'
             or canonical(operation) != canonical(control.operation)):
         raise ContractError('authenticated initial campaign purpose/current bound operation required')
@@ -1525,7 +1526,14 @@ def run_campaign(control: Any, operation: Json) -> str | None:
             output = _drive_campaign(control, store, study, imports, soft_finish=soft, hard_finish=hard,
                 **_progress_args(progress))
     except BaseException as error:
-        observe(progress, {'phase': 'cleanup', 'status': 'failed'})
+        failure: Json = {'phase': 'cleanup', 'status': 'failed'}
+        if progress is not None:
+            with suppress(BaseException):
+                from gf_cli.rust_player_failure import failure_detail
+
+                failure['failure_detail'] = failure_detail(error, control=control, phase=bootstrap_phase)
+        with suppress(BaseException):
+            observe(progress, failure)
         try:
             store.close()
         except BaseException as cleanup:  # noqa: BLE001 -- retain original error and actual borrower on uncertain close

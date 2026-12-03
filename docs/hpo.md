@@ -422,6 +422,12 @@ uv run --no-sync gf-bots hpo watch \
 勝率とペアスコアを表示します。停止したキャンペーンでも保存済みの履歴を読めます。
 進捗が古い場合は、最後の観測時刻を表示します。
 
+Rust Player のホストが例外を捕捉したときは、起動端末の標準エラーに一次例外の診断を出します。
+例外の型、発生箇所、関連する実行・バッチの番号を照合できます。ホストの後処理に失敗した場合は別行に出ます。
+HPO の一次例外の診断は、`hpo watch --once --json` が読む `telemetry/progress.json` の
+`failure_detail` でも確認できます。ホストがシグナルで終了した場合などは、監督側の `exit-*.json` を確認します。
+[失敗時の診断項目](adr/0114-rust-player-failure-diagnostics.md)
+
 ### 単独 HPO6 ランの進捗
 
 `tools/rust_player_operation.py` は起動時に、そのランの保存先を指定した
