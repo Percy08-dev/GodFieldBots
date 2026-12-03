@@ -211,20 +211,26 @@ def test_existing_stderr_drain_keeps_raw_bytes_and_limits_after_bad_callback(tmp
     assert next(tmp_path.glob('learner-*.log')).read_bytes() == raw[:256]
 
 
-def test_cli_progress_preserves_final_json_and_flags(tmp_path,monkeypatch,capsys):
+@pytest.mark.parametrize(('hash_flags', 'verification'), [((), 'omitted'), (('--verify-hashes',), 'enabled')])
+def test_cli_progress_preserves_final_json_and_flags(tmp_path, monkeypatch, capsys, hash_flags, verification):
     from types import SimpleNamespace
 
     import gf_cli.hpo as cli
     from gf_cli.hpo_config import HPOStorageConfig
+    from gf_common.artifact_hash_policy import verify_hashes_enabled
 
     loaded = SimpleNamespace(config=SimpleNamespace(schema_version=1, storage=HPOStorageConfig()))
     monkeypatch.setattr(cli,'load_hpo_config',lambda path: loaded)
     async def run(loaded,path,**options):
         assert options['progress'] == 'plain'
+        assert verify_hashes_enabled() is (verification == 'enabled')
         return {'status':'complete','exact':'original result'}
     monkeypatch.setattr(cli,'run_campaign',run)
-    assert cli.main(['run','--config','unused','--campaign-dir',str(tmp_path),'--mode','fresh','--progress','plain']) == 0
-    assert json.loads(capsys.readouterr().out) == {'status':'complete','exact':'original result'}
+    assert cli.main(['run', '--config', 'unused', '--campaign-dir', str(tmp_path),
+                     '--mode', 'fresh', '--progress', 'plain', *hash_flags]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        'status': 'complete', 'exact': 'original result', 'pt_hash_verification': verification,
+    }
 
 
 def test_tty_render_and_os_replace_failure_disable_only_telemetry(tmp_path,monkeypatch):
@@ -512,19 +518,25 @@ def test_worker_constructor_display_failure_preserves_original_update_close(tmp_
 ])
 def test_standalone_watcher_reads_durable_generation_not_advanced_run_counters(
         tmp_path, monkeypatch, proof_fields, expected_rate):
+    from dataclasses import asdict
+    from hashlib import sha256
+
     from gf_cli.hpo_progress import watch
     from gf_common.domain import canonical, digest
     from gf_common.hpo_update_bytes import encode_update
+    from gf_common.rust_player import BATCHED_TORCH_INFERENCE
+    from gf_models.structured_binding import model_defaults_v4
 
     root = tmp_path / '00000000-0000-0000-0000-000000000017'
     (root / 'updates').mkdir(parents=True)
     (root / 'generations').mkdir()
-    effective = {'training': {'max_updates': 100}, 'model': {'model_id': 'mlp'},
-        'hpo_spec': {'schema_version': 6, 'runtime': {}, 'encoder': 'canonical-python',
+    model = model_defaults_v4()
+    effective = {'training': {'max_updates': 100}, 'model': asdict(model),
+        'hpo_spec': {'schema_version': 6, 'runtime': {'inference_recipe': BATCHED_TORCH_INFERENCE},
+        'encoder': 'canonical-python',
         'decision_budget': 500, 'storage': {'hpo_diagnostics': {'update_compression': 'zstd',
         'http_log_ram_root': '/tmp/ram', 'http_log_archive_root': '/tmp/archive',
         'http_log_retention': 'errors', 'http_log_compression': 'zstd'}}}}
-    from hashlib import sha256
 
     update = {'run_id': root.name, 'generation': 6, 'schema_version': 8, 'status': 'complete',
         'model_id': 'mlp',
@@ -540,6 +552,7 @@ def test_standalone_watcher_reads_durable_generation_not_advanced_run_counters(
     (root / 'generations/000006.json').write_bytes(generation_bytes)
     state = {'schema_version': 5, 'run_variant': 'hpo-ppo-owned-rust-player-v1',
         'run_id': root.name, 'model_id': 'mlp', 'seed': 17, 'status': 'failed',
+        'model_version': model.version,
         'updates': 6, 'used_decisions': 499, 'collected_decisions': 510,
         'created_unix': 100., 'last_unix': 160., 'elapsed_seconds': 61.2,
         'effective_config': effective, 'config_sha256': digest(effective),

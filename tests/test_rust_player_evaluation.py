@@ -1002,16 +1002,18 @@ def test_actual_borrowed_retirement_adapter_positive_retry_keeps_pool_and_copy_f
 
 
 def test_shared_saved_reader_requires_real_audit_owner_before_file_work(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
+    from gf_cli.hpo_config import campaign_config
     from gf_cli.hpo_evaluation import verify_saved_evaluation
-    from gf_common.preprocessing import PreparationConfig
-    loaded = SimpleNamespace(base=SimpleNamespace(config=SimpleNamespace(preprocessing=PreparationConfig())),
-        config=SimpleNamespace(storage=SimpleNamespace(originals_root=str(tmp_path))))
+    from tests.test_hpo_evaluation_role import binding
+    from tests.test_rust_player_config import campaign_raw
+
+    linkage, _, _ = binding(comparison=False)
+    loaded = campaign_config(campaign_raw() | {'evaluation_game_seeds': linkage['game_seeds']}, origin=tmp_path)
+
     def fail(*args, **kwargs): raise AssertionError('forged shared reader cannot open files')
     monkeypatch.setattr('os.open', fail)
-    with pytest.raises(ContractError, match='actual'):
-        verify_saved_evaluation(tmp_path, loaded, {'evaluation_id': 'eval'}, deadline=1., _pool=object(), _audit_owner=metadata_data())
+    with pytest.raises(ContractError, match='actual SAME completed audit owner/pool'):
+        verify_saved_evaluation(tmp_path, loaded, linkage, deadline=1., _pool=object(), _audit_owner=metadata_data())
 
 
 @pytest.mark.parametrize('case', ['test_actual_borrowed_scan_and_custody_pool_terminal_closes_refuse_until_join',

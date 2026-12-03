@@ -715,6 +715,7 @@ def test_match_pump_failure_keeps_original_handles_and_error_for_caller_cleanup(
 @pytest.mark.parametrize('cleanup_failure', [False, True])
 @pytest.mark.parametrize('failure_stage', ['preflight', 'pump'])
 def test_collector_keeps_original_preflight_try_cleanup_order_aliases_and_loans(tmp_path, monkeypatch, cleanup_failure, failure_stage):
+    from gf_common.card_instance import ActionConfigV3, defense_v3_card_instance_contract
     from gf_common.group_pack import StorageSettings
     from gf_common.rust_player import deadline_bits
     from gf_training import rust_player_collection as module
@@ -766,11 +767,13 @@ def test_collector_keeps_original_preflight_try_cleanup_order_aliases_and_loans(
     collector.runtime, collector._matches = runtime, pump
     collector._servers, collector.server_history = pump.servers, pump.server_history
     collector.writer_history, collector.current = [], None
+    collector._source_control_charge = None
     collector.mode = None
     collector.settings, collector.cleanup_deadline = StorageSettings(), deadline+10
     collector.declaration = {'game_concurrency': 1, 'max_batch_size': 1, 'player_worker_threads': 1}
     collector.config = SimpleNamespace(storage=SimpleNamespace(db_root=str(tmp_path/'db')),
-        server=SimpleNamespace(binary='binary', source_dir='source'), actions=SimpleNamespace(action_contract='contract'),
+        server=SimpleNamespace(binary='binary', source_dir='source'),
+        actions=ActionConfigV3(action_contract=defense_v3_card_instance_contract()),
         run=SimpleNamespace(max_decisions=10))
     collector.registry = SimpleNamespace(require=lambda: None, budget=budget, state={'updates': 0, 'run_id': 'run'},
         current=SimpleNamespace(files={'inference.json': 'current'}),
@@ -794,7 +797,9 @@ def test_collector_keeps_original_preflight_try_cleanup_order_aliases_and_loans(
             assert events == ['writer-acquire', 'evidence-acquire', 'preflight']
             assert not hasattr(primary, 'cleanup_owner') and not collector._servers
         assert collector._servers is pump.servers and collector.server_history is pump.server_history
-        assert not collector._source_control_charge.closed and budget.used > 0
+        charge = collector._source_control_charge
+        assert not charge.closed and budget.used == charge.size > 0
     finally:
-        collector._source_control_charge.close()
+        if collector._source_control_charge is not None:
+            collector._source_control_charge.close()
     assert budget.used == 0
