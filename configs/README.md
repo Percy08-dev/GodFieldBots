@@ -1,7 +1,8 @@
 # 設定プリセットの版管理
 
 [版台帳](preset-releases.toml)で HPO と通常訓練を分けて管理する。版は種別・系統・整数の組で識別する。
-たとえば `hpo/mlp-convergence` の版1は旧1,000更新設定、版2は Model5 W8・グループ探索 v7 を指す。
+たとえば `hpo/mlp-convergence` の版1は旧1,000更新設定、版2は Model5 W8・グループ探索 v7、
+版3は同じモデルと評価編成を Rust・共有 CUDA バッチ推論で実行する設定を指す。
 プリセットの版は TOML の `schema_version`、モデルの版、Simulator リビジョンとは独立している。
 
 | 台帳の種別 | 実行する設定 | 入口 |

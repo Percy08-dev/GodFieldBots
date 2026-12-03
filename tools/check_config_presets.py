@@ -27,7 +27,10 @@ from gf_cli.hpo_config import (
 )
 from gf_common.card_instance import require_ungrouped_producer
 from gf_common.domain import ContractError, Json, closed
-from gf_common.hpo_checkpoint_evaluation import checkpoint_evaluation_opponent
+from gf_common.hpo_checkpoint_evaluation import (
+    checkpoint_evaluation_opponent,
+    checkpoint_native_evaluation,
+)
 from gf_common.rust_ppo_source import source_mode
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT
 from gf_models.structured_tree_config import ConfiguredTreeModelV3
@@ -97,6 +100,8 @@ def _hpo_features(path: Path) -> tuple[set[str], tuple[Json, ...], ServerConfig]
         features.add("checkpoint-evaluation")
         if isinstance(checkpoint_evaluation_opponent(checkpoint), dict):
             features.add("weighted-evaluation-opponents")
+        if checkpoint_native_evaluation(checkpoint):
+            features.add("native-batched-evaluation")
     if isinstance(config.storage, HPODiagnosticStorageConfig):
         features.add("http-diagnostics")
     if isinstance(getattr(loaded.base.config, "storage", None), StagedGroupPackStorageConfig):

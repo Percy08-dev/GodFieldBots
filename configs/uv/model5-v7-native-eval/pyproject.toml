@@ -1,0 +1,20 @@
+[project]
+name = "godfieldbots-model5-v7-native-eval"
+version = "0.1.0"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "godfieldbots[hpo,shared-inference,torch-cuda]",
+    "godfieldbots-native==0.1.0",
+]
+
+[project.optional-dependencies]
+tensorboard = ["godfieldbots[tensorboard]"]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.uv.sources]
+godfieldbots = { path = "../../..", editable = true }
+# ADR0111 の200試合比較に使った supervisor 同梱 wheel。
+godfieldbots-native = { path = "/mnt/gf_data/model5-v7-native-eval-release-20261203/godfieldbots_native-0.1.0-cp314-cp314-manylinux_2_34_x86_64.whl" }

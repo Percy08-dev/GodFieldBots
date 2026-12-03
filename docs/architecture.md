@@ -1436,8 +1436,9 @@ evaluator owns a shared TestServer and one serving-only CUDA account, and
 uses the Rust pair scheduler, the two-seat evaluation Journal and the Model5
 batch scorer. Eval8 binds its execution and retirement evidence, and the
 campaign independently reopens the saved evaluation. Historical Fresh panels
-keep the Eval6 representation. A versioned preset is registered after the
-200-game hardware comparison passes.
+keep the Eval6 representation. The version 3 convergence preset selects 16
+pairs under the same 12 GiB budget, with the wheel and operating evidence
+recorded in the [hardware verification](verification/model5-v7-native-batched-evaluation.md).
 
 [ADR0066](adr/0066-strength-powder-simulator-contract.md) binds the Strength
 Powder correction to a new shared Action profile and therefore a new

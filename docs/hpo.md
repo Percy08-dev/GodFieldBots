@@ -650,7 +650,24 @@ Model5 W8・グループ探索 v7 の新規キャンペーンには、対応す�
 チェックポイントと最終 D に適用され、`game_concurrency` は席交換ペアの同時実行数です。
 各ペアは一度に1試合を実行し、複数の試合から届いた Model5 の判断を1個の CUDA 推論サービスで処理します。
 設定を省略した場合は Fresh 評価を使います。評価点と学習 run の記録は従来どおり `hpo watch` で読めます。
-[実行契約と受入条件](adr/0111-rust-hpo-batched-evaluation.md)
+
+収束診断の版3は評価16組を指定します。TensorBoard 付きの環境と起動コマンドは以下のとおりです。
+[v3 プリセット](../configs/hpo/model5-w8-grouped-v7-native-eval.toml) · [実機検証](verification/model5-v7-native-batched-evaluation.md)
+
+```sh
+uv sync --locked --project configs/uv/model5-v7-native-eval --extra tensorboard
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  configs/uv/model5-v7-native-eval/.venv/bin/gf-bots hpo run \
+  --config configs/hpo/model5-w8-grouped-v7-native-eval.toml \
+  --mode fresh --progress plain
+```
+
+別の対話端末で、以下の監視コマンドを起動します。
+
+```sh
+configs/uv/model5-v7-native-eval/.venv/bin/gf-bots hpo watch \
+  --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7-native-eval/parents/campaign
+```
 
 環境の追加依存を整えた後、同じ環境の`gf-bots`を使います。
 `python -m gf_cli hpo`も同じ入口です。

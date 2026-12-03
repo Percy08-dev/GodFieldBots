@@ -1,6 +1,6 @@
 # 0111 Native HPO6 で Rust の評価と共有バッチ推論を使う
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-03
 - Decision owner: root
 
@@ -54,4 +54,12 @@ GPT‑6.2 Astra と bot_architecture_reviewer が設計をレビューした。�
 通常の Rust 評価コアを、推論だけ CPU に差し替えた隔離試験で固定版 Simulator に接続した。
 実際の G0 の凍結重みを使用し、4試合の自然終了、Eval8 の Pack、両席の Replay の再監査、
 終了処理を確認した。保存済み v2 の Fresh Eval6 も200試合すべてを再監査し、元のハッシュと照合した。
-これは CUDA の稼働や比較時間の検証を含まない。200試合の実機比較と後継版登録は未実施。
+実機で G0・G1・G2、評価後の学習再開、最終 D の評価と Optuna の確定を確認した。
+最終 D の実機試験で、未計測の試合時間を目的値の集計が拒否する問題を修正した。
+検証済みの Eval8 では未計測のまま集計し、過去の評価の判定を維持する。
+
+RTX 5070 Ti で、同一の G0 重み・同一編成の200試合が3条件とも自然終了した。
+評価全体は Fresh 8組184.40秒、Rust 8組47.19秒、Rust 16組48.77秒だった。
+Rust 16組は12 GiB枠で完了し、実バッチは最大11判断だった。
+Fresh 8組比の所要時間の短縮を確認し、16組を後継プリセットに採用した。
+[実機の検証記録と観測範囲](../verification/model5-v7-native-batched-evaluation.md)

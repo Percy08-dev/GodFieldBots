@@ -85,6 +85,22 @@ def test_entry_inspection_distinguishes_hpo_training_and_file_closure() -> None:
         inspect_preset(ROOT, "training", OLD_HPO)
 
 
+def test_native_batched_evaluation_is_an_additive_successor_capability(repo: Path) -> None:
+    from tools.check_config_presets import inspect_preset
+
+    predecessor = inspect_preset(repo, "hpo", V7_HPO)
+    assert "native-batched-evaluation" not in predecessor.features
+    entry = "configs/hpo/model5-w8-native-evaluation-successor.toml"
+    selected = (repo / V7_HPO).read_text().replace(
+        "[operating.checkpoint_evaluation]\n",
+        '[operating.checkpoint_evaluation]\nruntime = "rust-player-batched-v1"\n',
+        1,
+    )
+    (repo / entry).write_text(selected)
+    successor = inspect_preset(repo, "hpo", entry)
+    assert set(successor.features) == set(predecessor.features) | {"native-batched-evaluation"}
+
+
 def test_hpo_only_base_is_not_an_ordinary_training_entry() -> None:
     from tools.check_config_presets import inspect_preset
 
