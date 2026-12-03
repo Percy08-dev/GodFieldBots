@@ -25,17 +25,21 @@ from gf_simulator_client.card_instance_tree_scoring_worker import CardInstanceTr
 from gf_simulator_client.framing import MAX_FRAME_BYTES, read_frame_admitted
 from gf_simulator_client.structured_resources import ReservationLedger
 from tests.card_instance_action_support import inputs
-from tests.card_instance_tree_fixture_support import require_current_external_pair
+from tests.test_card_instance_tree_artifacts import actual_dataset as actual_dataset
+from tests.test_card_instance_tree_artifacts import trained as trained
 from tests.test_corrected_card_instance import records
 
-MAIN = Path('/home/percy/develop/GodFieldBots')
-PAIR = MAIN/'runs/card-instance-v2-91d5926/tree-component-acceptance/fixture-default-1/fit-default-1'
 ACTIONS = ActionConfigV3(action_contract=CONTRACT, max_candidates=64)
 
 
-def worker(*, scope=COMPONENT, actor=1, episode='corrected-adoption-fixed', ledger=None, deadline=None, actions=None):
-    require_current_external_pair(PAIR)
-    return CardInstanceTreeScoringWorker(PAIR, ConfiguredTreeModelV3(),
+@pytest.fixture(scope='module')
+def training_directory(trained) -> Path:
+    directory, _ = trained
+    return directory
+
+
+def worker(training_directory: Path, *, scope=COMPONENT, actor=1, episode='corrected-adoption-fixed', ledger=None, deadline=None, actions=None):
+    return CardInstanceTreeScoringWorker(training_directory, ConfiguredTreeModelV3(),
         actions or (ACTIONS if scope == COMPONENT else ActionConfigV3(action_contract=CONTRACT)),
         17, actor, episode, input_scope=scope, ledger=ledger or ReservationLedger(),
         deadline=time.monotonic()+120 if deadline is None else deadline)
@@ -49,25 +53,24 @@ def fact(*, game=False):
     return frame, bank, delta, table
 
 
-def test_clean_component_process_scores_equal_actual_paired_cpu_predictor(monkeypatch):
-    assert PAIR.is_dir()
-    require_current_external_pair(PAIR)
+def test_clean_component_process_scores_equal_actual_paired_cpu_predictor(training_directory, monkeypatch):
+    assert training_directory.is_dir()
     monkeypatch.setenv('GAME_SEED', 'management-secret')
     monkeypatch.setenv('GF_SERVER_URL', 'management-secret')
     frame, bank, delta, table = fact()
-    pair = inspect_training_v3(PAIR)
-    tree = load_artifact_v3(PAIR/'artifact', expected_digest=pair.completion['outputs']['inference_sha256'],
+    pair = inspect_training_v3(training_directory)
+    tree = load_artifact_v3(training_directory/'artifact', expected_digest=pair.completion['outputs']['inference_sha256'],
         model=ConfiguredTreeModelV3(), action_config_hash=pair.inference['action_config_hash'], action_contract=CONTRACT,
         purpose='component', synthetic_capacity=False, source_kind='card-instance-tree-fixture-originals',
-        source_origin=origin(), training_directory=PAIR, training_binding=pair.binding)
+        source_origin=origin(), training_directory=training_directory, training_binding=pair.binding)
     expected = ComponentStructuredTreePolicyV3(tree, pair.completion['outputs']['inference_sha256']).scores(frame, bank.view(), table)
     async def run():
         ledger = ReservationLedger()
-        scorer = worker(ledger=ledger)
+        scorer = worker(training_directory, ledger=ledger)
         try:
             assert not hasattr(scorer, 'select') and not hasattr(scorer, 'select_frame')
             initial = canonical(scorer._transport.initial)
-            assert 'management-secret' not in initial and str(PAIR) not in initial and 'labels' not in scorer._transport.initial
+            assert 'management-secret' not in initial and str(training_directory) not in initial and 'labels' not in scorer._transport.initial
             environment = Path(f'/proc/{scorer._transport.process.pid}/environ').read_bytes()
             assert b'management-secret' not in environment
             await scorer.initialize()
@@ -101,14 +104,14 @@ def test_resource_argument_rejects_before_reading_header():
         assert b'managed limit' in result.stderr
 
 
-def test_diagnostic_generation_keeps_component_artifact_and_original_game_table():
+def test_diagnostic_generation_keeps_component_artifact_and_original_game_table(training_directory):
     from gf_common.card_instance_rules import card_instance_rules
     from gf_common.domain import digest
     from gf_common.structured_wire import parse_game_generated_v3
     frame, _, delta, _ = fact(game=True)
     async def run():
         ledger = ReservationLedger()
-        scorer = worker(scope=DIAGNOSTIC, ledger=ledger)
+        scorer = worker(training_directory, scope=DIAGNOSTIC, ledger=ledger)
         before = scorer._rng
         try:
             result = await scorer.generate_and_score(frame, delta)
@@ -132,10 +135,10 @@ def test_diagnostic_generation_keeps_component_artifact_and_original_game_table(
 
 
 @pytest.mark.parametrize('mutation', ['window', 'scope', 'score_count', 'nan', 'table_hash', 'frame_hash', 'request_id', 'selection'])
-def test_crossed_or_malformed_reply_is_sticky_without_parent_commit(monkeypatch, mutation):
+def test_crossed_or_malformed_reply_is_sticky_without_parent_commit(training_directory, monkeypatch, mutation):
     frame, _, delta, table = fact()
     async def run():
-        ledger = ReservationLedger(); scorer = worker(ledger=ledger)
+        ledger = ReservationLedger(); scorer = worker(training_directory, ledger=ledger)
         original = scorer._transport._roundtrip
         async def crossed(payload):
             reply = await original(payload)
@@ -172,10 +175,10 @@ def test_crossed_or_malformed_reply_is_sticky_without_parent_commit(monkeypatch,
 
 
 @pytest.mark.parametrize('mutation', ['rng', 'config', 'cost', 'attempts', 'count_states'])
-def test_generated_reply_checks_all_rng_and_search_bounds_before_commit(monkeypatch, mutation):
+def test_generated_reply_checks_all_rng_and_search_bounds_before_commit(training_directory, monkeypatch, mutation):
     frame, _, delta, _ = fact(game=True)
     async def run():
-        ledger = ReservationLedger(); scorer = worker(scope=DIAGNOSTIC, ledger=ledger)
+        ledger = ReservationLedger(); scorer = worker(training_directory, scope=DIAGNOSTIC, ledger=ledger)
         original = scorer._transport._roundtrip
         async def crossed(payload):
             reply = await original(payload)
@@ -204,10 +207,10 @@ def test_generated_reply_checks_all_rng_and_search_bounds_before_commit(monkeypa
     asyncio.run(run())
 
 
-def test_overlap_rejected_before_pipe_state_or_lease_and_does_not_poison(monkeypatch):
+def test_overlap_rejected_before_pipe_state_or_lease_and_does_not_poison(training_directory, monkeypatch):
     frame, _, delta, table = fact()
     async def run():
-        scorer = worker(); entered, release = asyncio.Event(), asyncio.Event()
+        scorer = worker(training_directory); entered, release = asyncio.Event(), asyncio.Event()
         original = scorer._transport._roundtrip; calls = []
         async def held(payload):
             calls.append(payload['kind'])
@@ -231,10 +234,10 @@ def test_overlap_rejected_before_pipe_state_or_lease_and_does_not_poison(monkeyp
     asyncio.run(run())
 
 
-def test_close_interrupts_pending_initialization_and_no_late_result_escapes(monkeypatch):
+def test_close_interrupts_pending_initialization_and_no_late_result_escapes(training_directory, monkeypatch):
     frame, _, delta, table = fact()
     async def run():
-        ledger = ReservationLedger(); scorer = worker(ledger=ledger)
+        ledger = ReservationLedger(); scorer = worker(training_directory, ledger=ledger)
         entered = asyncio.Event(); never = asyncio.Event()
         original = scorer._transport._roundtrip
         async def held(payload):
@@ -252,10 +255,10 @@ def test_close_interrupts_pending_initialization_and_no_late_result_escapes(monk
     asyncio.run(run())
 
 
-def test_wrong_participant_or_replayed_revision_rejects_and_reaps():
+def test_wrong_participant_or_replayed_revision_rejects_and_reaps(training_directory):
     frame, _, delta, table = fact()
     async def run():
-        scorer = worker()
+        scorer = worker(training_directory)
         try:
             await scorer.score_original(frame, delta, table)
             with pytest.raises(ContractError, match='revision/interval'):
@@ -263,7 +266,7 @@ def test_wrong_participant_or_replayed_revision_rejects_and_reaps():
             assert scorer._count == 1
         finally:
             await scorer.close()
-        scorer = worker(actor=2)
+        scorer = worker(training_directory, actor=2)
         try:
             with pytest.raises(ContractError, match='participant'):
                 await scorer.score_original(frame, delta, table)
@@ -273,23 +276,23 @@ def test_wrong_participant_or_replayed_revision_rejects_and_reaps():
     asyncio.run(run())
 
 
-def test_start_failure_retains_pair_cleanup_owner_and_no_reservation(monkeypatch):
+def test_start_failure_retains_pair_cleanup_owner_and_no_reservation(training_directory, monkeypatch):
     import gf_simulator_client.card_instance_tree_scoring_worker as module
     ledger = ReservationLedger(); initiating = OSError('spawn unavailable')
     monkeypatch.setattr(module.subprocess, 'Popen', lambda *a, **kw: (_ for _ in ()).throw(initiating))
     with pytest.raises(OSError) as caught:
-        worker(ledger=ledger)
+        worker(training_directory, ledger=ledger)
     assert caught.value is initiating and not ledger.workers
     cleanup = caught.value._tree_scoring_startup_owner
     asyncio.run(cleanup.close())
     assert cleanup.closed
 
 
-def test_expired_original_session_cannot_publish_and_close_never_extends_cap():
+def test_expired_original_session_cannot_publish_and_close_never_extends_cap(training_directory):
     frame, _, delta, table = fact()
     async def run():
         deadline = time.monotonic()+1.5
-        ledger = ReservationLedger(); scorer = worker(ledger=ledger, deadline=deadline)
+        ledger = ReservationLedger(); scorer = worker(training_directory, ledger=ledger, deadline=deadline)
         await scorer.initialize()
         assert scorer._pair.scan.deadline <= deadline
         await asyncio.sleep(max(0., deadline-time.monotonic())+.01)
@@ -302,8 +305,7 @@ def test_expired_original_session_cannot_publish_and_close_never_extends_cap():
     asyncio.run(run())
 
 
-def test_window_scope_and_caller_identity_fail_before_spawn(monkeypatch):
-    require_current_external_pair(PAIR)
+def test_window_scope_and_caller_identity_fail_before_spawn(training_directory, monkeypatch):
     from dataclasses import replace
 
     import gf_simulator_client.card_instance_tree_scoring_worker as module
@@ -317,17 +319,16 @@ def test_window_scope_and_caller_identity_fail_before_spawn(monkeypatch):
         (model, ACTIONS, 'game-policy'),
     ):
         with pytest.raises(ContractError):
-            CardInstanceTreeScoringWorker(PAIR, changed, actions, 17, 1, 'x', input_scope=scope,
+            CardInstanceTreeScoringWorker(training_directory, changed, actions, 17, 1, 'x', input_scope=scope,
                 ledger=ReservationLedger(), deadline=time.monotonic()+60)
     assert not spawned
 
 
-def _oversized_encoded_pair(tmp_path):
-    require_current_external_pair(PAIR)
+def _oversized_encoded_pair(training_directory, tmp_path):
     import hashlib
     import shutil
 
-    target = tmp_path/'encoded-pair'; shutil.copytree(PAIR, target)
+    target = tmp_path/'encoded-pair'; shutil.copytree(training_directory, target)
     model = target/'artifact/model.txt'
     text = model.read_text().replace('\n\nend of parameters\n', '\n[packet_stress: '+('\x00'*(12*1024**2))+']\n\nend of parameters\n')
     model.write_text(text)
@@ -353,12 +354,12 @@ def _oversized_encoded_pair(tmp_path):
     return target
 
 
-def test_actual_encoded_init_over64mib_refuses_before_popen(tmp_path, monkeypatch):
+def test_actual_encoded_init_over64mib_refuses_before_popen(training_directory, tmp_path, monkeypatch):
     from dataclasses import replace
 
     import gf_simulator_client.card_instance_tree_scoring_worker as module
     from gf_models.structured_tree_config import TreeResourcesV2
-    target = _oversized_encoded_pair(tmp_path)
+    target = _oversized_encoded_pair(training_directory, tmp_path)
     model = replace(ConfiguredTreeModelV3(), resources=TreeResourcesV2(max_owned_bytes=8*1024**3))
     spawned = []
     monkeypatch.setattr(module.subprocess, 'Popen', lambda *a, **kw: spawned.append(True) or pytest.fail('encoded64MiB must reject before Popen'))
@@ -368,8 +369,7 @@ def test_actual_encoded_init_over64mib_refuses_before_popen(tmp_path, monkeypatc
     assert not spawned and MAX_FRAME_BYTES == 64*1024**2
 
 
-def test_initial_cumulative_budget_rejects_before_encoding_and_spawn(monkeypatch):
-    require_current_external_pair(PAIR)
+def test_initial_cumulative_budget_rejects_before_encoding_and_spawn(training_directory, monkeypatch):
     from dataclasses import replace
 
     import gf_simulator_client.card_instance_tree_scoring_worker as module
@@ -379,14 +379,14 @@ def test_initial_cumulative_budget_rejects_before_encoding_and_spawn(monkeypatch
     model = replace(base, resources=TreeResourcesV2(max_owned_bytes=minimal+2*1024**2))
     monkeypatch.setattr(module.subprocess, 'Popen', lambda *a, **kw: pytest.fail('joint admission must precede spawn'))
     with pytest.raises(ContractError, match='resource admission|reservation'):
-        CardInstanceTreeScoringWorker(PAIR, model, ACTIONS, 17, 1, 'x', input_scope=COMPONENT,
+        CardInstanceTreeScoringWorker(training_directory, model, ACTIONS, 17, 1, 'x', input_scope=COMPONENT,
             ledger=ReservationLedger(), deadline=time.monotonic()+60)
 
 
-def test_bootstrap_managed_model_mismatch_rejects_before_native_load():
+def test_bootstrap_managed_model_mismatch_rejects_before_native_load(training_directory):
     from gf_simulator_client import framing
     async def packet():
-        scorer = worker()
+        scorer = worker(training_directory)
         try:
             return dict(scorer._transport.initial)
         finally:
@@ -399,12 +399,12 @@ def test_bootstrap_managed_model_mismatch_rejects_before_native_load():
     assert reply['worker_error'] == 'ContractError' and 'argv/model resource equality' in reply['message']
 
 
-def test_timeout_reaps_owned_io_and_keeps_parent_state_uncommitted(monkeypatch):
+def test_timeout_reaps_owned_io_and_keeps_parent_state_uncommitted(training_directory, monkeypatch):
     import threading
 
     frame, _, delta, table = fact()
     async def run():
-        ledger = ReservationLedger(); scorer = worker(ledger=ledger)
+        ledger = ReservationLedger(); scorer = worker(training_directory, ledger=ledger)
         released = threading.Event()
         actual_read = scorer._transport._read_reply
         actual_close = scorer._transport._close_owned
@@ -431,9 +431,9 @@ def test_timeout_reaps_owned_io_and_keeps_parent_state_uncommitted(monkeypatch):
     asyncio.run(run())
 
 
-def test_cancelled_close_waits_for_same_cleanup_task_and_never_resets_budget(monkeypatch):
+def test_cancelled_close_waits_for_same_cleanup_task_and_never_resets_budget(training_directory, monkeypatch):
     async def run():
-        ledger = ReservationLedger(); scorer = worker(ledger=ledger)
+        ledger = ReservationLedger(); scorer = worker(training_directory, ledger=ledger)
         await scorer.initialize()
         actual = scorer._transport._close_owned
         entered, release = asyncio.Event(), asyncio.Event()
@@ -451,10 +451,9 @@ def test_cancelled_close_waits_for_same_cleanup_task_and_never_resets_budget(mon
     asyncio.run(run())
 
 
-def test_changed_retained_pair_before_initialization_never_loads_child(tmp_path):
-    require_current_external_pair(PAIR)
+def test_changed_retained_pair_before_initialization_never_loads_child(training_directory, tmp_path):
     import shutil
-    target = tmp_path/'pair'; shutil.copytree(PAIR, target)
+    target = tmp_path/'pair'; shutil.copytree(training_directory, target)
     async def run():
         ledger = ReservationLedger()
         scorer = CardInstanceTreeScoringWorker(target, ConfiguredTreeModelV3(), ACTIONS, 17, 1, 'x',
@@ -468,7 +467,7 @@ def test_changed_retained_pair_before_initialization_never_loads_child(tmp_path)
     asyncio.run(run())
 
 
-def test_actor2_multiple_prefixes_duplicate_cards_fog_and_zero_decision_lifetime():
+def test_actor2_multiple_prefixes_duplicate_cards_fog_and_zero_decision_lifetime(training_directory):
     import copy
     from dataclasses import replace
 
@@ -498,7 +497,7 @@ def test_actor2_multiple_prefixes_duplicate_cards_fog_and_zero_decision_lifetime
                                            purpose='component', synthetic_capacity=False)
         facts.append((frame, delta, table))
     async def run():
-        scorer = worker(actor=2, episode=bank.episode)
+        scorer = worker(training_directory, actor=2, episode=bank.episode)
         try:
             for frame, delta, table in facts:
                 result = await scorer.score_original(frame, delta, table)
@@ -506,17 +505,17 @@ def test_actor2_multiple_prefixes_duplicate_cards_fog_and_zero_decision_lifetime
             assert scorer._count == 2 and scorer._view.boundary == bank.boundary
         finally:
             await scorer.close()
-        empty = worker(actor=2, episode='zero-endpoint')
+        empty = worker(training_directory, actor=2, episode='zero-endpoint')
         await empty.initialize(); await empty.close()
         assert empty._count == 0 and empty._view is None
     asyncio.run(run())
 
 
-def test_ready_binding_mismatch_and_foreign_prefix_are_cleanup_only(monkeypatch):
+def test_ready_binding_mismatch_and_foreign_prefix_are_cleanup_only(training_directory, monkeypatch):
     from gf_common.structured import event_delta
     frame, _, delta, table = fact()
     async def run():
-        scorer = worker(); original = scorer._transport._roundtrip
+        scorer = worker(training_directory); original = scorer._transport._roundtrip
         async def wrong(payload):
             result = await original(payload)
             result['binding']['resources']['max_owned_bytes'] += 1
@@ -528,7 +527,7 @@ def test_ready_binding_mismatch_and_foreign_prefix_are_cleanup_only(monkeypatch)
             assert not scorer._initialized and scorer._count == 0
         finally:
             await scorer.close()
-        scorer = worker()
+        scorer = worker(training_directory)
         foreign = event_delta(delta.actor, delta.episode, delta.start, '0'*64, list(delta.events), layout=LAYOUT)
         try:
             with pytest.raises(ContractError, match='continuity'):

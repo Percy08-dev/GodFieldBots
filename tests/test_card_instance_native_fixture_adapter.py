@@ -22,6 +22,8 @@ from tests.card_instance_tree_fixture_support import (
 from tests.card_instance_tree_fixture_support import (
     require_current_external_pair as _require_current_external_pair,
 )
+from tests.test_card_instance_tree_artifacts import actual_dataset as actual_dataset
+from tests.test_card_instance_tree_artifacts import trained as trained
 from tests.test_card_instance_tree_fixture import copied
 
 pytest_plugins = ('tests.test_card_instance_tree_fixture',)
@@ -792,12 +794,13 @@ def test_facade_health_is_readonly_snapshot_with_actual_process_returncode():
     assert worker.health == {'exit_code':-15,'returncode':-15}
 
 
-def test_real_component_scorer_close_records_actual_process_returncode():
+def test_real_component_scorer_close_records_actual_process_returncode(trained):
     from gf_training.native_card_instance_fixture import _FacadeLoop
-    from tests.test_card_instance_tree_scoring_worker import PAIR, worker
-    _require_current_external_pair(PAIR)
+    from tests.test_card_instance_tree_scoring_worker import worker
+
+    directory, _ = trained
     with _FacadeLoop() as loop:
-        loop.worker = worker()
+        loop.worker = worker(directory)
         loop.run(loop.worker.initialize())
         loop.close_worker()
         assert loop.workers_closed == 1 and loop.worker is None
