@@ -2349,15 +2349,23 @@ pub(crate) fn runtime_receipt(
     value.require("schema_version")?.integer(schema, schema)?;
     contract(expected, profile.frame_contract())?;
     let build = value.require("build")?;
-    let parsed;
+    let build_fields = [
+        "binary_sha256",
+        "spec_inventory_sha256",
+        "change_inventory_sha256",
+        "spec_files",
+        "change_files",
+    ];
+    build.closed(&build_fields, &[])?;
     if let Some(release) = profile.v3_release() {
-        require(build == release, "runtime approved v3 release mismatch")?;
+        for key in build_fields {
+            require(
+                build.require(key)? == release.require(key)?,
+                "runtime approved v3 release mismatch",
+            )?;
+        }
     } else {
-        parsed = pins(budget, control)?;
-        build.closed(
-            &["binary_sha256", "spec_inventory_sha256", "change_inventory_sha256", "spec_files", "change_files"],
-            &[],
-        )?;
+        let parsed = pins(budget, control)?;
         for (key, pin) in [
             ("binary_sha256", "approved_binary_sha256"),
             ("change_inventory_sha256", "approved_change_sha256"),
@@ -2566,7 +2574,9 @@ mod full_validation_tests {
             let receipt = &mut header["runtime_evidence"];
             receipt["schema_version"] = json::integer(2);
             receipt["action_contract"] = action.clone();
-            receipt["build"] = served.clone();
+            for (key, value) in receipt["build"].as_object_mut().unwrap() {
+                *value = served.require(key).unwrap().clone();
+            }
             receipt["source"]["dirty"] = Value::Bool(false);
             receipt["source"]["revision"] = action["simulator_revision"].clone();
             receipt["source"]["spec_files"] = served["spec_files"].clone();
@@ -2625,6 +2635,47 @@ mod full_validation_tests {
             let mut mixed = storage["runtime_evidence"].clone();
             mixed[key] = header["runtime_evidence"][key].clone();
             assert!(runtime_receipt(&mixed, &b, &c).is_err(), "{key}");
+        }
+        for profile in [
+            WireProfile::DefenseV3,
+            WireProfile::DefenseV3Storage,
+            WireProfile::DefenseV3SharedServer,
+        ] {
+            let receipt = make_header(profile)["runtime_evidence"].clone();
+            runtime_receipt(&receipt, &b, &c).unwrap();
+
+            for key in ["contract", "simulator_revision"] {
+                let mut extra = receipt.clone();
+                extra["build"][key] = profile.v3_release().unwrap()[key].clone();
+                assert!(runtime_receipt(&extra, &b, &c).is_err(), "{key}");
+            }
+            for key in receipt["build"].as_object().unwrap().keys() {
+                let mut missing = receipt.clone();
+                missing["build"].as_object_mut().unwrap().remove(key);
+                assert!(runtime_receipt(&missing, &b, &c).is_err(), "missing {key}");
+                let mut wrong = receipt.clone();
+                wrong["build"][key] = Value::Null;
+                assert!(runtime_receipt(&wrong, &b, &c).is_err(), "wrong {key}");
+            }
+
+            let wrong_hash = json::text(&"0".repeat(64));
+            let mut changed = receipt.clone();
+            changed["build"]["binary_sha256"] = wrong_hash.clone();
+            changed["binary"]["sha256"] = wrong_hash.clone();
+            changed["executed"]["sha256"] = wrong_hash.clone();
+            assert!(runtime_receipt(&changed, &b, &c).is_err(), "coordinated binary hash change");
+
+            let mut changed = receipt.clone();
+            changed["source"]["revision"] = json::text(&"0".repeat(40));
+            assert!(runtime_receipt(&changed, &b, &c).is_err(), "foreign source revision");
+
+            let mut changed = receipt.clone();
+            changed["source"]["dirty"] = Value::Bool(true);
+            assert!(runtime_receipt(&changed, &b, &c).is_err(), "dirty source");
+
+            let mut changed = receipt.clone();
+            changed["executed"]["sha256"] = wrong_hash;
+            assert!(runtime_receipt(&changed, &b, &c).is_err(), "foreign executed hash");
         }
     }
 
