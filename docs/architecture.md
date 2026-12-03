@@ -1383,6 +1383,11 @@ concurrency and audit workers from version 4 with the base and output paths
 from version 2. The catalog checks the byte-identical version 2 archive and
 applies independent pins to both entries after the transition.
 
+[ADR0116](adr/0116-grouped-v7-primary-attack-order.md) prunes v7 primary attack
+miracles after an additional attack miracle or Aura using the existing slot
+mask traversal. Model5 W8 preset version 6 pins the corrected Native wheel;
+earlier presets retain their originally recorded generator and binary bindings.
+
 Use TOML/dataclasses with closed schemas and explicit type/domain checks.
 Reject unknown keys, bool-as-int, nonfinite numbers, unknown versions, bad
 references/cycles, unsupported models and model/training mismatches before I/O.

@@ -4,6 +4,7 @@
 たとえば `hpo/mlp-convergence` の版1は旧1,000更新設定、版2は Model5 W8・グループ探索 v7、
 版3は同じモデルと評価編成を Rust・共有 CUDA バッチ推論で実行する設定、
 版4はこの構成に Rust での保存済み原本監査を加えた設定、版5は版2のファイル名と保存先で同じ評価設定を使う構成を指す。
+版6は v7 の攻撃順序を修正した Native wheel を専用の uv 環境で固定する。
 プリセットの版は TOML の `schema_version`、モデルの版、Simulator リビジョンとは独立している。
 
 | 台帳の種別 | 実行する設定 | 入口 |
@@ -19,7 +20,8 @@
 Native 評価に対応するモデルの新規 HPO プリセットでは、Rust の対戦ランタイムと
 共有 CUDA バッチ推論を標準の評価経路にする。Eval8 を保存する場合は、対応する Native wheel と
 `operating.checkpoint_evaluation.audit_workers` を指定し、保存後監査にも Rust を使う。
-Model5 の収束診断では、版5の明示設定を後継版に引き継ぐ。
+Model5 W8 の新規 HPO では、攻撃順序を修正した v7 を使う。旧列挙は新規実行では非推奨とし、
+公開済み設定の検証には、それぞれの版の生成器と Native wheel を使う。
 Python の Fresh 評価は、公開済みの旧版の実行と比較に使う。
 [評価ランタイムの実測](../docs/verification/model5-v7-native-batched-evaluation.md) · [保存後監査の実測](../docs/adr/0112-rust-eval8-saved-audit.md)
 

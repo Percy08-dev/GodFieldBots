@@ -312,6 +312,89 @@ fn turn_join_preserves_wand_aura_mirage_and_adjacent_cost_cut_orders() {
 }
 
 #[test]
+fn v7_keeps_primary_miracles_before_additional_attack_boundaries() {
+    let (mut input, mut config, costs) = discard_fixture();
+    input.targets = vec!["opponent".into()];
+    input.mp = 24;
+    input.can_discard = false;
+    input.cards = vec![
+        perceived_card(0, "thunder", "miracles", "", "weapon", &["weapon"]),
+        perceived_card(
+            1,
+            "fireball",
+            "miracles",
+            "",
+            "additional_weapon",
+            &["additional_attack"],
+        ),
+        perceived_card(2, "thunder", "miracles", "", "weapon", &["weapon"]),
+        perceived_card(
+            3,
+            "aura",
+            "miracles",
+            "doubleAtk",
+            "attack_support",
+            &["additional_attack"],
+        ),
+        perceived_card(
+            4,
+            "mirage",
+            "miracles",
+            "attackEveryEnemy",
+            "attack_support",
+            &["additional_attack"],
+        ),
+        perceived_card(5, "spiritual-staff", "weapons", "cutCost", "", &["weapon"]),
+    ];
+    input.cards[3].attack = 0;
+    input.cards[4].attack = 0;
+    input.usable = vec![true; input.cards.len()];
+    config.max_candidates = 512;
+    config.max_temporary_candidates = 512;
+
+    let (legacy, v6) = run(&input, &config, &costs);
+    config.generator = GROUPED_GENERATOR_V7.into();
+    let (rows, v7) = run(&input, &config, &costs);
+    assert!(v6.complete && v7.complete);
+
+    let play = |refs: &[usize]| Proposal::new("play_sequence", "opponent", refs.to_vec());
+    for refs in [&[0, 1, 2][..], &[0, 3, 2], &[0, 1, 5, 2]] {
+        assert!(
+            legacy.contains(&play(refs)),
+            "missing legacy fixture {refs:?}"
+        );
+        assert!(!rows.contains(&play(refs)), "illegal v7 order {refs:?}");
+    }
+    for refs in [
+        &[0, 2, 1][..],
+        &[2, 0, 1],
+        &[0, 2, 3],
+        &[0, 4, 2],
+        &[0, 1, 5],
+        &[0, 5, 2, 1],
+    ] {
+        assert!(rows.contains(&play(refs)), "missing v7 order {refs:?}");
+    }
+    let follows_boundary = |refs: &[usize]| {
+        let mut has_boundary = false;
+        for &slot in refs {
+            if has_boundary && matches!(slot, 0 | 2) {
+                return true;
+            }
+            has_boundary |= matches!(slot, 1 | 3);
+        }
+        false
+    };
+    let expected: HashSet<_> = legacy
+        .into_iter()
+        .filter(|row| row.kind != "play_sequence" || !follows_boundary(&row.refs))
+        .collect();
+    assert_eq!(rows, run(&input, &config, &costs).0);
+    assert_eq!(HashSet::from_iter(rows), expected);
+    assert!(v7.attempts < v6.attempts);
+}
+
+#[test]
 fn defense_join_preserves_rainbow_priority_and_ambiguous_hybrid_evidence() {
     let (mut input, mut config, costs) = discard_fixture();
     input.choice = "defense".into();

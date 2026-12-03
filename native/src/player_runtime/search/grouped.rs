@@ -109,19 +109,28 @@ struct Roles {
     follow: u32,
     follow_miracle: u32,
     weapon_miracles: u32,
+    additional_attack_boundary: u32,
     cost_cut: u32,
 }
 
 impl Roles {
     fn new(s: &Space<'_>, family: Family) -> Self {
         let mut roles = Self::default();
+        let order_primary_miracles =
+            family == Family::Offense && s.config.generator == GROUPED_GENERATOR_V7;
         for &slot in s.choices(family) {
             let card = &s.input.cards[slot];
             let bit = slot_bit(slot);
             if card.ability == "cutCost" {
                 roles.cost_cut |= bit;
             }
-            match role(card, family) {
+            let slot_role = role(card, family);
+            if order_primary_miracles
+                && matches!(slot_role, Some(Role::AdditionalMiracle | Role::Aura))
+            {
+                roles.additional_attack_boundary |= bit;
+            }
+            match slot_role {
                 Some(Role::Weapon | Role::FirstDefense | Role::Solo) => roles.roots |= bit,
                 Some(Role::AdditionalArtifact | Role::Wand | Role::Defense) => {
                     roles.roots |= bit;
@@ -164,7 +173,8 @@ impl Roles {
 
 struct Ordered {
     family: Family,
-    maximum: usize,
+    // Space already caps the prefix length at SLOTS.
+    maximum: u32,
     roles: Roles,
     roots: u32,
     rotation: u32,
@@ -184,7 +194,7 @@ impl Ordered {
         };
         Self {
             family,
-            maximum,
+            maximum: maximum as u32,
             roles: Roles::new(s, family),
             roots: 0,
             rotation: 0,
@@ -219,8 +229,15 @@ impl Ordered {
         } else {
             0
         };
-        self.available[self.depth] = if self.depth + 1 < self.maximum {
-            (self.followers | cut) & !self.used & !lower.map_or(0, |mask| mask[slot])
+        self.available[self.depth] = if self.depth + 1 < self.maximum as usize {
+            // Additional miracles and Aura close the primary-miracle prefix.
+            let blocked_miracles = if self.used & self.roles.additional_attack_boundary != 0 {
+                self.roles.weapon_miracles
+            } else {
+                0
+            };
+            (self.followers | cut)
+                & !(self.used | blocked_miracles | lower.map_or(0, |mask| mask[slot]))
         } else {
             0
         };
@@ -593,7 +610,7 @@ fn precount_grouped(
         } else {
             s.input.targets.len() as u64
         };
-        for depth in 1..=ordered.maximum.min(size) {
+        for depth in 1..=(ordered.maximum as usize).min(size) {
             let complete = mul(&[prefixes, targets]);
             t.prefixes = add(&[t.prefixes, prefixes]);
             t.add(
