@@ -48,7 +48,7 @@ Native HPO6 の `operating.checkpoint_evaluation.audit_workers` で新経路を�
 予算の残りから貸し出す。Pack を各1回展開することは、同じ100組を使ったペア監査の計測で確認した。
 破損、候補の欠損や余分、席の不整合、予算超過、中断の回帰試験も実施した。
 
-[収束診断の版4](../../configs/hpo/model5-w8-grouped-v7-native-audit.toml)で監査8ワーカーを採用する。
+当時の収束診断の版4で監査8ワーカーを採用した。[現行の起動入口と版4の参照先](0117-model5-v7-canonical-fixed-preset.md)
 対戦の同時実行数は版3と同じ16組、評価は100シードで席を交換した200試合とする。
 版4の uv 環境を同期し、1更新・各評価4試合の短縮実行で G0、最終D、Optuna の `COMPLETE` を確認した。
 `hpo watch` が出力した TensorBoard で学習1更新、G0、最終評価を取得し、監視前後の制御ファイルのハッシュも確認した。

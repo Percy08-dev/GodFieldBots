@@ -49,13 +49,41 @@ _ADR_STATUS = re.compile(
 
 
 _MODEL5_V2 = ("hpo", "mlp-convergence", 2)
+_MODEL5_V3 = ("hpo", "mlp-convergence", 3)
 _MODEL5_V4 = ("hpo", "mlp-convergence", 4)
 _MODEL5_V5 = ("hpo", "mlp-convergence", 5)
+_MODEL5_V6 = ("hpo", "mlp-convergence", 6)
 _MODEL5_DEFAULT = "configs/hpo/model5-w8-grouped-v7.toml"
 _MODEL5_ARCHIVE = "configs/hpo/model5-w8-grouped-v7-v2.toml"
+_MODEL5_NATIVE_EVAL = "configs/hpo/model5-w8-grouped-v7-native-eval.toml"
+_MODEL5_NATIVE_AUDIT = "configs/hpo/model5-w8-grouped-v7-native-audit.toml"
+_MODEL5_ATTACK_ORDER = "configs/hpo/model5-w8-grouped-v7-attack-order.toml"
 _MODEL5_V2_SHA = "9189ea16ccae689dcf9d5f15b871060ccd45e460340dd2efdc1b266097a7aaf0"
 _MODEL5_V5_SHA = "ac1248f74d2e06d7b480f5a95b1117dc1ef9cb8be499da26ae10c67934404e3a"
+_MODEL5_V6_SHA = "a6279784f3295b2224124fa0db7b12e2d8799946a721d98493beba6601cf8140"
+_MODEL5_FIXED_SHA = "3cf7dcea8f9ded0cd55466f62f2afaa05a51c6a73f315d9964d1c0e24a840524"
 _MODEL5_TRANSITION_ADR = "docs/adr/0113-model5-v7-default-entry-transition.md"
+_MODEL5_RETIREMENT_ADR = "docs/adr/0117-model5-v7-canonical-fixed-preset.md"
+_MODEL5_FIXED_SUPPORT = {
+    "configs/uv/model5-v7-attack-order/pyproject.toml": "824050a2ff4660790c55a3d5b79dde91dadb3fbee689e9eaf5147696db1cd747",
+    "configs/uv/model5-v7-attack-order/uv.lock": "5bfc808d6bc32390f3d486bc88fabb5fa4a30eba68acf0f0d517fb54bd250b1a",
+}
+_MODEL5_RETIRING_RELEASES = {
+    _MODEL5_V2: {_MODEL5_ARCHIVE, _MODEL5_DEFAULT},
+    _MODEL5_V3: {_MODEL5_NATIVE_EVAL},
+    _MODEL5_V4: {_MODEL5_NATIVE_AUDIT},
+    _MODEL5_V5: {_MODEL5_DEFAULT},
+}
+_MODEL5_RETIRED_FILES = {
+    _MODEL5_ARCHIVE, _MODEL5_NATIVE_EVAL, _MODEL5_NATIVE_AUDIT, _MODEL5_ATTACK_ORDER,
+    "configs/experiments/hpo-rust-model5-w8-grouped-v7-native-eval-base.toml",
+    "configs/experiments/hpo-rust-model5-w8-grouped-v7-native-audit-base.toml",
+} | {
+    f"configs/uv/{project}/{name}"
+    for project in ("model5-v7", "model5-v7-native-eval", "model5-v7-native-audit")
+    for name in ("pyproject.toml", "uv.lock")
+}
+
 
 @dataclass(frozen=True)
 class PresetInspection:
@@ -311,7 +339,7 @@ def _model5_transition_base(root: Path, base: PresetCatalog, catalog: PresetCata
     if (original is None or original.entry != _MODEL5_DEFAULT
             or base.files.get(_MODEL5_DEFAULT) != _MODEL5_V2_SHA
             or _MODEL5_ARCHIVE in base.files or _MODEL5_V5 in base.releases
-            or predecessor is None or predecessor.entry != "configs/hpo/model5-w8-grouped-v7-native-audit.toml"):
+            or predecessor is None or predecessor.entry != _MODEL5_NATIVE_AUDIT):
         return base
     archived = replace(original, entry=_MODEL5_ARCHIVE)
     replacement = replace(predecessor, version=5, entry=_MODEL5_DEFAULT)
@@ -329,12 +357,50 @@ def _model5_transition_base(root: Path, base: PresetCatalog, catalog: PresetCata
     return PresetCatalog(base.releases | {_MODEL5_V2: archived}, files)
 
 
+def _model5_retirement_base(root: Path, base: PresetCatalog, catalog: PresetCatalog) -> PresetCatalog | None:
+    """Project only the historical releases and files retired by ADR0117."""
+    fixed = catalog.releases.get(_MODEL5_V6)
+    if fixed is None or fixed.entry != _MODEL5_DEFAULT:
+        return None
+    previous = base.releases.get(_MODEL5_V6)
+    _check_adr(root, _MODEL5_RETIREMENT_ADR, historical=previous == fixed, change="Model5 preset retirement")
+    if fixed.removed_features != {"standalone-pause-resume": "docs/adr/0105-grouped-v7-checkpoint-evaluation.md"}:
+        raise ContractError(f"{fixed.entry}: retain the approved Model5 feature removal")
+    if set(fixed.support_files) != set(_MODEL5_FIXED_SUPPORT):
+        raise ContractError(f"{fixed.entry}: use the approved Model5 uv project")
+    for path, sha in {_MODEL5_DEFAULT: _MODEL5_FIXED_SHA, **_MODEL5_FIXED_SUPPORT}.items():
+        if catalog.files.get(path) != sha:
+            raise ContractError(f"{path}: pin differs from the fixed Model5 release approved by ADR0117")
+    if base.files.get(_MODEL5_DEFAULT) not in (None, _MODEL5_V2_SHA, _MODEL5_V5_SHA, _MODEL5_FIXED_SHA):
+        raise ContractError(f"{fixed.entry}: cannot replace an unrecognized existing preset file pin")
+    if (previous is not None and previous != fixed
+            and (previous != replace(fixed, entry=_MODEL5_ATTACK_ORDER, removed_features={})
+                 or base.files.get(_MODEL5_ATTACK_ORDER) != _MODEL5_V6_SHA)):
+        raise ContractError(f"{fixed.entry}: cannot replace an unrecognized existing Model5 release")
+    for key, entries in _MODEL5_RETIRING_RELEASES.items():
+        prior = base.releases.get(key)
+        if prior is not None and prior.entry not in entries:
+            raise ContractError(f"{prior.entry}: cannot retire an unrecognized existing Model5 release")
+        if key in catalog.releases:
+            raise ContractError(f"{catalog.releases[key].entry}: retired Model5 presets must stay in Git history")
+    for path in sorted(_MODEL5_RETIRED_FILES):
+        if (root / path).exists() or (root / path).is_symlink():
+            raise ContractError(f"{path}: retired Model5 files must stay in Git history")
+    return PresetCatalog(
+        {key: release for key, release in base.releases.items() if key not in _MODEL5_RETIRING_RELEASES}
+        | {_MODEL5_V6: fixed},
+        {path: sha for path, sha in base.files.items() if path not in _MODEL5_RETIRED_FILES}
+        | {_MODEL5_DEFAULT: _MODEL5_FIXED_SHA},
+    )
+
+
 def check_catalog(root: Path, *, base_ref: str = "HEAD") -> PresetCatalog:
     """Verify immutable releases and report the checked catalog."""
     root = root.resolve()
     catalog = _parse_catalog(_file_path(root, CATALOG).read_bytes())
     base = _base_catalog(root, base_ref)
-    expected = _model5_transition_base(root, base, catalog)
+    retirement = _model5_retirement_base(root, base, catalog)
+    expected = retirement if retirement is not None else _model5_transition_base(root, base, catalog)
     for key, release in expected.releases.items():
         if catalog.releases.get(key) != release:
             raise ContractError(f"{release.entry}: existing preset release may not change or disappear")
@@ -344,7 +410,8 @@ def check_catalog(root: Path, *, base_ref: str = "HEAD") -> PresetCatalog:
 
     seen: set[str] = set()
     for release in catalog.releases.values():
-        prev = catalog.releases.get((release.kind, release.lineage, release.version - 1))
+        previous_version = 1 if retirement is not None and release.key == _MODEL5_V6 else release.version - 1
+        prev = catalog.releases.get((release.kind, release.lineage, previous_version))
         if release.version != 1 and prev is None:
             raise ContractError(f"{release.entry}: versions must be consecutive beginning with 1")
         removed = set(prev.features if prev else ()) - set(release.features)
@@ -353,7 +420,8 @@ def check_catalog(root: Path, *, base_ref: str = "HEAD") -> PresetCatalog:
         for adr in release.removed_features.values():
             _check_adr(root, adr, historical=release.key in base.releases)
         inspected = inspect_preset(root, release.kind, release.entry, release.support_files)
-        if expected is not base and release.key != _MODEL5_V5 and _MODEL5_DEFAULT in inspected.files:
+        if (retirement is None and expected is not base and release.key != _MODEL5_V5
+                and _MODEL5_DEFAULT in inspected.files):
             raise ContractError(f"{release.entry}: transitioned Model5 entry is reserved for v5")
         if inspected.features != release.features:
             raise ContractError(f"{release.entry}: features must match actual capabilities {list(inspected.features)}")

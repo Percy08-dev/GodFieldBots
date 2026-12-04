@@ -4,6 +4,8 @@
 - Date: 2026-12-03
 - Decision owner: root
 
+Model5 v7 HPO の廃止と入口の置き換えには [ADR0117](0117-model5-v7-canonical-fixed-preset.md) を適用する。
+
 ## 背景
 
 学習と HPO の実行記録は、入力設定のパスと SHA-256、正規化した実効設定を記録する。

@@ -52,4 +52,4 @@ Fresh 8組より評価全体を73.6%短縮した。Rust 8組と16組の確定時
   [v3 専用環境の実行記録](/mnt/gf_data/gfb-native-eval-verification-OVBIVy/release-smoke/result.json)
 - `tools/check_config_presets.py --base-ref c464dd3` は HPO 23版、通常訓練19版、
   90ファイルの照合を通過した。設定・集計・ブラウザ監視の対象回帰試験167件も成功した。
-  [v3 の起動設定](../../configs/hpo/model5-w8-grouped-v7-native-eval.toml)
+  [現行の起動入口と v3 の参照先](../adr/0117-model5-v7-canonical-fixed-preset.md)

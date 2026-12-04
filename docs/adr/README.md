@@ -14,6 +14,8 @@
 
 ## 一覧
 
+[0117](0117-model5-v7-canonical-fixed-preset.md) — Model5 v7 HPO の入口を修正版に統一する。
+
 [0109](0109-native-hpo-campaign-progress.md) — Native HPO6 キャンペーンを既存の進捗監視につなぐ。
 
 [0108](0108-versioned-config-presets.md) — HPO と通常訓練のプリセットを版管理し、後方互換性と機能削除の決定を検査する。

@@ -409,13 +409,6 @@ configs/uv/model5-v7-attack-order/.venv/bin/gf-bots hpo watch \
 [設計と検証](adr/0109-native-hpo-campaign-progress.md)
 
 監視側に TensorBoard があると、対話端末の同じコマンドでブラウザ用 URL が表示されます。
-公開済みの v2 の保存済み run は、TensorBoard を入れた別の監視環境から v2 の保存先を指定できます。
-
-```sh
-uv sync --locked --inexact --extra tensorboard
-uv run --no-sync gf-bots hpo watch \
-  --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7/parents/campaign
-```
 
 **Overview** で現在の学習・評価フェーズ、評価点、保存済み試合数と観測時刻を確認できます。
 **Time Series** は親 run ごとに確定済み PPO 更新と、確定したチェックポイント・最終評価の
@@ -645,7 +638,10 @@ Model5 W8・グループ探索 v7 の新規キャンペーンには、攻撃候�
 Rust の対戦ランタイムと共有 CUDA バッチ推論を使います。同じ100シードで席を交換し、各評価点で200試合を
 最大16組ずつ実行します。定期評価は更新0・1・10・50・100・200・350・500・750・1,000で行います。
 `operating.checkpoint_evaluation.audit_workers = 8` は保存後監査の並列数を指定します。
-[版6プリセット](../configs/hpo/model5-w8-grouped-v7-attack-order.toml) · [攻撃順序の修正](adr/0116-grouped-v7-primary-attack-order.md)
+[版6プリセット](../configs/hpo/model5-w8-grouped-v7.toml) · [入口の統一](adr/0117-model5-v7-canonical-fixed-preset.md)
+
+保存先 `/mnt/gf_data/ppo-hpo/model5-w8-grouped-v7` は版5と共通です。既存の run がある場合は、
+稼働していないことを確認して出力ディレクトリを別名に退避してから `--mode fresh` で起動します。
 
 TensorBoard 付きの環境を同期し、リポジトリ直下で起動します。
 
@@ -653,7 +649,7 @@ TensorBoard 付きの環境を同期し、リポジトリ直下で起動しま�
 uv sync --locked --project configs/uv/model5-v7-attack-order --extra tensorboard
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   configs/uv/model5-v7-attack-order/.venv/bin/gf-bots hpo run \
-  --config configs/hpo/model5-w8-grouped-v7-attack-order.toml \
+  --config configs/hpo/model5-w8-grouped-v7.toml \
   --mode fresh --progress plain
 ```
 
@@ -664,16 +660,8 @@ configs/uv/model5-v7-attack-order/.venv/bin/gf-bots hpo watch \
   --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7/parents/campaign
 ```
 
-版3〜5で作成したキャンペーンには、実行記録と一致するプリセットのパスと専用 uv 環境を使います。
-版6は版5と同じ保存先を使います。新規起動には空の保存先が必要です。
-[v3 プリセット](../configs/hpo/model5-w8-grouped-v7-native-eval.toml) · [v4 プリセット](../configs/hpo/model5-w8-grouped-v7-native-audit.toml) · [v5 プリセット](../configs/hpo/model5-w8-grouped-v7.toml)
-
-Python の Fresh 評価は旧版の実行と比較に使います。評価の `runtime` を省略したときは、従来の
-Fresh 経路が選ばれます。版2を新たに再現する場合は専用 uv 環境 `configs/uv/model5-v7` から
-`--config configs/hpo/model5-w8-grouped-v7-v2.toml` を指定します。
-版2のコメントにある `env -u` は、既に設定した `GF_BOTS_PERFORMANCE_*` をその実行だけ解除するときに使います。
-端末の `--progress plain` と性能診断の設定は独立しています。
-[v2 プリセット](../configs/hpo/model5-w8-grouped-v7-v2.toml) · [入口の移行記録](adr/0113-model5-v7-default-entry-transition.md)
+今回の入口統一より前の実行を再現・再開する場合は、記録された設定パス、Git リビジョンと実行環境を使います。
+[過去の起動設定の参照先](adr/0117-model5-v7-canonical-fixed-preset.md)
 
 ### キャンペーンの基本コマンド
 

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
+import tarfile
 import tomllib
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +23,9 @@ OLD_HPO = "configs/hpo/mlp-256-convergence-1000-v3-startup-v2.toml"
 V7_HPO = "configs/hpo/model5-w8-grouped-v7-v2.toml"
 MODEL5_DEFAULT = "configs/hpo/model5-w8-grouped-v7.toml"
 MODEL5_TRANSITION_ADR = "docs/adr/0113-model5-v7-default-entry-transition.md"
+MODEL5_RETIREMENT_ADR = "docs/adr/0117-model5-v7-canonical-fixed-preset.md"
+MODEL5_PRE_RETIREMENT = "612acce3f3248f03c7d50ac390fc9b888023dd15"
+MODEL5_FIXED_UV_LOCK = "configs/uv/model5-v7-attack-order/uv.lock"
 V7_BASE = "configs/experiments/hpo-rust-model5-w8-grouped-v7-base.toml"
 ADR = "docs/adr/0105-grouped-v7-checkpoint-evaluation.md"
 
@@ -35,6 +41,23 @@ def _git(root: Path, *args: str) -> None:
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     shutil.copytree(ROOT / "configs", tmp_path / "configs", ignore=shutil.ignore_patterns(".*"))
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "commit", "--allow-empty", "-qm", "initial checkout")
+    return tmp_path
+
+
+@pytest.fixture
+def model5_legacy_repo(tmp_path: Path) -> Path:
+    args = ["git", "archive", MODEL5_PRE_RETIREMENT, "configs"]
+    archive = subprocess.run(args, cwd=ROOT, capture_output=True, check=False)
+    if archive.returncode:
+        shallow = subprocess.run(["git", "rev-parse", "--is-shallow-repository"], cwd=ROOT,
+                                 capture_output=True, check=True)
+        if shallow.stdout.strip() == b"true":
+            pytest.skip("the archived Model5 presets are outside this shallow checkout")
+        archive.check_returncode()
+    with tarfile.open(fileobj=BytesIO(archive.stdout)) as files:
+        files.extractall(tmp_path, filter="data")
     _git(tmp_path, "init", "-q")
     _git(tmp_path, "commit", "--allow-empty", "-qm", "initial checkout")
     return tmp_path
@@ -75,22 +98,22 @@ def test_entry_inspection_distinguishes_hpo_training_and_file_closure() -> None:
     from tools.check_config_presets import inspect_preset
 
     ref = inspect_preset(ROOT, "hpo", OLD_HPO)
-    v7 = inspect_preset(ROOT, "hpo", V7_HPO, ("configs/uv/model5-v7/uv.lock",))
+    v7 = inspect_preset(ROOT, "hpo", MODEL5_DEFAULT, (MODEL5_FIXED_UV_LOCK,))
     train = inspect_preset(ROOT, "training", TRAIN)
     assert "standalone-pause-resume" in ref.features
     assert "standalone-pause-resume" not in v7.features
     assert {"checkpoint-evaluation", "weighted-evaluation-opponents", "native-ppo-source"} <= set(v7.features)
-    assert {V7_HPO, "configs/test-server-startup-v2.toml",
-            "configs/uv/model5-v7/uv.lock"} <= set(v7.files)
+    assert {MODEL5_DEFAULT, "configs/test-server-startup-v2.toml", MODEL5_FIXED_UV_LOCK} <= set(v7.files)
     assert "ppo-training" in train.features
     assert "configs/training/ppo.toml" in train.files
     with pytest.raises(ContractError):
         inspect_preset(ROOT, "training", OLD_HPO)
 
 
-def test_native_batched_evaluation_is_an_additive_successor_capability(repo: Path) -> None:
+def test_native_batched_evaluation_is_an_additive_successor_capability(model5_legacy_repo: Path) -> None:
     from tools.check_config_presets import inspect_preset
 
+    repo = model5_legacy_repo
     predecessor = inspect_preset(repo, "hpo", V7_HPO)
     assert "native-batched-evaluation" not in predecessor.features
     entry = "configs/hpo/model5-w8-native-evaluation-successor.toml"
@@ -104,9 +127,10 @@ def test_native_batched_evaluation_is_an_additive_successor_capability(repo: Pat
     assert set(successor.features) == set(predecessor.features) | {"native-batched-evaluation"}
 
 
-def test_native_saved_evaluation_audit_is_an_additive_v4_capability(repo: Path) -> None:
+def test_native_saved_evaluation_audit_is_an_additive_v4_capability(model5_legacy_repo: Path) -> None:
     from tools.check_config_presets import inspect_preset
 
+    repo = model5_legacy_repo
     catalog = tomllib.loads((repo / CATALOG).read_text())
     release = next(row for row in catalog["hpo"] if row["lineage"] == "mlp-convergence" and row["version"] == 3)
     predecessor = inspect_preset(repo, "hpo", release["entry"])
@@ -199,7 +223,7 @@ def test_release_rejects_default_server_config_symlink(repo: Path) -> None:
 def test_successor_removal_requires_accepted_status_and_keeps_past_approval(repo: Path) -> None:
     from tools.check_config_presets import check_catalog
 
-    first, second = _release(repo, "hpo", OLD_HPO), _release(repo, "hpo", V7_HPO, 2)
+    first, second = _release(repo, "hpo", OLD_HPO), _release(repo, "hpo", MODEL5_DEFAULT, 2)
     rows = {"hpo": [first, second]}
     adr = repo / ADR
     adr.parent.mkdir(parents=True)
@@ -250,9 +274,10 @@ def test_versions_and_existing_git_snapshot(repo: Path) -> None:
 
 
 @pytest.fixture
-def model5_entry_transition(repo: Path) -> tuple[Path, dict[str, list[dict[str, Any]]]]:
+def model5_entry_transition(model5_legacy_repo: Path) -> tuple[Path, dict[str, list[dict[str, Any]]]]:
     from tools.check_config_presets import check_catalog
 
+    repo = model5_legacy_repo
     catalog = tomllib.loads((repo / CATALOG).read_text())
     lineage = [row for row in catalog["hpo"] if row["lineage"] == "mlp-convergence" and row["version"] <= 4]
     releases = {row["version"]: row for row in lineage}
@@ -343,3 +368,43 @@ def test_model5_transition_does_not_waive_other_catalog_checks(
     )
     with pytest.raises(ContractError, match=expected):
         check_catalog(repo, base_ref="pre-transition")
+
+
+def test_model5_fixed_entry_retires_the_old_launch_paths(model5_legacy_repo: Path) -> None:
+    from tools.check_config_presets import check_catalog
+
+    repo = model5_legacy_repo
+    old_entry = (repo / V7_HPO).read_bytes()
+    _git(repo, "add", "configs")
+    _git(repo, "commit", "-qm", "publish prior Model5 presets")
+    shutil.rmtree(repo / "configs")
+    shutil.copytree(ROOT / "configs", repo / "configs", ignore=shutil.ignore_patterns(".*"))
+    shutil.copytree(ROOT / "docs" / "adr", repo / "docs" / "adr")
+
+    result = check_catalog(repo)
+    active = [row for row in result.releases.values() if row.kind == "hpo" and row.lineage == "mlp-convergence"]
+    assert {row.version: row.entry for row in active} == {1: OLD_HPO, 6: MODEL5_DEFAULT}
+
+    catalog = repo / CATALOG
+    original = catalog.read_text()
+    for name, message in ((MODEL5_DEFAULT, "pin differs from the fixed Model5 release"),
+                          (TRAIN, "existing preset file pin")):
+        path = repo / name
+        published = path.read_bytes()
+        edited = published + b"\n# Attempt to repin an edited preset\n"
+        path.write_bytes(edited)
+        catalog.write_text(original.replace(hashlib.sha256(published).hexdigest(), hashlib.sha256(edited).hexdigest()))
+        with pytest.raises(ContractError, match=message):
+            check_catalog(repo)
+        path.write_bytes(published)
+        catalog.write_text(original)
+
+    (repo / V7_HPO).write_bytes(old_entry)
+    with pytest.raises(ContractError, match="retired Model5"):
+        check_catalog(repo)
+    (repo / V7_HPO).unlink()
+
+    adr = repo / MODEL5_RETIREMENT_ADR
+    adr.write_text("# Decision\n\n- Status: Proposed\n")
+    with pytest.raises(ContractError, match="Accepted ADR"):
+        check_catalog(repo)

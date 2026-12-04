@@ -19,6 +19,11 @@ from gf_cli.hpo_config import LoadedHPOConfig
 from gf_common.domain import ContractError, Json, canonical, clone, closed, digest, integer
 from gf_common.hpo_progress import ProgressCallback, observe
 
+# ADR0117 binds this preset recipe and base to the fixed build, across checkout paths.
+_MODEL5_FIXED_RECIPE = "2b5f3fc54da2e9393ded15cf194b370f3520455315f1047fe4e7708b338c1226"
+_MODEL5_FIXED_BASE = "30055b89bea10b7321200c3f3b6420cda9c1f1354678fd35f6436bff2b06c989"
+_MODEL5_FIXED_NATIVE_SOURCE = "40e3a332e4213139c3d2c3393edfa09943b9b5b5a9a76de191f857440295cd73"
+
 
 class _ScheduledSeedDoesNotFit(TimeoutError):
     """A fresh seed missed the soft budget before publishing anything."""
@@ -375,6 +380,17 @@ class PreparedCampaign:
         raise TypeError('actual campaign factory owner cannot be copied/serialized')
 
 
+def _is_fixed_model5_preset(loaded: LoadedHPOConfig) -> bool:
+    recipe = {key: value for key, value in loaded.effective.items()
+              if key not in {'base_experiment', 'base_config_sha256'}}
+    if digest(recipe) != _MODEL5_FIXED_RECIPE:
+        return False
+    # The packaged TestServer config is resolved inside each checkout.
+    base = loaded.base.effective
+    server = base['server']
+    return digest({**base, 'server': {**server, 'config': Path(server['config']).name}}) == _MODEL5_FIXED_BASE
+
+
 @contextmanager
 def prepare_campaign(loaded: LoadedHPOConfig, directory: Path, *, mode: str,
                      seed_paths: tuple[Path, ...] = (), progress: str = 'auto') -> Iterator[PreparedCampaign]:
@@ -403,6 +419,12 @@ def prepare_campaign(loaded: LoadedHPOConfig, directory: Path, *, mode: str,
     if not isinstance(config, RustPlayerHPOCampaignConfig):
         raise ContractError('actual native6 campaign configuration required')
     directory = hpo.campaign_directory(loaded, directory)
+    fixed_model5 = mode == 'fresh' and _is_fixed_model5_preset(loaded)
+    native = binary_identity() if fixed_model5 else None
+    if native is not None and native['build'].get('native_source_sha256') != _MODEL5_FIXED_NATIVE_SOURCE:
+        raise ContractError('Model5 v7 requires the fixed Rust wheel. '
+                            'Run uv sync --locked --project configs/uv/model5-v7-attack-order '
+                            'and use its .venv/bin/gf-bots.')
     check_native_collection_storage(getattr(loaded.base.config, 'storage', None), directory,
                                     catalog_root=hpo._originals(loaded))
     hpo.validate(loaded, storage_probe=False)
@@ -410,7 +432,8 @@ def prepare_campaign(loaded: LoadedHPOConfig, directory: Path, *, mode: str,
                       deadline=time.monotonic() + config.run_wall_seconds)
     conditions = hpo._conditions(loaded)
     _settings, sources = hpo._settings_inputs(seed_paths, loaded) if mode == 'fresh' else ((), [])
-    native = binary_identity()
+    if native is None:
+        native = binary_identity()
     require_native_hpo_action_profile(loaded.base.config.actions, native['build'])
     require_native_hpo_model(config.model, native['build'])
     require_native_hpo_storage(config.storage, native)

@@ -4,6 +4,9 @@
 - Date: 2026-12-03
 - Decision owner: root
 
+現在の新規起動は [ADR0117](0117-model5-v7-canonical-fixed-preset.md) に従う。
+[起動と監視の手順](../hpo.md#model5-v7-の新規-hpo)
+
 ## 背景と決定
 
 Model5 W8・グループ探索 v7 の新規 HPO は、[ADR0111](0111-rust-hpo-batched-evaluation.md) の
@@ -22,12 +25,12 @@ uv 環境は版4の `configs/uv/model5-v7-native-audit` を使う。従来の入
 
 ## 実行条件
 
-新規実行では版5のファイルと `configs/uv/model5-v7-native-audit` を組み合わせる。
+この移行時の新規実行は、版5のファイルと `configs/uv/model5-v7-native-audit` を組み合わせた。
 `/mnt/gf_data/ppo-hpo/model5-w8-grouped-v7` を再利用する際は、稼働している run がないことを確認して旧記録を退避する。
 版4のパスを記録した既存実行を再開するときは版4のファイルを指定する。
 版2の保存記録は元の絶対パスと TOML のハッシュを照合する。元の入力が必要な場合は、
 移行前の Git リビジョン `d7d377553f32dd90eab21be1ea8810b3a0b61134` を記録されたチェックアウト位置で使う。
-保管した版2を新規実行として再現する場合は `--config configs/hpo/model5-w8-grouped-v7-v2.toml` を指定する。
+この移行後の版2を再現する場合は、当時の Git リビジョンで `model5-w8-grouped-v7-v2.toml` を指定する。
 
 ## 検証
 

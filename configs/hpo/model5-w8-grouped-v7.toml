@@ -1,15 +1,15 @@
-# Model5 W8・グループ探索 v7（プリセット版5）。1更新256試合、各評価点で席を交換して200試合を実行します。
+# Model5 W8・グループ探索 v7（プリセット版6）。1更新256試合、各評価点で席を交換して200試合を実行します。
 # 評価は共有 TestServer・Rust ランタイム・CUDA バッチ推論、保存後監査は Rust 8ワーカーを使います。
 # リポジトリのルートから起動します。
 #
-# uv sync --locked --project configs/uv/model5-v7-native-audit
+# uv sync --locked --project configs/uv/model5-v7-attack-order
 # OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-#   configs/uv/model5-v7-native-audit/.venv/bin/gf-bots hpo run \
+#   configs/uv/model5-v7-attack-order/.venv/bin/gf-bots hpo run \
 #   --config configs/hpo/model5-w8-grouped-v7.toml \
 #   --mode fresh --progress plain
 #
 # ブラウザで見る場合は同じ uv sync に --extra tensorboard を指定し、別端末から実行します。
-# configs/uv/model5-v7-native-audit/.venv/bin/gf-bots hpo watch \
+# configs/uv/model5-v7-attack-order/.venv/bin/gf-bots hpo watch \
 #   --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7/parents/campaign
 #
 # 性能診断の環境変数とHTTPログの運用は docs/hpo.md を参照してください。

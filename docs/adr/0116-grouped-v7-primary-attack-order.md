@@ -4,6 +4,8 @@
 - Date: 2026-12-03
 - Decision owner: root
 
+現在の新規起動は [ADR0117](0117-model5-v7-canonical-fixed-preset.md) の入口を使う。
+
 ## 背景
 
 Model5 W8 の `batch-000054` を保存済みの重みと対戦予定でCPU再収集すると、

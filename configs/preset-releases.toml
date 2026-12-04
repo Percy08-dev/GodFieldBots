@@ -76,39 +76,11 @@ features = ["checkpoint-evaluation", "hpo-training", "http-diagnostics", "native
 
 [[hpo]]
 lineage = "mlp-convergence"
-version = 2
-entry = "configs/hpo/model5-w8-grouped-v7-v2.toml"
-features = ["checkpoint-evaluation", "hpo-training", "http-diagnostics", "native-ppo-source", "staged-collection", "weighted-evaluation-opponents"]
-support_files = ["configs/uv/model5-v7/pyproject.toml", "configs/uv/model5-v7/uv.lock"]
-removed_features = { "standalone-pause-resume" = "docs/adr/0105-grouped-v7-checkpoint-evaluation.md" }
-
-[[hpo]]
-lineage = "mlp-convergence"
-version = 3
-entry = "configs/hpo/model5-w8-grouped-v7-native-eval.toml"
-features = ["checkpoint-evaluation", "hpo-training", "http-diagnostics", "native-batched-evaluation", "native-ppo-source", "staged-collection", "weighted-evaluation-opponents"]
-support_files = ["configs/uv/model5-v7-native-eval/pyproject.toml", "configs/uv/model5-v7-native-eval/uv.lock"]
-
-[[hpo]]
-lineage = "mlp-convergence"
-version = 4
-entry = "configs/hpo/model5-w8-grouped-v7-native-audit.toml"
-features = ["checkpoint-evaluation", "hpo-training", "http-diagnostics", "native-batched-evaluation", "native-ppo-source", "native-saved-evaluation-audit", "staged-collection", "weighted-evaluation-opponents"]
-support_files = ["configs/uv/model5-v7-native-audit/pyproject.toml", "configs/uv/model5-v7-native-audit/uv.lock"]
-
-[[hpo]]
-lineage = "mlp-convergence"
-version = 5
+version = 6
 entry = "configs/hpo/model5-w8-grouped-v7.toml"
 features = ["checkpoint-evaluation", "hpo-training", "http-diagnostics", "native-batched-evaluation", "native-ppo-source", "native-saved-evaluation-audit", "staged-collection", "weighted-evaluation-opponents"]
-support_files = ["configs/uv/model5-v7-native-audit/pyproject.toml", "configs/uv/model5-v7-native-audit/uv.lock"]
-
-[[hpo]]
-lineage = "mlp-convergence"
-version = 6
-entry = "configs/hpo/model5-w8-grouped-v7-attack-order.toml"
-features = ["checkpoint-evaluation", "hpo-training", "http-diagnostics", "native-batched-evaluation", "native-ppo-source", "native-saved-evaluation-audit", "staged-collection", "weighted-evaluation-opponents"]
 support_files = ["configs/uv/model5-v7-attack-order/pyproject.toml", "configs/uv/model5-v7-attack-order/uv.lock"]
+removed_features = { "standalone-pause-resume" = "docs/adr/0105-grouped-v7-checkpoint-evaluation.md" }
 
 [[hpo]]
 lineage = "mlp-shared-inference"
@@ -334,7 +306,6 @@ features = ["ppo-training"]
 "configs/hpo/mlp-shared-inference-control.toml" = "7bddf1382442aba2559b7817cd0acf991e1313c590d85496da58746b03ea5f54"
 "configs/hpo/mlp-shared-inference-scaling.toml" = "ed1b6a5f8f7e4160b9ae494316e3d2dc95d0e59f2fdbf13c5c045edcb2e38d9f"
 "configs/hpo/mlp-shared-inference.toml" = "0713ecb164a8c1bd39c77bf2416715d954b99ea1d00162b9fe759ed002e44a0f"
-"configs/hpo/model5-w8-grouped-v7-v2.toml" = "9189ea16ccae689dcf9d5f15b871060ccd45e460340dd2efdc1b266097a7aaf0"
 "configs/hpo/owned-gru-smoke.toml" = "c90711d691b903c5485e48436baa59a4a8003ea214f541c6357ea0a275cec934"
 "configs/hpo/owned-mlp-smoke.toml" = "e6a700d57a0a0864aa63c0f9367ba4c545169b6aa03d037f95dd3a233aeddfcc"
 "configs/hpo/owned-transformer-smoke.toml" = "b8963604b936e63d77d8af325276ea16b82a56191b4cbc5799e2da36605993d5"
@@ -363,17 +334,6 @@ features = ["ppo-training"]
 "configs/training/ppo.toml" = "e83f861897610e79b6ca844e42cf080b76bb1abee2decd271059079971deb328"
 "configs/training/sequence-ppo-cpu.toml" = "a4bb5c76e97127716bde056b4f4a80a35643faac5506c9b9e2f092c07c7a1f49"
 "configs/training/sequence-ppo.toml" = "0b9a6c40d09392e4e18e3705a3f292accde3a8462fe4484f7e03b28e11583cc1"
-"configs/uv/model5-v7/pyproject.toml" = "372ec570692a2a0d180239616b9e2945bb92f6caf7486375676c16346e7b651b"
-"configs/uv/model5-v7/uv.lock" = "f927d16513d9990fb82e7a079507d00148884472d602d13d6e44217113b5bd34"
-"configs/experiments/hpo-rust-model5-w8-grouped-v7-native-eval-base.toml" = "6b79be20318f371a6e76b551785f01c05de6f59f9a3bb0deb498f265d13eb46d"
-"configs/hpo/model5-w8-grouped-v7-native-eval.toml" = "63c86ef7cc6fb24775245a50f2ff4f7fba3f4f0e670ad06cca7769f547586998"
-"configs/uv/model5-v7-native-eval/pyproject.toml" = "26867bdef73ddb42ebb241c5ab91bf02619a83a6e0c7b1d41aae42ca9c8794ea"
-"configs/uv/model5-v7-native-eval/uv.lock" = "f126f3d0ba8bb52c27754c4bf7a81ec0d7b5b58103aedf16f81b1fefcb5d7f32"
-"configs/experiments/hpo-rust-model5-w8-grouped-v7-native-audit-base.toml" = "4c30f4726432966ce984ad004241f99bbf1f59517aebeae085d0aae92bc705e5"
-"configs/hpo/model5-w8-grouped-v7-native-audit.toml" = "ee92c2eec0191dda5d828ab481d2ea239fe65c05ac9f9f85d9778cde61490700"
-"configs/uv/model5-v7-native-audit/pyproject.toml" = "95b26bc904c3afd7a5911c245e16a072013f0eca1892cfa187444e2b6ff0bec0"
-"configs/uv/model5-v7-native-audit/uv.lock" = "f9ca8dc4438d234805d2b8ebed53fcbba910018dde624d31e25b316561481a43"
-"configs/hpo/model5-w8-grouped-v7.toml" = "ac1248f74d2e06d7b480f5a95b1117dc1ef9cb8be499da26ae10c67934404e3a"
-"configs/hpo/model5-w8-grouped-v7-attack-order.toml" = "a6279784f3295b2224124fa0db7b12e2d8799946a721d98493beba6601cf8140"
+"configs/hpo/model5-w8-grouped-v7.toml" = "3cf7dcea8f9ded0cd55466f62f2afaa05a51c6a73f315d9964d1c0e24a840524"
 "configs/uv/model5-v7-attack-order/pyproject.toml" = "824050a2ff4660790c55a3d5b79dde91dadb3fbee689e9eaf5147696db1cd747"
 "configs/uv/model5-v7-attack-order/uv.lock" = "5bfc808d6bc32390f3d486bc88fabb5fa4a30eba68acf0f0d517fb54bd250b1a"

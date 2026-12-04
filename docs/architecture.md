@@ -1385,8 +1385,10 @@ applies independent pins to both entries after the transition.
 
 [ADR0116](adr/0116-grouped-v7-primary-attack-order.md) prunes v7 primary attack
 miracles after an additional attack miracle or Aura using the existing slot
-mask traversal. Model5 W8 preset version 6 pins the corrected Native wheel;
-earlier presets retain their originally recorded generator and binary bindings.
+mask traversal. [ADR0117](adr/0117-model5-v7-canonical-fixed-preset.md) makes the
+original Model5 W8 HPO path the sole current entry and binds fresh launches of
+the convergence settings to the corrected Native build. Git retains the earlier
+preset files and their recorded generator and binary bindings.
 
 Use TOML/dataclasses with closed schemas and explicit type/domain checks.
 Reject unknown keys, bool-as-int, nonfinite numbers, unknown versions, bad
@@ -1430,10 +1432,6 @@ the same Native lane. Every policy in a v7 collection uses a five-card limit
 for ordinary Discard and a single representative for adjacent interchangeable
 passive armor in Defense. The saved action configuration binds the recipe across
 collection, source audit and resume.
-
-The [Model5 v7 uv project](../configs/uv/model5-v7/pyproject.toml) installs
-the verified ADR0101 wheel with its supervisor into a dedicated environment.
-Its lock binds the release artifact on `/mnt/gf_data` and the CUDA HPO dependencies.
 
 [ADR0105](adr/0105-grouped-v7-checkpoint-evaluation.md) supports explicitly
 scheduled v7 checkpoint panels in the Native HPO6 campaign. The existing Fresh

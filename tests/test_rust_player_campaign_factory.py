@@ -1,4 +1,5 @@
 """Canonical campaign CONFIG and actual Store launch controls; no live training."""
+import shutil
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
@@ -154,6 +155,45 @@ def _factory_loaded(tmp_path, monkeypatch):
     monkeypatch.setattr(hpo, 'check_storage', lambda *args, **kwargs: {'scope': 'isolated CONFIG storage I/O'})
     monkeypatch.setattr(hpo, '_conditions', lambda *args: {'scope': 'CONFIG-only fixture, NO scientific qualification'})
     return loaded
+
+
+@pytest.mark.parametrize(('mode', 'fixed_wheel', 'variant', 'message'), [
+    ('fresh', False, 'campaign-comment', r'uv sync --locked --project configs/uv/model5-v7-attack-order'),
+    ('fresh', False, 'base-comment', r'uv sync --locked --project configs/uv/model5-v7-attack-order'),
+    ('fresh', True, 'campaign-comment', 'test reached storage preflight'),
+    ('fresh', False, 'custom-campaign', 'test reached storage preflight'),
+    ('fresh', False, 'custom-base', 'test reached storage preflight'),
+    ('resume', False, 'campaign-comment', 'test reached storage preflight'),
+])
+def test_model5_wheel_binding_for_fresh_preset_in_relocated_checkout(
+    tmp_path, monkeypatch, mode, fixed_wheel, variant, message,
+):
+    from gf_cli import hpo, rust_player_entry
+    from gf_cli.hpo_config import load_hpo_config
+    from gf_cli.rust_player_campaign import prepare_campaign
+    from gf_training import native_backend
+
+    shutil.copytree(ROOT / 'configs', tmp_path / 'configs', ignore=shutil.ignore_patterns('.*'))
+    config_path = tmp_path / 'configs/hpo/model5-w8-grouped-v7.toml'
+    base_path = tmp_path / 'configs/experiments/hpo-rust-model5-w8-grouped-v7-base.toml'
+    if variant == 'custom-campaign':
+        config_path.write_text(config_path.read_text().replace('sampler_seed = 17', 'sampler_seed = 19'))
+    elif variant == 'custom-base':
+        base_path.write_text(base_path.read_text().replace('shared_tokio_workers = 1', 'shared_tokio_workers = 2'))
+    else:
+        path = base_path if variant == 'base-comment' else config_path
+        path.write_text(path.read_text() + '\n# The relocated file has its own raw receipt.\n')
+    loaded = load_hpo_config(config_path)
+    directory = hpo.campaign_directory(loaded, None)
+
+    def stop_before_storage(*args, **kwargs):
+        raise ContractError('test reached storage preflight')
+
+    native_source = '40e3a332e4213139c3d2c3393edfa09943b9b5b5a9a76de191f857440295cd73' if fixed_wheel else 'f' * 64
+    monkeypatch.setattr(rust_player_entry, 'check_native_collection_storage', stop_before_storage)
+    monkeypatch.setattr(native_backend, 'binary_identity', lambda: {'build': {'native_source_sha256': native_source}})
+    with pytest.raises(ContractError, match=message), prepare_campaign(loaded, directory, mode=mode):
+        pytest.fail('test reached campaign launch')
 
 
 def test_campaign_factory_owns_actual_store_and_canonical_bootstrap_without_parent_or_admission(tmp_path, monkeypatch):
