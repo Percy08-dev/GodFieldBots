@@ -17,6 +17,7 @@ from gf_common.artifacts import json_bound
 from gf_common.checkpoint_mirror import file_identity
 from gf_common.domain import ContractError, Json, canonical, digest, integer
 from gf_common.hpo import optimizer_delta, selected_locations
+from gf_common.hpo_update_bytes import ENCODER_BYTES, compress_json
 from gf_common.rust_ppo_source import NATIVE_HPO_ROLLOUT_SCHEMA, NATIVE_ROLLOUT_SCHEMA, source_mode
 from gf_models.pt import (
     ROLLOUT_ZSTD_ENCODE_BYTES,
@@ -26,6 +27,7 @@ from gf_models.pt import (
     save_pt,
 )
 from gf_models.sharded_arrays import (
+    COMPRESSED_ROLLOUT_MANIFEST,
     MAX_MANIFEST_BYTES,
     create_output_directory,
     preflight_outputs,
@@ -49,18 +51,21 @@ class _RolloutControlReceipt:
 
 
 def _write_rollout_control(path: Path, metadata: Json) -> _RolloutControlReceipt:
-    data = canonical(metadata).encode('utf-8')
-    size = len(data) + 1
+    data = (canonical(metadata) + '\n').encode('utf-8')
+    size = len(data)
     if size > MAX_MANIFEST_BYTES:
         raise ContractError('complete JSON manifest exceeds byte bound')
+    if path.name == COMPRESSED_ROLLOUT_MANIFEST:
+        data = compress_json(data)
+        size = len(data)
+        if size > MAX_MANIFEST_BYTES:
+            raise ContractError('stored rollout manifest exceeds byte bound')
     temporary = path.with_suffix(path.suffix + '.tmp')
     preflight_outputs(path.parent, [path.name, temporary.name])
     with temporary.open('xb') as writer:
         writer.write(data)
-        writer.write(b'\n')
         writer.flush()
         checksum = hashlib.sha256(data)
-        checksum.update(b'\n')
         temporary.replace(path)
         identity = file_identity(os.fstat(writer.fileno()))
         if identity[2] != size or file_identity(path.lstat()) != identity:
@@ -300,17 +305,20 @@ class _RustTrainingRollout:
         self._state = 'FAILED'
         # Grouped slabs and the encoder retire before the JSON control is written.
         packed = rollout_pack_bytes((name, a.nbytes, a.ndim) for name, a in self._arrays.items())
-        scratch = max(packed + ROLLOUT_ZSTD_ENCODE_BYTES, 2 * json_bound(self._metadata) + 65536)
+        # Raw JSON may overlap the compressor's growing output and its final copy.
+        control_scratch = 3 * json_bound(self._metadata) + 65536 + ENCODER_BYTES
+        scratch = max(packed + ROLLOUT_ZSTD_ENCODE_BYTES, control_scratch)
         if self.resident_bytes + scratch > self._numeric_limit:
             raise ContractError('native numeric PT persistence exceeds its phase budget')
         with self._budget.reserve(scratch):
             self._check()
-            create_output_directory(directory, 'rollout.json')
+            create_output_directory(directory, COMPRESSED_ROLLOUT_MANIFEST)
             self._file_identities: dict[str, tuple[int, ...]] = {}
             self._metadata['data'] = save_pt(directory, 'rollout', pack_rollout(self._arrays),
                 identities=self._file_identities, compress=True)
-            self._control_receipt = _write_rollout_control(directory / 'rollout.json', self._metadata)
-            files = {**payload_files(self._metadata['data'], 'rollout'), 'rollout.json': self._control_receipt.sha256}
+            self._control_receipt = _write_rollout_control(directory / COMPRESSED_ROLLOUT_MANIFEST, self._metadata)
+            files = {**payload_files(self._metadata['data'], 'rollout'),
+                     COMPRESSED_ROLLOUT_MANIFEST: self._control_receipt.sha256}
             self._check()
         metadata, self._metadata = self._metadata, {}
         self._expected_optimizer_step_delta = metadata.get('expected_optimizer_step_delta')

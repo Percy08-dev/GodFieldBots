@@ -22,7 +22,7 @@ from gf_common.rust_ppo_source import (
 )
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
 from gf_models.pt import read_pt, unpack_rollout
-from gf_models.sharded_arrays import read_json
+from gf_models.sharded_arrays import read_json, rollout_manifest_path
 from gf_models.structured_artifacts import load_game_inference_v4
 from gf_models.structured_config import temporal_window_size
 from gf_models.structured_learning import FRAME_FIELDS, pack_window
@@ -132,7 +132,10 @@ def main() -> None:
     publication = read_json(args.run / "generations" / f"{args.update:06}.json")
     update = read_hpo_update(args.run, args.update, state, publication["update_sha256"])
     numeric = args.run / "numeric" / update["batch_id"]
-    manifest = read_json(numeric / "rollout.json", expected_digest=update["numeric_sha256"])
+    manifest_path = rollout_manifest_path(numeric, update["numeric_files"])
+    if update["numeric_files"][manifest_path.name] != update["numeric_sha256"]:
+        raise ContractError("rollout manifest digest differs from committed file inventory")
+    manifest = read_json(manifest_path, expected_digest=update["numeric_sha256"])
     if manifest["snapshot_identity"] != original["snapshot_identity"]:
         raise ValueError("rollout and frozen checkpoint snapshot differ")
     rules = card_instance_rules()

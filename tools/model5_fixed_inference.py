@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import platform
 import statistics
@@ -33,6 +32,7 @@ from gf_models.rust_player_batch import (
     score_batch_heads,
 )
 from gf_models.rust_player_sequence import SequenceState, grouped_step
+from gf_models.sharded_arrays import read_json_with_digest, rollout_manifest_path
 from gf_models.structured_config import (
     temporal_window_size,
     uses_padded_event_lengths,
@@ -44,9 +44,7 @@ from gf_models.torch_runtime import torch_runtime
 
 
 def replay_rows(directory: Path, network: Any) -> tuple[str, list[list[dict[str, Any]]]]:
-    path = directory / "rollout.json"
-    raw = path.read_bytes()
-    manifest = json.loads(raw)
+    manifest, physical_digest = read_json_with_digest(rollout_manifest_path(directory))
     schema = manifest.get("schema_version")
     native = "ppo_source" in manifest or schema in (7, 8, NATIVE_ROLLOUT_SCHEMA, NATIVE_HPO_ROLLOUT_SCHEMA)
     if native:
@@ -91,7 +89,7 @@ def replay_rows(directory: Path, network: Any) -> tuple[str, list[list[dict[str,
                 },
             })
         episodes.append(rows)
-    return hashlib.sha256(raw).hexdigest(), episodes
+    return physical_digest, episodes
 
 
 def replay_schedule(episodes: list[list[dict[str, Any]]], geometry: BatchGeometry, *, positions: int) -> list[Any]:
@@ -200,7 +198,7 @@ def benchmark(network: Any, torch: Any, schedule: list[Any], *, seed: int,
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--numeric", type=Path, required=True, help="Sealed rollout.json directory")
+    parser.add_argument("--numeric", type=Path, required=True, help="Sealed numeric rollout directory")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", choices=("cpu", "cuda:0"), default="cuda:0")
     parser.add_argument("--repetitions", type=int, default=3)

@@ -12,7 +12,7 @@ runtime loaders retain ownership of resolution and saved-run provenance.
 control receipts to the bytes committed by its SQLite writer. Live PPO Source
 uses the collector's private metadata after verifying the sealed Pack and run
 ownership. The numeric writer records the identity and digest of the published
-`rollout.json`. Source verifies the held file's contents once before the
+rollout manifest. Source verifies the held file's contents once before the
 learner updates. Python structured producers derive a frame or candidate
 digest once and reuse verified event prefixes when slicing a participant's
 history. Public constructors and persisted-data readers validate supplied
@@ -39,6 +39,11 @@ payloads before the temporary file receives any data. File receipts bind the
 stored bytes and the basename selects decompression on numerical reads. A
 temporary memory-backed archive supplies seeks to the existing Torch reader.
 Control-only readers accept both rollout basenames without decoding tensors.
+
+[ADR0120](adr/0120-zstd-native-rollout-manifests.md) compresses the Native PPO
+rollout manifest before publication using the bounded HPO JSON codec. The
+committed file map selects the basename and binds the stored bytes.
+Numerical readers and diagnostics also accept historical plain JSON.
 
 [ADR0090](adr/0090-single-shared-testserver.md) adds explicitly selected
 single-process Simulator collection for native PPO and HPO with revision

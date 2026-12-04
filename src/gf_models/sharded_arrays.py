@@ -7,17 +7,39 @@ import math
 import os
 import re
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from gf_common.domain import ContractError, Json, canonical, closed, integer
+from gf_common.hpo_update_bytes import decode_zstd_update
 from gf_models.arrays import MAX_ARRAY_BYTES, _source_guard, load_arrays, save_arrays, sha256
 
 MAX_MANIFEST_BYTES = 64 * 1024**2
+ROLLOUT_MANIFEST = 'rollout.json'
+COMPRESSED_ROLLOUT_MANIFEST = 'rollout.json.zst'
 DTYPES = {"float32": 4, "int64": 8, "uint8": 1}
+
+
+def rollout_manifest_name(files: Mapping[str, object]) -> str:
+    plain = ROLLOUT_MANIFEST in files
+    compressed = COMPRESSED_ROLLOUT_MANIFEST in files
+    if plain == compressed:
+        raise ContractError('committed numeric inventory requires exactly one rollout manifest')
+    return COMPRESSED_ROLLOUT_MANIFEST if compressed else ROLLOUT_MANIFEST
+
+
+def rollout_manifest_path(directory: Path, files: Mapping[str, object] | None = None) -> Path:
+    if files is not None:
+        return directory / rollout_manifest_name(files)
+    compressed = directory / COMPRESSED_ROLLOUT_MANIFEST
+    try:
+        compressed.lstat()
+    except FileNotFoundError:
+        return directory / ROLLOUT_MANIFEST
+    return compressed
 
 
 def _pairs(pairs: list[tuple[str, Any]]) -> Json:
@@ -30,33 +52,74 @@ def _pairs(pairs: list[tuple[str, Any]]) -> Json:
 
 
 def read_json(path: Path, *, expected_digest: str | None = None,
-              max_owned_bytes: int = 12 * 1024**3) -> Json:
+              max_owned_bytes: int = 12 * 1024**3,
+              check: Callable[[], object] = lambda: None,
+              reserve: Callable[[int], None] = lambda _: None) -> Json:
+    value, _ = _read_json(path, expected_digest=expected_digest, max_owned_bytes=max_owned_bytes,
+        check=check, reserve=reserve, include_digest=False)
+    return value
+
+
+def read_json_with_digest(path: Path, *, max_owned_bytes: int = 12 * 1024**3) -> tuple[Json, str]:
+    """Read standalone JSON and identify its stored bytes in the same pass."""
+    return _read_json(path, expected_digest=None, max_owned_bytes=max_owned_bytes,
+        check=lambda: None, reserve=lambda _: None, include_digest=True)
+
+
+def _read_json(path: Path, *, expected_digest: str | None, max_owned_bytes: int,
+               check: Callable[[], object], reserve: Callable[[int], None],
+               include_digest: bool) -> tuple[Json, str]:
     try:
         integer(max_owned_bytes, 1, 12 * 1024**3)
         document_limit = min(MAX_MANIFEST_BYTES, max(0, (max_owned_bytes - 65536) // 32))
+        compressed = path.name == COMPRESSED_ROLLOUT_MANIFEST
+
+        def charge(amount: int) -> None:
+            if amount > max_owned_bytes:
+                raise ContractError('JSON document reservation exceeded')
+            reserve(amount)
+
+        if compressed:
+            check()
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as source:
             before = os.fstat(source.fileno())
             if not stat.S_ISREG(before.st_mode):
                 raise ContractError("manifest must be an owned regular file")
-            raw = source.read(document_limit + 1)
+            if compressed:
+                size = before.st_size
+                if size > MAX_MANIFEST_BYTES:
+                    raise ContractError('stored rollout manifest exceeds byte bound')
+                charge(size + 1)
+                stored = source.read(size + 1)
+                if len(stored) != size:
+                    raise ContractError('stored rollout manifest length changed')
+            else:
+                stored = source.read(document_limit + 1)
             after = os.fstat(source.fileno())
             if any(getattr(before, key) != getattr(after, key) for key in
                    ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")):
                 raise ContractError("manifest changed while reading")
-        if len(raw) > document_limit:
+        if not compressed and len(stored) > document_limit:
             raise ContractError("JSON document reservation exceeded before parse")
-        if len(raw) > MAX_MANIFEST_BYTES:
-            raise ContractError("unbounded manifest")
+        stored_digest = hashlib.sha256(stored).hexdigest() if include_digest or expected_digest is not None else ''
         if expected_digest is not None:
             _hash(expected_digest)
-            if hashlib.sha256(raw).hexdigest() != expected_digest:
+            if stored_digest != expected_digest:
                 raise ContractError("manifest hash mismatch")
+        if compressed:
+            raw = decode_zstd_update(stored, charge=charge, check=check, label='rollout manifest')
+            del stored
+            charge(32 * len(raw) + 65536)
+        else:
+            raw = stored
         value = json.loads(raw, object_pairs_hook=_pairs,
                            parse_constant=lambda _: (_ for _ in ()).throw(ContractError("nonfinite manifest")))
         if not isinstance(value, dict):
             raise ContractError("manifest object required")
-        return value
+        if compressed:
+            check()
+        return value, stored_digest
     except ContractError:
         raise
     except (OSError, ValueError, UnicodeError) as exc:
@@ -247,7 +310,7 @@ def inspect_bundle(directory: Path, manifest: Json, *, max_decoded_bytes: int = 
             _check()
         if canonical(read_json((directory / shard["file"]).with_suffix(".json"),
                                     expected_digest=files[shard["file"][:-4] + ".json"],
-                                    **({} if _json_budget is None else {'max_owned_bytes': _json_budget}))) != canonical(shard["metadata"]):
+                                    max_owned_bytes=12 * 1024**3 if _json_budget is None else _json_budget)) != canonical(shard["metadata"]):
             raise ContractError("shard sidecar mismatch")
     if _check is not None:
         _check()

@@ -198,10 +198,10 @@ def run_cpu_source(control, ownership) -> None:
     from gf_common.card_instance_rules import card_instance_rules
     from gf_common.domain import RuntimePolicyBinding, digest
     from gf_common.rust_player import deadline_seconds
-    from gf_common.rust_ppo_source import source_mode
+    from gf_common.rust_ppo_source import NATIVE_ROLLOUT_SCHEMA, source_mode
     from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as layout
-    from gf_models.arrays import sha256
     from gf_models.rust_player import RustPlayerInference
+    from gf_models.sharded_arrays import rollout_manifest_name
     from gf_models.structured_binding import input_binding_game_v3
     from gf_simulator_client.card_instance_runtime import CardInstanceRuntimeEvidence
     from gf_training.card_instance_source import frozen_linkage
@@ -307,7 +307,8 @@ def run_cpu_source(control, ownership) -> None:
             raise
         assert source.state == 'SEALED' and source.closure_counts == {'natural': 16}
         numeric = source.persist(parent / 'numeric' / '000000')
-    assert source.state == 'PERSISTED' and numeric['schema_version'] == (7 if mode is not None else 4) and numeric['decision_count'] > 0
+    assert source.state == 'PERSISTED' and numeric['schema_version'] == (
+        NATIVE_ROLLOUT_SCHEMA if mode is not None else 4) and numeric['decision_count'] > 0
     if mode is not None:
         from tests.test_rust_ppo_live_source import audit_model3_live_rollout
         assert collection.originals is None and not pool.sources
@@ -319,10 +320,11 @@ def run_cpu_source(control, ownership) -> None:
         pass
     else:
         raise AssertionError('single-use numeric persistence was bypassed')
+    files = source.numeric_files
     result = {'schema_version': 1, 'kind': 'rust-player-cpu-source-component',
         'games': 16, 'accepted_learner_decisions': numeric['decision_count'],
         'manifest_sha256': collection.manifest_sha256, 'descriptor_sha256': collection.pending.descriptor_sha256,
-        'numeric_sha256': sha256(parent / 'numeric/000000/rollout.json'),
+        'numeric_sha256': files[rollout_manifest_name(files)],
         'generation_sha256': registry.current.generation_sha256, 'admission_sha256': digest(admission.observation),
         'producer': bound['producer'], 'seconds': time.monotonic() - started,
         'source_peak_bytes': pool.budget.peak, 'qualified': False}

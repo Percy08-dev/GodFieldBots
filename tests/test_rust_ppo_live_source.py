@@ -94,7 +94,7 @@ def test_optimizer_admission_verifies_numeric_control_once_before_pack_recheck(t
     deadline = time.monotonic() + 15
     pack_path = tmp_path / 'collection.sqlite3'
     pack_path.write_bytes(b'original recorded pack')
-    numeric_path = tmp_path / 'rollout.json'
+    numeric_path = tmp_path / 'rollout.json.zst'
     receipt = _write_rollout_control(numeric_path, {'kind': 'fixture'})
     pack = OriginalFile(pack_path, deadline)
     hashes = []
@@ -110,9 +110,9 @@ def test_optimizer_admission_verifies_numeric_control_once_before_pack_recheck(t
     monkeypatch.setattr(OriginalFile, 'hash', record_hash)
     source = RustPlayerSource.__new__(RustPlayerSource)
     source._plan = SimpleNamespace(execution_deadline=deadline, linkage={'collection_generation': 0})
-    source._numeric_originals, source._numeric_files = {}, {'rollout.json': receipt.sha256}
+    source._numeric_originals, source._numeric_files = {}, {numeric_path.name: receipt.sha256}
     source._hold_numeric_files(tmp_path, {'data': {'file': 'rollout.pt'}}, {}, control=receipt)
-    numeric = source._numeric_originals['rollout.json']
+    numeric = source._numeric_originals[numeric_path.name]
     assert not hashes
 
     class ReachedOptimizer(Exception):
@@ -157,8 +157,10 @@ def test_optimizer_admission_verifies_numeric_control_once_before_pack_recheck(t
 
 def test_native_numeric_publication_hashes_written_utf8_without_reopening_path(tmp_path, monkeypatch):
     import hashlib
+    from compression import zstd
 
     from gf_common.group_pack import StorageSettings
+    from gf_models.sharded_arrays import read_json
     from gf_training.group_pack_resources import StorageBudget
     from gf_training.rust_ppo_rollout import _RustTrainingRollout
 
@@ -171,21 +173,102 @@ def test_native_numeric_publication_hashes_written_utf8_without_reopening_path(t
     rollout._metadata = {'name': '将棋', 'expected_optimizer_step_delta': 4}
     rollout._arrays = {'e.0.selected': np.array([0], dtype=np.int64)}
     directory = tmp_path / 'numeric'
+    control = directory / 'rollout.json.zst'
     open_path = Path.open
 
-    def no_control_read(path, mode='r', *args, **kwargs):
-        if path == directory / 'rollout.json' and mode.startswith('r'):
-            pytest.fail('native writer reopened the published rollout control')
+    def no_raw_control_or_reopen(path, mode='r', *args, **kwargs):
+        if path.name in {'rollout.json', 'rollout.json.tmp'} or path == control and mode.startswith('r'):
+            pytest.fail('native writer used a raw control or reopened the published rollout control')
         return open_path(path, mode, *args, **kwargs)
 
     with monkeypatch.context() as writing:
-        writing.setattr(Path, 'open', no_control_read)
+        writing.setattr(Path, 'open', no_raw_control_or_reopen)
         metadata, files = rollout.persist(directory)
-    raw = (directory / 'rollout.json').read_bytes()
-    assert raw == (json.dumps(metadata, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
-    assert files['rollout.json'] == hashlib.sha256(raw).hexdigest()
+    stored = control.read_bytes()
+    raw = (json.dumps(metadata, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
+    assert zstd.decompress(stored) == raw
+    assert files['rollout.json.zst'] == hashlib.sha256(stored).hexdigest()
+    assert read_json(control, expected_digest=files['rollout.json.zst']) == metadata
     metadata['expected_optimizer_step_delta'] = 99
     assert rollout.expected_optimizer_step_delta == 4
+
+
+def test_compressed_rollout_manifest_checks_hash_and_reservation_before_parse(tmp_path, monkeypatch):
+    import hashlib
+    from compression import zstd
+
+    from gf_models.sharded_arrays import read_json
+
+    path = tmp_path / 'rollout.json.zst'
+    raw = b'{"data":"' + b'x' * 4096 + b'"}\n'
+    stored = zstd.compress(raw)
+    path.write_bytes(stored)
+    digest = hashlib.sha256(stored).hexdigest()
+    assert read_json(path, expected_digest=digest) == {'data': 'x' * 4096}
+
+    def unexpected_parse(*args, **kwargs):
+        pytest.fail('unverified or unadmitted JSON was parsed')
+
+    monkeypatch.setattr(json, 'loads', unexpected_parse)
+    with pytest.raises(ContractError, match='hash mismatch'):
+        read_json(path, expected_digest='0' * 64)
+    with pytest.raises(ContractError, match='reservation'):
+        read_json(path, expected_digest=digest, max_owned_bytes=65536 + len(raw))
+    stored += stored
+    path.write_bytes(stored)
+    with pytest.raises(ContractError, match='exactly one complete zstd frame'):
+        read_json(path, expected_digest=hashlib.sha256(stored).hexdigest())
+
+
+def test_cold_ownership_reads_compressed_rollout_with_a_single_physical_checksum(tmp_path, monkeypatch):
+    import hashlib
+    from compression import zstd
+
+    from gf_common.group_pack import StorageSettings
+    from gf_training.group_pack_resources import StorageBudget
+    from gf_training.group_pack_source import OriginalFile
+    from gf_training.rust_player_completion import _read
+
+    stored = zstd.compress(b'{"data":"source fixture"}\n')
+    path = tmp_path / 'rollout.json.zst'
+    path.write_bytes(stored)
+    expected = hashlib.sha256(stored).hexdigest()
+    deadline = time.monotonic() + 15
+    budget = StorageBudget(StorageSettings(), deadline)
+    loans = []
+
+    def unexpected_second_file_pass(self):
+        pytest.fail('cold read hashed the file again outside the admitted read buffer')
+
+    monkeypatch.setattr(OriginalFile, 'hash', unexpected_second_file_pass)
+    try:
+        document, physical_digest = _read(path, budget, deadline, expected, loans=loans)
+        assert (document, physical_digest) == ({'data': 'source fixture'}, expected)
+        assert budget.used > len(stored)
+        path.write_bytes(b'x' * len(stored))
+        with pytest.raises(ContractError, match='checksum differs'):
+            _read(path, budget, deadline, expected, loans=loans)
+    finally:
+        for loan in loans:
+            loan.close()
+    assert budget.used == 0
+
+
+def test_parent_uses_the_published_numeric_manifest_digest(tmp_path):
+    import hashlib
+
+    from gf_training.ppo_run import _numeric_manifest_hash
+
+    # A receipt-bound path needs no disk pass. Only the older no-map case hashes
+    # a file itself.
+    digest = 'a' * 64
+    deadline = time.monotonic() + 15
+    assert _numeric_manifest_hash(tmp_path, {'rollout.json.zst': digest, 'rollout.pt.zst': 'b' * 64},
+        deadline) == digest
+    assert _numeric_manifest_hash(tmp_path, {'rollout.json': digest}, deadline) == digest
+    raw = b'{"legacy":true}\n'
+    (tmp_path / 'rollout.json').write_bytes(raw)
+    assert _numeric_manifest_hash(tmp_path, None, deadline) == hashlib.sha256(raw).hexdigest()
 
 
 def test_native_rollout_json_publication_limit_includes_utf8_and_newline(tmp_path, monkeypatch):
@@ -457,6 +540,7 @@ def audit_model3_live_rollout(source, learner, mode):
 
     from gf_common.domain import digest
     from gf_common.group_pack_game import storage_binding
+    from gf_models.sharded_arrays import rollout_manifest_name
     from gf_models.structured_artifacts import semantics_v3
     from gf_training.hpo_update_planning import plan_groups
     from gf_training.structured_rollout import _source_correspondence, read_game_rollout
@@ -472,9 +556,10 @@ def audit_model3_live_rollout(source, learner, mode):
     # The historical Python reader independently recomputes each token bundle,
     # GAE and target from the bounded raw arrays and writer-verified digests.
     with source.registry.budget.reserve(0) as scratch:
-        reference = read_game_rollout(source.numeric_directory, source.numeric_files['rollout.json'],
+        files = source.numeric_files
+        reference = read_game_rollout(source.numeric_directory, files[rollout_manifest_name(files)],
             learner.model, actions=context.actions, rules=context.rules, declaration=declaration,
-            expected_correspondence=expected, storage_binding=storage, _ppo_source=mode,
+            expected_correspondence=expected, storage_binding=storage, _ppo_source=mode, _expected_files=files,
             check=source._packing_deadline, reserve=scratch.resize,
             max_owned_bytes=source.registry.budget.limit - source.registry.budget.used)
         assert native.locations == tuple(reference.locations)
@@ -521,6 +606,7 @@ def test_model4_partial_budget_saved_array_first_loss():
     from gf_common.group_pack_game import storage_binding
     from gf_common.rust_ppo_source import source_mode
     from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as layout
+    from gf_models.sharded_arrays import read_json, rollout_manifest_path
     from gf_models.structured_artifacts import load_game_inference_v4
     from gf_models.structured_learning import pack_window
     from gf_training.hpo_config import hpo_training_config
@@ -561,9 +647,10 @@ def test_model4_partial_budget_saved_array_first_loss():
     reference = read_hpo_rollout(numeric, update['numeric_sha256'], model, training,
         actions=config.actions, rules=rules, expected_selection=proof['selection'],
         expected_snapshot_identity=proof['snapshot_identity'], expected_correspondence=correspondence,
-        storage_binding=storage, _ppo_source=mode)
+        storage_binding=storage, _ppo_source=mode, _expected_files=update['numeric_files'])
     assert 0 < reference.used_decisions < reference.collected_decisions
-    manifest = json.loads((numeric / 'rollout.json').read_bytes())
+    manifest = read_json(rollout_manifest_path(numeric, update['numeric_files']),
+        expected_digest=update['numeric_sha256'])
     stored = read_rollout_arrays(numeric, manifest['data'])
     order = np.random.Generator(np.random.PCG64(state['seed'])).permutation(len(reference)).tolist()
     logical = order[:training.minibatch_size]

@@ -41,6 +41,7 @@ from gf_models.config import (
     TransformerModelConfig,
     ordinary_ppo_update,
 )
+from gf_models.sharded_arrays import ROLLOUT_MANIFEST, rollout_manifest_name
 from gf_models.torch_runtime import NUMERICS, runtime_metadata
 from gf_training.collection import (
     CollectionPlan,
@@ -63,6 +64,12 @@ from gf_training.native_ppo import preprocessing_identity, stage_rollout
 from gf_training.ppo import ingest_collection, write_rollout
 
 Collector = Callable[[CollectionPlan], Awaitable[FinalizedCollection]]
+
+
+def _numeric_manifest_hash(directory: Path, files: Json | None, deadline: float) -> str:
+    if files is not None:
+        return files[rollout_manifest_name(files)]
+    return sha256(directory / ROLLOUT_MANIFEST, deadline)
 
 
 def source_identity(deadline: float = float("inf")) -> Json:
@@ -904,7 +911,7 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                                     decision_count = len(decisions)
                                     del decisions
                             if owned: assert numeric_files is not None
-                            numeric_hash = numeric_files['rollout.json'] if (owned or rust) and numeric_files is not None else sha256(numeric / 'rollout.json', execution)
+                            numeric_hash = _numeric_manifest_hash(numeric, numeric_files if owned or rust else None, execution)
                             if measure_owned(execution) > training.max_owned_bytes or time.monotonic() >= execution:
                                 raise RuntimeError('PPO collection/encoding exceeded execution/storage limits')
                             next_generation = generation + 1

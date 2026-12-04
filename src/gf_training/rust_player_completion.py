@@ -1,6 +1,7 @@
 """Independent cold original/numeric/saved-state validation; no CUDA or learner."""
 from __future__ import annotations
 
+import hashlib
 import json
 from contextlib import ExitStack
 from pathlib import Path
@@ -12,6 +13,11 @@ from gf_common.rust_player import LEARNED_POLICY_KINDS, deadline_seconds
 from gf_common.rust_ppo_source import native_rollout_schema, source_encoder, source_mode
 from gf_models.config import PPOUpdateConfig, ordinary_ppo_update
 from gf_models.pt import payload_files
+from gf_models.sharded_arrays import (
+    COMPRESSED_ROLLOUT_MANIFEST,
+    MAX_MANIFEST_BYTES,
+    rollout_manifest_path,
+)
 from gf_models.structured_sealed import checksum as sealed_checksum
 from gf_models.structured_sealed import parse_sealed_object
 from gf_training.group_pack_pool import PackedArtifactPool
@@ -406,24 +412,42 @@ class ColdFinalizedRustParent:
 def _read(path: Path, budget: Any, deadline: float, expected: str | None = None,
           *, loans: list[Any], hpo_update: bool = False) -> tuple[Json, str]:
     """Borrowed JSON within this one admitted helper scope, no data authority."""
-    if hpo_update:
+    compressed_rollout = path.name == COMPRESSED_ROLLOUT_MANIFEST
+    if hpo_update or compressed_rollout:
         expected = sealed_checksum(expected)
-    original = (OriginalFile(path, deadline, max_bytes=hpo_update_bytes.UPDATE_MAX_BYTES)
-        if hpo_update else OriginalFile(path, deadline))
+    if compressed_rollout:
+        # Bind the held identity without pre-reading. Authenticate the actual
+        # buffer handed to the zstd decoder once under the caller's loan.
+        original = OriginalFile(path, deadline, max_bytes=MAX_MANIFEST_BYTES, expected_sha256=expected)
+    elif hpo_update:
+        original = OriginalFile(path, deadline, max_bytes=hpo_update_bytes.UPDATE_MAX_BYTES)
+    else:
+        original = OriginalFile(path, deadline)
     try:
         if expected is not None and original.sha256 != expected:
             raise ContractError('cold original control checksum differs')
         size = original.identity.st_size
-        if hpo_update and path.name.endswith('.json.zst'):
+        if compressed_rollout or (hpo_update and path.name.endswith('.json.zst')):
             from gf_training.group_pack_resources import remaining
             workspace = budget.reserve(2 * size + 1)
             loans.append(workspace)
-            raw = hpo_update_bytes.decode_zstd_update(original.read(size), charge=workspace.resize,
-                check=lambda: remaining(deadline))
+            if compressed_rollout:
+                stored = original.read(size)
+                if hashlib.sha256(stored).hexdigest() != expected:
+                    raise ContractError('cold original control checksum differs')
+                raw = hpo_update_bytes.decode_zstd_update(stored, charge=workspace.resize,
+                    check=lambda: remaining(deadline), label='rollout manifest')
+                del stored
+            else:
+                raw = hpo_update_bytes.decode_zstd_update(original.read(size), charge=workspace.resize,
+                    check=lambda: remaining(deadline))
             # The same loan remains reachable through cold error cleanup if a
             # traceback retains the original/decompressed buffers or parser data.
             workspace.resize(32 * len(raw) + 65536)
-            return parse_sealed_object(raw), original.sha256
+            value = parse_sealed_object(raw)
+            if compressed_rollout:
+                remaining(deadline)
+            return value, original.sha256
         loans.append(budget.reserve(32 * size + 65536))
         value = (parse_sealed_object if hpo_update else json.loads)(original.read(size))
         return value, original.sha256
@@ -761,13 +785,13 @@ def _audit_sealed_update(ownership: Any, pool: PackedArtifactPool, loaded: Any, 
     mark = len(control_loans)
     _audit_source_device_plan(update, loaded=loaded, state=state, source_invocation=usage['invocation_id'],
         record_root=record_root, pool=pool, deadline=deadline, loans=control_loans)
-    numeric = ownership.directory / 'numeric' / batch_id / 'rollout.json'
-    if ownership.directory / update['numeric'] != numeric.parent or update['numeric_files'].get('rollout.json') != update['numeric_sha256']:
+    numeric = rollout_manifest_path(ownership.directory / 'numeric' / batch_id, update['numeric_files'])
+    if ownership.directory / update['numeric'] != numeric.parent or update['numeric_files'][numeric.name] != update['numeric_sha256']:
         raise ContractError('sealed PPO numeric manifest path or checksum differs')
     header, _ = _read(numeric, pool.budget, deadline, update['numeric_sha256'], loans=control_loans)
     native_rollout_schema(header, hpo=hpo, expected_source=proof['ppo_source'])
     shard_files = payload_files(header['data'], 'rollout')
-    if shard_files != {name: sha for name, sha in update['numeric_files'].items() if name != 'rollout.json'}:
+    if shard_files != {name: sha for name, sha in update['numeric_files'].items() if name != numeric.name}:
         raise ContractError('sealed PPO numeric manifest differs from the committed recipe or file inventory')
     verify_numeric_files(numeric.parent, header['data'], deadline=deadline, budget=pool.budget, verify_hash=verify_numeric_hash)
     del header, shard_files

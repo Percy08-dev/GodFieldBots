@@ -54,9 +54,11 @@ from gf_models.pt import (
 )
 from gf_models.sharded_arrays import (
     MAX_MANIFEST_BYTES,
+    ROLLOUT_MANIFEST,
     create_output_directory,
     json_bytes,
     read_json,
+    rollout_manifest_path,
     write_owned_json,
 )
 from gf_models.structured_artifacts import semantics, semantics_v3
@@ -928,12 +930,15 @@ def _read_rollout(directory: Path, expected_digest: str, model: Any, *,
             check_input_binding(raw, action_contract=action_contract, purpose=purpose, synthetic_capacity=synthetic_capacity)
         else:
             _context.check(raw)
-    manifest = original_manifest if original_manifest is not None else read_json(directory / "rollout.json",
-        expected_digest=expected_digest, max_owned_bytes=limit - extra_owned_bytes)
+    manifest_path = (rollout_manifest_path(directory, _expected_files)
+        if _expected_files is not None or (_ppo_source is not None and original_manifest is None)
+        else directory / ROLLOUT_MANIFEST)
+    manifest = original_manifest if original_manifest is not None else read_json(manifest_path,
+        expected_digest=expected_digest, max_owned_bytes=limit - extra_owned_bytes, check=poll, reserve=reserve)
     poll()
     payload = pt_descriptor(manifest.get('data'), 'rollout', max_bytes=limit - extra_owned_bytes)
     if (_expected_files is not None
-            and (_expected_files != {'rollout.json': expected_digest, payload['file']: payload['sha256']}
+            and (_expected_files != {manifest_path.name: expected_digest, payload['file']: payload['sha256']}
                  or {path.name for path in directory.iterdir()} != set(_expected_files))):
         raise ContractError('rollout PT file inventory differs from committed Source')
     rust_training = _ppo_source is not None

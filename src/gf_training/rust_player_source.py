@@ -21,6 +21,7 @@ from gf_common.domain import ContractError, Json, canonical, digest
 from gf_common.rust_ppo_source import source_encoder, source_mode
 from gf_models.config import ordinary_ppo_update
 from gf_models.pt import file_identity, payload_files
+from gf_models.sharded_arrays import ROLLOUT_MANIFEST, rollout_manifest_name
 from gf_training.group_pack_pool import OriginalArtifactReader, PackedArtifactPool
 from gf_training.group_pack_resources import close_resources, retain_cleanup
 from gf_training.group_pack_source import OriginalFile, PackedSource
@@ -515,7 +516,8 @@ class RustPlayerSource:
                 max_owned_bytes=local.learner.model.resources.max_owned_bytes,
                 reserve=lambda size: planning.resize(max(0, size - self._rollout.resident_bytes)))
             self.numeric_directory = directory
-            self._numeric_files = {'rollout.json': sha256(directory / 'rollout.json'), **payload_files(metadata['data'], 'rollout')}
+            self._numeric_files = {ROLLOUT_MANIFEST: sha256(directory / ROLLOUT_MANIFEST),
+                **payload_files(metadata['data'], 'rollout')}
             self._hold_numeric_files(directory, metadata, identities)
             self._numeric_metadata = canonical(metadata)
             self._charges.append(budget.reserve(32 * len(self._numeric_metadata.encode()) + 65536))
@@ -706,9 +708,10 @@ class RustPlayerSource:
                 or output != registry.directory / 'artifacts' / f'{registry.state["updates"] + 1:06}'):
             raise ContractError('actual unchanged single-use persisted Source/local generation required')
         native = self.collection.pack_verification is not None
+        manifest_name = rollout_manifest_name(self._numeric_files)
         limit = registry.config.preprocessing.max_source_file_mib * 1024**2
         for name, original in self._numeric_originals.items():
-            if native and name == 'rollout.json':
+            if native and name == manifest_name:
                 if original.identity.st_size > limit:
                     raise ValueError('original file exceeds admission')
                 original.verify_contents()
@@ -716,7 +719,7 @@ class RustPlayerSource:
                 original.recheck()
         if native:
             self.require()  # Recheck the same held Pack after the numeric read interval.
-        elif canonical(json.loads(self._numeric_originals['rollout.json'].read(limit))) != self._numeric_metadata:
+        elif canonical(json.loads(self._numeric_originals[manifest_name].read(limit))) != self._numeric_metadata:
             raise ContractError('actual persisted numeric metadata changed')
         before = local.learner.steps
         self.state = 'UPDATING'  # Failures are terminal; no retry resets Adam/RNG.
@@ -755,7 +758,7 @@ class RustPlayerSource:
                 or update['result_snapshot_identity'] != policy.identity
                 or update['accepted_decisions'] != self.decision_count
                 or canonical(update['numeric_files']) != canonical(self._numeric_files)
-                or update['numeric_sha256'] != self._numeric_files['rollout.json']
+                or update['numeric_sha256'] != self._numeric_files[rollout_manifest_name(self._numeric_files)]
                 or update['collection_manifest_sha256'] != self.collection.manifest_sha256
                 or canonical(update['source_proof']) != self._proof_json
                 or canonical(update['metrics']) != self.metrics

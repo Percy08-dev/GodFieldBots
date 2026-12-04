@@ -26,7 +26,7 @@ from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
 from gf_models.hpo_config import validate_model_v5
 from gf_models.learner_cuda import native_hpo_update_logical_bytes
 from gf_models.pt import payload_files, read_pt, unpack_rollout
-from gf_models.sharded_arrays import read_json
+from gf_models.sharded_arrays import read_json, rollout_manifest_path
 from gf_models.structured_artifacts import load_game_inference_v4
 from gf_models.structured_config import (
     ModelConfigV4,
@@ -134,7 +134,8 @@ def read_source(run: ArchivedRun, number: int) -> tuple[Json, dict[str, Any], Js
             or update["runtime_binding_sha256"] != run.state["runtime_binding_sha256"]):
         raise ContractError("fixed PPO archive requires a committed Model4 PPO update")
     directory = run.path / numeric
-    manifest = read_json(directory / "rollout.json", expected_digest=update["numeric_sha256"])
+    manifest_path = rollout_manifest_path(directory, update["numeric_files"])
+    manifest = read_json(manifest_path, expected_digest=update["numeric_sha256"])
     mode = source_mode(run.state["effective_config"])
     native_rollout_schema(manifest, hpo=True, expected_source=mode)
     context = _RolloutContext(run.config.actions, card_instance_rules())
@@ -169,7 +170,7 @@ def read_source(run: ArchivedRun, number: int) -> tuple[Json, dict[str, Any], Js
             or proof["snapshot_identity"] != previous["snapshot_identity"]
             or proof["ppo_source"] != expected["ppo_source"]
             or not manifest["policy_version"].startswith(f"mlp-ppo-v4-{previous['inference_sha256']}-")
-            or {**payload_files(manifest["data"], "rollout"), "rollout.json": update["numeric_sha256"]} != update["numeric_files"]):
+            or {**payload_files(manifest["data"], "rollout"), manifest_path.name: update["numeric_sha256"]} != update["numeric_files"]):
         raise ContractError("archive selected endpoint, policy or tensor inventory differs")
     for episode in manifest["episodes"]:
         context.check({key: episode[key] for key in classification})

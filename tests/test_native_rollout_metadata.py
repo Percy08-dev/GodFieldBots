@@ -65,9 +65,11 @@ def cohort(request):
     digests = tuple(map(_episode_correspondence_digest, records))
     correspondence = _source_correspondence('b' * 64, declaration, digests, hpo=hpo, game=True)
 
-    def read(directory, *, mode=MODE, snapshot=SNAPSHOT):
-        sha = sha256(directory / 'rollout.json')
-        options = {'actions': ACTIONS, 'rules': RULES, 'expected_correspondence': correspondence, '_ppo_source': mode}
+    def read(directory, *, mode=MODE, snapshot=SNAPSHOT, files=None):
+        path = directory / 'rollout.json.zst'
+        sha = sha256(path if path.exists() else directory / 'rollout.json')
+        options = {'actions': ACTIONS, 'rules': RULES, 'expected_correspondence': correspondence, '_ppo_source': mode,
+            '_expected_files': files}
         if hpo:
             return read_hpo_rollout(directory, sha, learner.model, learner.training, expected_selection=selection,
                 expected_snapshot_identity=snapshot, **options)
@@ -161,7 +163,7 @@ def test_native_writer_omits_redundancy_and_both_schemas_keep_exact_source(tmp_p
         patch.setattr(rust_ppo_rollout, 'asdict', checked_asdict)
         manifest = _persist(compact, cohort)
     assert manifest['schema_version'] == (10 if cohort.hpo else 9)
-    assert {path.name for path in compact.iterdir()} == {'rollout.json', 'rollout.pt.zst'}
+    assert {path.name for path in compact.iterdir()} == {'rollout.json.zst', 'rollout.pt.zst'}
     for episode in manifest['episodes']:
         assert 'selections' not in episode
         assert all('key' not in block for block in episode['raw_blocks'])
@@ -169,7 +171,7 @@ def test_native_writer_omits_redundancy_and_both_schemas_keep_exact_source(tmp_p
     assert not manifest['episodes'][1]['frames']
     legacy = tmp_path / 'legacy'
     _write_legacy_rollout(legacy, compact, manifest, cohort)
-    assert (compact / 'rollout.json').stat().st_size < (legacy / 'rollout.json').stat().st_size
+    assert (compact / 'rollout.json.zst').stat().st_size < (legacy / 'rollout.json').stat().st_size
     reference = tmp_path / 'reference'
     reference_manifest = (write_hpo_rollout(reference, cohort.reference, selection=cohort.selection) if cohort.hpo
         else _write_rollout(reference, cohort.reference))
@@ -220,7 +222,11 @@ def test_native_numeric_audit_refuses_corruption(tmp_path, cohort, damage, expec
             # Selection, despite leaving its numerical value equal.
             arrays['e.0.old_logprob'][-1] = 0.0 if damage == 'source' else -0.5
         manifest['data'] = write_rollout_arrays(directory, arrays)
-    atomic_json(directory / 'rollout.json', manifest)
+    if damage == 'missing-mode':
+        (directory / 'rollout.json.zst').unlink()
+        atomic_json(directory / 'rollout.json', manifest)
+    else:
+        (directory / 'rollout.json.zst').write_bytes(zstd.compress((canonical(manifest) + '\n').encode()))
     with pytest.raises(ContractError, match=expected):
         cohort.read(directory, mode=None if damage == 'missing-mode' else MODE)
 
@@ -243,8 +249,10 @@ def test_fixed_input_diagnostics_derive_identical_frame_operands(tmp_path, cohor
     manifest = _persist(compact, cohort)
     legacy = tmp_path / 'legacy'
     old = _write_legacy_rollout(legacy, compact, manifest, cohort)
-    _, new_rows = replay_rows(compact, cohort.learner.network)
-    _, old_rows = replay_rows(legacy, cohort.learner.network)
+    new_hash, new_rows = replay_rows(compact, cohort.learner.network)
+    old_hash, old_rows = replay_rows(legacy, cohort.learner.network)
+    assert new_hash == sha256(compact / 'rollout.json.zst')
+    assert old_hash == sha256(legacy / 'rollout.json')
     _assert_replay_rows_equal(old_rows, new_rows)
     if cohort.hpo:
         arrays = read_rollout_arrays(compact, manifest['data'])
@@ -262,3 +270,31 @@ def test_fixed_input_diagnostics_derive_identical_frame_operands(tmp_path, cohor
             assert checked_rollout(archived, python_arrays, width=8).vectors == fixed.vectors
         with pytest.raises(ContractError, match='original snapshot identity'):
             cohort.read(compact, snapshot='c' * 64)
+
+
+def test_numeric_reader_uses_committed_manifest_and_rejects_ambiguous_map(tmp_path, cohort):
+    directory = tmp_path / 'numeric'
+    manifest = _persist(directory, cohort)
+    control = directory / 'rollout.json.zst'
+    files = {control.name: sha256(control), manifest['data']['file']: manifest['data']['sha256']}
+    assert len(cohort.read(directory, files=files)) == len(cohort.reference)
+    with pytest.raises(ContractError, match='exactly one rollout manifest'):
+        cohort.read(directory, files={**files, 'rollout.json': 'a' * 64})
+    with pytest.raises(ContractError, match='exactly one rollout manifest'):
+        cohort.read(directory, files={manifest['data']['file']: manifest['data']['sha256']})
+
+
+def test_standalone_replay_does_not_fall_back_from_compressed_manifest(tmp_path, cohort):
+    from tools.model5_fixed_inference import replay_rows
+
+    directory = tmp_path / 'numeric'
+    manifest = _persist(directory, cohort)
+    atomic_json(directory / 'rollout.json', manifest)
+    control = directory / 'rollout.json.zst'
+    control.write_bytes(b'invalid zstd')
+    with pytest.raises(ContractError, match='invalid rollout manifest zstd frame'):
+        replay_rows(directory, cohort.learner.network)
+    control.unlink()
+    control.symlink_to('missing-target')
+    with pytest.raises(ContractError, match='invalid bounded manifest'):
+        replay_rows(directory, cohort.learner.network)

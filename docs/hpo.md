@@ -596,12 +596,16 @@ G0と最新2個以上の再開状態、Pool・評価が参照中の推論重み�
 ## コマンド
 
 HPO のニューラルチェックポイントは `weights.pt` と `resume.pt` です。Native PPO の入力は
-書き込み前に zstd で圧縮し、`rollout.pt.zst` に保存します。保存済みの
-`rollout.pt` もファイル名に応じて読み込みます。`hpo run` の新規・再開、`hpo compare`、監査で PT の内容まで
+書き込み前に zstd で圧縮し、`rollout.pt.zst` と `rollout.json.zst` に保存します。
+保存済みの `rollout.pt` と `rollout.json` もファイル名に応じて読み込みます。
+`hpo run` の新規・再開、`hpo compare`、監査で PT の内容まで
 照合する場合は `--verify-hashes` を指定します。運用中の推論には、現在の世代に
 対応する更新時の RAM スナップショットを使います。旧 NPZ run は保存時の Git
 リビジョンと実行環境で開いてください。 [PT 保存契約](adr/0094-neural-pt-persistence.md) ·
-[Native PPO 入力の圧縮](adr/0119-zstd-native-ppo-rollouts.md)
+[Native PPO テンソルの圧縮](adr/0119-zstd-native-ppo-rollouts.md) ·
+[ロールアウト JSON の圧縮](adr/0120-zstd-native-rollout-manifests.md)
+
+圧縮済みの JSON は `zstd -dc rollout.json.zst | python3 -m json.tool | less` で閲覧できます。
 
 Model5 は `version = "5"` と `temporal.kind = "parallel-window-mlp"` を
 明示する Native HPO6 の構成です。実行レシピは `batched-torch-parallel-window-v1`。

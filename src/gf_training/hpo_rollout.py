@@ -159,14 +159,27 @@ def read_hpo_rollout(directory: Path, expected_digest: str, model: ModelConfigV4
     from gf_training.structured_rollout import _hpo_semantics, _read_rollout
     validate_hpo_model(model, layout=CORRECTED_CARD_INSTANCE_LAYOUT)
     training = hpo_training_config(asdict(training))
-    from gf_models.sharded_arrays import read_json
+    from gf_models.sharded_arrays import (
+        COMPRESSED_ROLLOUT_MANIFEST,
+        ROLLOUT_MANIFEST,
+        read_json,
+        rollout_manifest_path,
+    )
     from gf_training.hpo_artifacts import checked_phase_limits
     numeric_limit = options.pop('numeric_budget_bytes', checked_phase_limits()['numeric_budget_bytes'])
     integer(numeric_limit, 1, 2**63 - 1)
     poll = options.get('check') or (lambda: None)
     poll()
-    manifest = read_json(directory/'rollout.json', expected_digest=expected_digest,
-        max_owned_bytes=min(numeric_limit, 12*1024**3))
+    files = options.get('_expected_files')
+    manifest_path = (rollout_manifest_path(directory, files)
+        if files is not None or options.get('_ppo_source') is not None else directory / ROLLOUT_MANIFEST)
+    manifest_limit = min(numeric_limit, 12*1024**3)
+    if manifest_path.name == COMPRESSED_ROLLOUT_MANIFEST:
+        limit = min(numeric_limit, options.get('max_owned_bytes') or numeric_limit, model.resources.max_owned_bytes)
+        extra_owned_bytes = integer(options.get('extra_owned_bytes', 0), 0, limit)
+        manifest_limit = min(manifest_limit, limit - extra_owned_bytes)
+    manifest = read_json(manifest_path, expected_digest=expected_digest, max_owned_bytes=manifest_limit,
+        check=poll, reserve=options.get('reserve', lambda _: None))
     options.update(original_manifest=manifest)
     options['max_owned_bytes'] = min(options.get('max_owned_bytes', numeric_limit), numeric_limit)
     selection = checked_selection(expected_selection)
