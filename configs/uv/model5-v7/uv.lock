@@ -214,7 +214,7 @@ model-docs = [
 ]
 
 [[package]]
-name = "godfieldbots-model5-v7-attack-order"
+name = "godfieldbots-model5-v7"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

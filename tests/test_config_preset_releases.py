@@ -25,7 +25,8 @@ MODEL5_DEFAULT = "configs/hpo/model5-w8-grouped-v7.toml"
 MODEL5_TRANSITION_ADR = "docs/adr/0113-model5-v7-default-entry-transition.md"
 MODEL5_RETIREMENT_ADR = "docs/adr/0117-model5-v7-canonical-fixed-preset.md"
 MODEL5_PRE_RETIREMENT = "612acce3f3248f03c7d50ac390fc9b888023dd15"
-MODEL5_FIXED_UV_LOCK = "configs/uv/model5-v7-attack-order/uv.lock"
+MODEL5_PRE_UV_RENAME = "ba01e89fa8c27e8e544837a0404186a405033e1d"
+MODEL5_FIXED_UV_LOCK = "configs/uv/model5-v7/uv.lock"
 V7_BASE = "configs/experiments/hpo-rust-model5-w8-grouped-v7-base.toml"
 ADR = "docs/adr/0105-grouped-v7-checkpoint-evaluation.md"
 
@@ -46,9 +47,8 @@ def repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
-@pytest.fixture
-def model5_legacy_repo(tmp_path: Path) -> Path:
-    args = ["git", "archive", MODEL5_PRE_RETIREMENT, "configs"]
+def _archived_config_checkout(tmp_path: Path, revision: str) -> Path:
+    args = ["git", "archive", revision, "configs"]
     archive = subprocess.run(args, cwd=ROOT, capture_output=True, check=False)
     if archive.returncode:
         shallow = subprocess.run(["git", "rev-parse", "--is-shallow-repository"], cwd=ROOT,
@@ -61,6 +61,11 @@ def model5_legacy_repo(tmp_path: Path) -> Path:
     _git(tmp_path, "init", "-q")
     _git(tmp_path, "commit", "--allow-empty", "-qm", "initial checkout")
     return tmp_path
+
+
+@pytest.fixture
+def model5_legacy_repo(tmp_path: Path) -> Path:
+    return _archived_config_checkout(tmp_path, MODEL5_PRE_RETIREMENT)
 
 
 def _release(root: Path, kind: str, path: str, version: int = 1) -> dict[str, Any]:
@@ -408,3 +413,60 @@ def test_model5_fixed_entry_retires_the_old_launch_paths(model5_legacy_repo: Pat
     adr.write_text("# Decision\n\n- Status: Proposed\n")
     with pytest.raises(ContractError, match="Accepted ADR"):
         check_catalog(repo)
+
+
+@pytest.mark.parametrize("fault", [None, "modified-v2", "partial-v2", "modified-fix", "partial-fix"])
+def test_model5_uv_rename_requires_exact_historical_pin_pairs(tmp_path: Path, fault: str | None) -> None:
+    from tools.check_config_presets import check_catalog
+
+    revision = MODEL5_PRE_RETIREMENT if fault in {"modified-v2", "partial-v2"} else MODEL5_PRE_UV_RENAME
+    repo = _archived_config_checkout(tmp_path, revision)
+    if fault is not None:
+        catalog = tomllib.loads((repo / CATALOG).read_text())
+        directory = "model5-v7" if fault.endswith("-v2") else "model5-v7-attack-order"
+        path = f"configs/uv/{directory}/uv.lock"
+        if fault.startswith("modified-"):
+            catalog["files"][path] = "0" * 64
+        else:
+            del catalog["files"][path]
+        _write(repo, {kind: catalog[kind] for kind in ("hpo", "training")}, pins=catalog["files"])
+    _git(repo, "add", "configs")
+    _git(repo, "commit", "-qm", "publish prior Model5 uv projects")
+    shutil.rmtree(repo / "configs")
+    shutil.copytree(ROOT / "configs", repo / "configs", ignore=shutil.ignore_patterns(".*"))
+    shutil.copytree(ROOT / "docs" / "adr", repo / "docs" / "adr")
+
+    if fault is None:
+        result = check_catalog(repo)
+        release = result.releases["hpo", "mlp-convergence", 6]
+        assert release.support_files == ("configs/uv/model5-v7/pyproject.toml", MODEL5_FIXED_UV_LOCK)
+        assert "configs/uv/model5-v7-attack-order/uv.lock" not in result.files
+    else:
+        with pytest.raises(ContractError, match="unrecognized existing Model5 uv pin"):
+            check_catalog(repo)
+
+
+def test_model5_uv_rename_preserves_other_published_support_pins(model5_legacy_repo: Path) -> None:
+    from tools.check_config_presets import check_catalog
+
+    repo = model5_legacy_repo
+
+    def attach_model5_lock() -> None:
+        catalog = tomllib.loads((repo / CATALOG).read_text())
+        release = next(row for row in catalog["training"] if row["entry"] == TRAIN)
+        release.setdefault("support_files", []).append(MODEL5_FIXED_UV_LOCK)
+        _write(repo, {kind: catalog[kind] for kind in ("hpo", "training")}, pins=catalog["files"])
+
+    attach_model5_lock()
+    _git(repo, "add", "configs")
+    _git(repo, "commit", "-qm", "publish a training release with the original uv lock")
+    shutil.rmtree(repo / "configs")
+    shutil.copytree(ROOT / "configs", repo / "configs", ignore=shutil.ignore_patterns(".*"))
+    shutil.copytree(ROOT / "docs" / "adr", repo / "docs" / "adr")
+    attach_model5_lock()
+    with pytest.raises(ContractError, match=rf"{TRAIN}:.*published support pin.*{MODEL5_FIXED_UV_LOCK}"):
+        check_catalog(repo)
+
+    _git(repo, "add", "configs", "docs")
+    _git(repo, "commit", "-qm", "publish training with the stable Model5 uv lock")
+    assert MODEL5_FIXED_UV_LOCK in check_catalog(repo).releases["training", "ppo", 1].support_files

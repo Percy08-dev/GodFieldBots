@@ -423,7 +423,7 @@ def prepare_campaign(loaded: LoadedHPOConfig, directory: Path, *, mode: str,
     native = binary_identity() if fixed_model5 else None
     if native is not None and native['build'].get('native_source_sha256') != _MODEL5_FIXED_NATIVE_SOURCE:
         raise ContractError('Model5 v7 requires the fixed Rust wheel. '
-                            'Run uv sync --locked --project configs/uv/model5-v7-attack-order '
+                            'Run uv sync --locked --project configs/uv/model5-v7 '
                             'and use its .venv/bin/gf-bots.')
     check_native_collection_storage(getattr(loaded.base.config, 'storage', None), directory,
                                     catalog_root=hpo._originals(loaded))

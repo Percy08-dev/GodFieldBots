@@ -61,10 +61,19 @@ _MODEL5_ATTACK_ORDER = "configs/hpo/model5-w8-grouped-v7-attack-order.toml"
 _MODEL5_V2_SHA = "9189ea16ccae689dcf9d5f15b871060ccd45e460340dd2efdc1b266097a7aaf0"
 _MODEL5_V5_SHA = "ac1248f74d2e06d7b480f5a95b1117dc1ef9cb8be499da26ae10c67934404e3a"
 _MODEL5_V6_SHA = "a6279784f3295b2224124fa0db7b12e2d8799946a721d98493beba6601cf8140"
-_MODEL5_FIXED_SHA = "3cf7dcea8f9ded0cd55466f62f2afaa05a51c6a73f315d9964d1c0e24a840524"
+_MODEL5_PRE_UV_RENAME_SHA = "3cf7dcea8f9ded0cd55466f62f2afaa05a51c6a73f315d9964d1c0e24a840524"
+_MODEL5_FIXED_SHA = "bdc27023195b2ed23e07add1d2decc555426dcbfbd0eaa0c68867e74a26d1ae0"
 _MODEL5_TRANSITION_ADR = "docs/adr/0113-model5-v7-default-entry-transition.md"
 _MODEL5_RETIREMENT_ADR = "docs/adr/0117-model5-v7-canonical-fixed-preset.md"
 _MODEL5_FIXED_SUPPORT = {
+    "configs/uv/model5-v7/pyproject.toml": "a7570fa0df71604655a1af9ac46f41b55de409cbe5563b4f4c94d101f3f5be5f",
+    "configs/uv/model5-v7/uv.lock": "ba4c38fb23d2c45193fa5c6e5a0bfe2801054c37f4e484dceeb191933a78843a",
+}
+_MODEL5_V2_SUPPORT = {
+    "configs/uv/model5-v7/pyproject.toml": "372ec570692a2a0d180239616b9e2945bb92f6caf7486375676c16346e7b651b",
+    "configs/uv/model5-v7/uv.lock": "f927d16513d9990fb82e7a079507d00148884472d602d13d6e44217113b5bd34",
+}
+_MODEL5_TRANSITIONAL_SUPPORT = {
     "configs/uv/model5-v7-attack-order/pyproject.toml": "824050a2ff4660790c55a3d5b79dde91dadb3fbee689e9eaf5147696db1cd747",
     "configs/uv/model5-v7-attack-order/uv.lock": "5bfc808d6bc32390f3d486bc88fabb5fa4a30eba68acf0f0d517fb54bd250b1a",
 }
@@ -78,9 +87,10 @@ _MODEL5_RETIRED_FILES = {
     _MODEL5_ARCHIVE, _MODEL5_NATIVE_EVAL, _MODEL5_NATIVE_AUDIT, _MODEL5_ATTACK_ORDER,
     "configs/experiments/hpo-rust-model5-w8-grouped-v7-native-eval-base.toml",
     "configs/experiments/hpo-rust-model5-w8-grouped-v7-native-audit-base.toml",
+    *_MODEL5_TRANSITIONAL_SUPPORT,
 } | {
     f"configs/uv/{project}/{name}"
-    for project in ("model5-v7", "model5-v7-native-eval", "model5-v7-native-audit")
+    for project in ("model5-v7-native-eval", "model5-v7-native-audit")
     for name in ("pyproject.toml", "uv.lock")
 }
 
@@ -368,15 +378,42 @@ def _model5_retirement_base(root: Path, base: PresetCatalog, catalog: PresetCata
         raise ContractError(f"{fixed.entry}: retain the approved Model5 feature removal")
     if set(fixed.support_files) != set(_MODEL5_FIXED_SUPPORT):
         raise ContractError(f"{fixed.entry}: use the approved Model5 uv project")
-    for path, sha in {_MODEL5_DEFAULT: _MODEL5_FIXED_SHA, **_MODEL5_FIXED_SUPPORT}.items():
+    fixed_pins = {_MODEL5_DEFAULT: _MODEL5_FIXED_SHA, **_MODEL5_FIXED_SUPPORT}
+    for path, sha in fixed_pins.items():
         if catalog.files.get(path) != sha:
             raise ContractError(f"{path}: pin differs from the fixed Model5 release approved by ADR0117")
-    if base.files.get(_MODEL5_DEFAULT) not in (None, _MODEL5_V2_SHA, _MODEL5_V5_SHA, _MODEL5_FIXED_SHA):
-        raise ContractError(f"{fixed.entry}: cannot replace an unrecognized existing preset file pin")
-    if (previous is not None and previous != fixed
-            and (previous != replace(fixed, entry=_MODEL5_ATTACK_ORDER, removed_features={})
-                 or base.files.get(_MODEL5_ATTACK_ORDER) != _MODEL5_V6_SHA)):
+
+    transitional = replace(fixed, support_files=tuple(sorted(_MODEL5_TRANSITIONAL_SUPPORT)))
+    early_v6 = replace(transitional, entry=_MODEL5_ATTACK_ORDER, removed_features={})
+    base_uv = dict(_MODEL5_V2_SUPPORT) if _MODEL5_V2 in base.releases else {}
+    approved_base_pins: tuple[str | None, ...]
+    if previous is None:
+        approved_base_pins = (None, _MODEL5_V2_SHA, _MODEL5_V5_SHA)
+    elif previous == fixed:
+        approved_base_pins = (_MODEL5_FIXED_SHA,)
+        base_uv.update(_MODEL5_FIXED_SUPPORT)
+    elif previous == transitional:
+        approved_base_pins = (_MODEL5_PRE_UV_RENAME_SHA,)
+        base_uv.update(_MODEL5_TRANSITIONAL_SUPPORT)
+    elif previous == early_v6 and base.files.get(_MODEL5_ATTACK_ORDER) == _MODEL5_V6_SHA:
+        approved_base_pins = (_MODEL5_V5_SHA,)
+        base_uv.update(_MODEL5_TRANSITIONAL_SUPPORT)
+    else:
         raise ContractError(f"{fixed.entry}: cannot replace an unrecognized existing Model5 release")
+    if base.files.get(_MODEL5_DEFAULT) not in approved_base_pins:
+        raise ContractError(f"{fixed.entry}: cannot replace an unrecognized existing preset file pin")
+    for path in sorted(_MODEL5_FIXED_SUPPORT.keys() | _MODEL5_TRANSITIONAL_SUPPORT.keys()):
+        if base.files.get(path) != base_uv.get(path):
+            raise ContractError(f"{path}: cannot replace an unrecognized existing Model5 uv pin")
+
+    replaced_pins = {path for path in fixed_pins.keys() & base.files.keys() if fixed_pins[path] != base.files[path]}
+    for key, release in base.releases.items():
+        if key == _MODEL5_V6 or key in _MODEL5_RETIRING_RELEASES:
+            continue
+        for path in release.support_files:
+            if path in replaced_pins:
+                raise ContractError(f"{release.entry}: Model5 migration cannot replace published support pin {path}")
+
     for key, entries in _MODEL5_RETIRING_RELEASES.items():
         prior = base.releases.get(key)
         if prior is not None and prior.entry not in entries:
@@ -390,7 +427,7 @@ def _model5_retirement_base(root: Path, base: PresetCatalog, catalog: PresetCata
         {key: release for key, release in base.releases.items() if key not in _MODEL5_RETIRING_RELEASES}
         | {_MODEL5_V6: fixed},
         {path: sha for path, sha in base.files.items() if path not in _MODEL5_RETIRED_FILES}
-        | {_MODEL5_DEFAULT: _MODEL5_FIXED_SHA},
+        | fixed_pins,
     )
 
 

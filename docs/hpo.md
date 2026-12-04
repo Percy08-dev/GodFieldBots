@@ -398,7 +398,7 @@ device全体ピークは別に扱います。進捗保存・表示の失敗は�
 `hpo watch` の `--path` にはプリセットの `storage.campaign_dir` を指定します。Model5 W8・グループ探索 v7 の版6の例です。
 
 ```sh
-configs/uv/model5-v7-attack-order/.venv/bin/gf-bots hpo watch \
+configs/uv/model5-v7/.venv/bin/gf-bots hpo watch \
   --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7/parents/campaign
 ```
 
@@ -646,9 +646,9 @@ Rust の対戦ランタイムと共有 CUDA バッチ推論を使います。同
 TensorBoard 付きの環境を同期し、リポジトリ直下で起動します。
 
 ```sh
-uv sync --locked --project configs/uv/model5-v7-attack-order --extra tensorboard
+uv sync --locked --project configs/uv/model5-v7 --extra tensorboard
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-  configs/uv/model5-v7-attack-order/.venv/bin/gf-bots hpo run \
+  configs/uv/model5-v7/.venv/bin/gf-bots hpo run \
   --config configs/hpo/model5-w8-grouped-v7.toml \
   --mode fresh --progress plain
 ```
@@ -656,7 +656,7 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
 別の対話端末で、以下の監視コマンドを起動します。
 
 ```sh
-configs/uv/model5-v7-attack-order/.venv/bin/gf-bots hpo watch \
+configs/uv/model5-v7/.venv/bin/gf-bots hpo watch \
   --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7/parents/campaign
 ```
 

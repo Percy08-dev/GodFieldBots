@@ -158,8 +158,8 @@ def _factory_loaded(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(('mode', 'fixed_wheel', 'variant', 'message'), [
-    ('fresh', False, 'campaign-comment', r'uv sync --locked --project configs/uv/model5-v7-attack-order'),
-    ('fresh', False, 'base-comment', r'uv sync --locked --project configs/uv/model5-v7-attack-order'),
+    ('fresh', False, 'campaign-comment', r'uv sync --locked --project configs/uv/model5-v7\s'),
+    ('fresh', False, 'base-comment', r'uv sync --locked --project configs/uv/model5-v7\s'),
     ('fresh', True, 'campaign-comment', 'test reached storage preflight'),
     ('fresh', False, 'custom-campaign', 'test reached storage preflight'),
     ('fresh', False, 'custom-base', 'test reached storage preflight'),

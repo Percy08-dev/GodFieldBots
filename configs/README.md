@@ -5,7 +5,7 @@
 版3は同じモデルと評価編成を Rust・共有 CUDA バッチ推論で実行する設定、
 版4はこの構成に Rust での保存済み原本監査を加えた設定、版5は版2のファイル名と保存先で同じ評価設定を使う構成を指す。
 現行の Model5 W8 HPO は [版6](hpo/model5-w8-grouped-v7.toml) に統一し、攻撃順序を修正した Native wheel を
-専用の uv 環境で固定する。版2〜5の記録と設定は当時の Git リビジョンから参照する。
+[configs/uv/model5-v7](uv/model5-v7/pyproject.toml) で固定する。版2〜5の記録と設定は当時の Git リビジョンから参照する。
 [入口の統一と過去の設定の参照先](../docs/adr/0117-model5-v7-canonical-fixed-preset.md)
 プリセットの版は TOML の `schema_version`、モデルの版、Simulator リビジョンとは独立している。
 
