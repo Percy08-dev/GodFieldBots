@@ -271,6 +271,96 @@ def test_actual_saved_policy_needs_generation_write_and_preserves_resume_alias_c
     assert account.used == 0
 
 
+@pytest.mark.parametrize("count", [0, 129, 513])
+def test_native_retirement_writes_canonical_bytes_with_a_block_sized_budget(tmp_path, monkeypatch, count):
+    import hashlib
+    import os
+    import time
+
+    from gf_common.artifacts import json_bound
+    from gf_common.domain import canonical, digest
+    from gf_training.hpo_owned_lineage import OwnedControlWriter
+    from gf_training.lineage import run_lock
+    from tests.test_hpo_owned_numeric import budget
+
+    report = {"z_extra": True, "games": [
+        {"episode": f"game-{index:06d}", "end_kind": "natural", "cleanup_errors": [],
+         "outcome": {"label": "終了🌱\n", "detail": "a" * 160, "score": 1.5e-7}}
+        for index in range(count)], "a_extra": {"入り口": [False, None, 5]}}
+    value = {"schema_version": 1, "kind": "rust-player-native-retirement-v1",
+             "run_id": "親", "invocation_id": "test", "report": report, "report_sha256": digest(report)}
+    expected = (canonical(value) + "\n").encode()
+    limit = 6 * 1024**2
+    if count == 513:
+        assert 32 * (json_bound(value) + 1) + 65536 > limit
+
+    if count == 129:
+        original_write = os.write
+        monkeypatch.setattr(os, "write", lambda fd, data: original_write(fd, data[:17]))
+
+    account = budget()
+    path = tmp_path / "native.json"
+    with run_lock(tmp_path) as owner:
+        writer = OwnedControlWriter(owner, budget=account, limit=limit)
+        checksum = writer.write_native_retirement(path, report, run_id="親", invocation_id="test",
+                                                  deadline=time.monotonic() + 30)
+        assert path.read_bytes() == expected
+        assert checksum == hashlib.sha256(expected).hexdigest()
+        writer._completed[path].require(writer, path, checksum)
+        assert 0 < writer.parent_budget.peak <= limit
+        assert writer.parent_budget.used == account.used == 0
+
+
+def test_native_retirement_cannot_publish_with_an_oversize_late_block(tmp_path):
+    import time
+
+    from gf_training.hpo_owned_lineage import OwnedControlWriter
+    from gf_training.lineage import run_lock
+    from tests.test_hpo_owned_numeric import budget
+
+    report = {"games": [{"episode": "short"}] * 128 + [{"episode": "x" * 8192}]}
+    account = budget()
+    path = tmp_path / "native.json"
+    with run_lock(tmp_path) as owner:
+        writer = OwnedControlWriter(owner, budget=account, limit=1024**2)
+        with pytest.raises(ContractError, match="owned parent control envelope exceeded"):
+            writer.write_native_retirement(path, report, run_id="parent", invocation_id="test",
+                                           deadline=time.monotonic() + 30)
+        assert writer.failed
+        assert not path.exists()
+        assert path not in writer.files and path not in writer._completed
+        assert writer.parent_budget.used == account.used == 0
+
+
+def test_native_retirement_cannot_publish_after_file_fsync_failure(tmp_path, monkeypatch):
+    import os
+    import stat
+    import time
+
+    from gf_training.hpo_owned_lineage import OwnedControlWriter
+    from gf_training.lineage import run_lock
+    from tests.test_hpo_owned_numeric import budget
+
+    original_fsync = os.fsync
+
+    def fail_file_fsync(fd):
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("injected retirement file fsync failure")
+        original_fsync(fd)
+
+    account = budget()
+    path = tmp_path / "native.json"
+    with run_lock(tmp_path) as owner:
+        writer = OwnedControlWriter(owner, budget=account, limit=1024**2)
+        monkeypatch.setattr(os, "fsync", fail_file_fsync)
+        with pytest.raises(OSError, match="retirement file fsync failure"):
+            writer.write_native_retirement(path, {"games": []}, run_id="parent", invocation_id="test",
+                                           deadline=time.monotonic() + 30)
+        assert writer.failed and not path.exists()
+        assert path not in writer.files and path not in writer._completed
+        assert writer.parent_budget.used == account.used == 0
+
+
 def test_rust_source_refuses_metadata_without_actual_collector_owner():
     from gf_training.rust_player_source import RustPlayerSource
 

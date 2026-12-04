@@ -14,6 +14,8 @@
 
 ## 一覧
 
+[0118](0118-stream-native-retirement-report.md) — Native 終了記録を分割して書き出し、書き込み中の領域を予約する。
+
 [0117](0117-model5-v7-canonical-fixed-preset.md) — Model5 v7 HPO の入口を修正版に統一する。
 
 [0109](0109-native-hpo-campaign-progress.md) — Native HPO6 キャンペーンを既存の進捗監視につなぐ。

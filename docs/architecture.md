@@ -1364,6 +1364,12 @@ existing progress owner before teardown. It projects outcome, server-stop and
 HTTP custody facts only on failure. Writer custody ACKs, durable commits, and
 the recorded eligibility checks retain their existing owners.
 
+[ADR0118](adr/0118-stream-native-retirement-report.md) publishes Native
+retirement reports through the existing owned control writer in blocks of up
+to 128 games. The parent and Source budgets cover the current encoding block.
+The writer computes the report and file digests from the emitted canonical
+bytes. The cold audit reads the same record format and checks both digests.
+
 [ADR0071](adr/0071-hpo-tensorboard-watch.md) adds an optional TensorBoard
 companion for interactive monitoring of standalone HPO6 parents. The companion
 reads a hash-verified prefix of the committed generation chain and appends only

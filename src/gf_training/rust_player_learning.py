@@ -881,7 +881,7 @@ class RustGameOperations:
                           error: BaseException | None = None) -> None:
         import asyncio
 
-        from gf_common.domain import clone, digest
+        from gf_common.domain import clone
         actual = self.admission.observation
         invocation, run_id = actual['invocation_id'], actual['run_id']
         directory = self._ownership.directory / 'retirement'
@@ -988,9 +988,8 @@ class RustGameOperations:
             for later_failure in failures[1:]:
                 primary.add_note('independent original cleanup: ' + str(later_failure))
             raise primary
-        native = {'schema_version': 1, 'kind': 'rust-player-native-retirement-v1',
-            'run_id': run_id, 'invocation_id': invocation, 'report': report, 'report_sha256': digest(report)}
-        native_sha = self.writer.write(directory / f'native-{invocation}.json', native, deadline=deadline, immutable=True)
+        native_sha = self.writer.write_native_retirement(directory / f'native-{invocation}.json', report,
+            run_id=run_id, invocation_id=invocation, deadline=deadline)
         settlement = {'schema_version': 1, 'kind': 'rust-player-host-consumer-settlement-v1',
             'run_id': run_id, 'invocation_id': invocation, 'service_id': self.registry.service_id,
             'native_retirement_sha256': native_sha, 'active_policy_references': 0,

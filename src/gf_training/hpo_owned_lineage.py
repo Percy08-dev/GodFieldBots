@@ -7,11 +7,12 @@ import stat
 import time
 import uuid
 import weakref
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from gf_common.artifacts import ArtifactPhaseAdmission, json_bound
+from gf_common.artifacts import ArtifactPhaseAdmission, ArtifactReservation, json_bound
 from gf_common.domain import ContractError, Json, canonical, clone
 from gf_common.hpo import require_owned_record_version
 from gf_common.hpo_update_bytes import ENCODER_BYTES, encode_update
@@ -21,6 +22,8 @@ from gf_training.hpo_update_storage import compressed_updates, update_name
 from gf_training.lineage import checkpoint_path, generation_path, require_hpo_run_owner
 
 _TOKEN = object()
+_RETIREMENT_GAME_BLOCK = 128
+_ControlSink = Callable[[bytes | memoryview], None]
 
 
 def _identity(path: Path) -> tuple[int, int, int, int, int]:
@@ -66,65 +69,149 @@ class OwnedControlWriter:
 
     def write(self, path: Path, value: Json, *, deadline: float, immutable: bool = False,
               update_compression: bool | None = None) -> str:
-        path=Path(os.path.abspath(path))
-        require_hpo_run_owner(self.owner.directory,self.owner)
-        if self.failed or not path.is_relative_to(self.owner.directory) or time.monotonic()>=deadline:
-            raise ContractError('owned control writer failed, expired or outside original parent')
-        allowance = 32*(json_bound(value)+1)+65536
-        if update_compression:
-            allowance += ENCODER_BYTES
-        if allowance>self.limit:
-            raise ContractError('owned parent control envelope exceeded')
-        reservation=self.parent_budget.reserve(allowance)
-        descriptor = None
+        path = self._target(path, deadline)
+        reservation = self._reserve_encoding(value, compressed=bool(update_compression))
         try:
             with reservation:
                 raw = ((canonical(value)+'\n').encode() if update_compression is None else
                     encode_update(value, compressed=update_compression))
-                temporary = path.with_name('.owned-'+uuid.uuid4().hex+'.tmp')
-                sync_hpo_ancestry(path.parent,ownership=self.owner)
-                if (path.exists() or path.is_symlink()) and (immutable or path not in self.files or _identity(path)!=self.files[path]):
-                    raise ContractError('foreign or replaced owned control output')
-                descriptor=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-                cursor=0
-                while cursor<len(raw):
-                    if time.monotonic()>=deadline: raise TimeoutError('owned control write deadline')
-                    count=os.write(descriptor,memoryview(raw)[cursor:cursor+65536])
-                    if count<=0: raise OSError('owned control write incomplete')
-                    cursor+=count
-                os.fsync(descriptor)
-                info=os.fstat(descriptor)
-                original=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
-                fd,descriptor=descriptor,None
-                try: os.close(fd)
-                except BaseException as close_error:
-                    self._uncertain_closes.append((fd,original,close_error))
-                    raise
-                if immutable:
-                    os.link(temporary,path,follow_symlinks=False)
-                    temporary.unlink()
-                else:
-                    os.replace(temporary,path)
-                published=_identity(path)
-                if published[:4]!=original[:4]: raise ContractError('owned output identity changed at publication')
-                original=published  # Our link/rename advances this SAME inode's ctime.
-                sync_hpo_ancestry(path.parent,ownership=self.owner)
-                if time.monotonic()>=deadline: raise TimeoutError('owned control durability deadline')
-                self.files[path]=original
-                sha=hashlib.sha256(raw).hexdigest()
-                self._completed[path]=OwnedControlWriteReceipt(_TOKEN,self,path,original,sha)
-                return sha
+                return self._publish(path, raw, deadline=deadline, immutable=immutable)
         except BaseException as error:
-            self.failed=True
-            vars(error)['_hpo_storage_uncertain']=str(path)
-            vars(error)['_owned_storage_writer']=self
+            self._mark_failed(path, error)
+            raise
+
+    def write_native_retirement(self, path: Path, report: Json, *, run_id: str,
+                                invocation_id: str, deadline: float) -> str:
+        """Publish canonical retirement bytes with only one game block encoded at a time."""
+        path = self._target(path, deadline)
+
+        def emit_json(sink: _ControlSink, value: Any, *, list_interior: bool = False) -> None:
+            with self._reserve_encoding(value):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('owned control write deadline')
+                with memoryview(canonical(value).encode()) as data:
+                    if list_interior:
+                        with data[1:-1] as interior:
+                            sink(interior)
+                    else:
+                        sink(data)
+
+        def emit(sink: _ControlSink) -> None:
+            report_hash = hashlib.sha256()
+
+            def emit_report(part: bytes | memoryview) -> None:
+                sink(part)
+                report_hash.update(part)
+
+            sink(b'{"invocation_id":')
+            emit_json(sink, invocation_id)
+            sink(b',"kind":"rust-player-native-retirement-v1","report":')
+            emit_report(b'{')
+            for index, name in enumerate(sorted(report)):
+                if index:
+                    emit_report(b',')
+                emit_json(emit_report, name)
+                emit_report(b':')
+                value = report[name]
+                if name == 'games' and isinstance(value, list):
+                    emit_report(b'[')
+                    for start in range(0, len(value), _RETIREMENT_GAME_BLOCK):
+                        if start:
+                            emit_report(b',')
+                        emit_json(emit_report, value[start : start + _RETIREMENT_GAME_BLOCK],
+                                  list_interior=True)
+                    emit_report(b']')
+                else:
+                    emit_json(emit_report, value)
+            emit_report(b'}')
+            sink(b',"report_sha256":"' + report_hash.hexdigest().encode('ascii') + b'","run_id":')
+            emit_json(sink, run_id)
+            sink(b',"schema_version":1}\n')
+
+        try:
+            return self._publish(path, emit, deadline=deadline, immutable=True)
+        except BaseException as error:
+            self._mark_failed(path, error)
+            raise
+
+    def _target(self, path: Path, deadline: float) -> Path:
+        path = Path(os.path.abspath(path))
+        require_hpo_run_owner(self.owner.directory,self.owner)
+        if self.failed or not path.is_relative_to(self.owner.directory) or time.monotonic()>=deadline:
+            raise ContractError('owned control writer failed, expired or outside original parent')
+        return path
+
+    def _reserve_encoding(self, value: Any, *, compressed: bool = False) -> ArtifactReservation:
+        allowance = 32*(json_bound(value)+1)+65536
+        if compressed:
+            allowance += ENCODER_BYTES
+        if allowance>self.limit:
+            raise ContractError('owned parent control envelope exceeded')
+        return self.parent_budget.reserve(allowance)
+
+    def _publish(self, path: Path, contents: bytes | Callable[[_ControlSink], None], *,
+                 deadline: float, immutable: bool) -> str:
+        descriptor = None
+        try:
+            temporary = path.with_name('.owned-'+uuid.uuid4().hex+'.tmp')
+            sync_hpo_ancestry(path.parent,ownership=self.owner)
+            if (path.exists() or path.is_symlink()) and (immutable or path not in self.files or _identity(path)!=self.files[path]):
+                raise ContractError('foreign or replaced owned control output')
+            descriptor = os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            fd = descriptor
+            output_hash = hashlib.sha256()
+
+            def write_part(part: bytes | memoryview) -> None:
+                with memoryview(part) as data:
+                    cursor = 0
+                    while cursor < len(data):
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError('owned control write deadline')
+                        with data[cursor:cursor+65536] as block:
+                            count = os.write(fd, block)
+                        if count <= 0:
+                            raise OSError('owned control write incomplete')
+                        cursor += count
+                    output_hash.update(data)
+
+            if isinstance(contents, bytes):
+                write_part(contents)
+            else:
+                contents(write_part)
+            os.fsync(descriptor)
+            info=os.fstat(descriptor)
+            original=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+            descriptor = None
+            try: os.close(fd)
+            except BaseException as close_error:
+                self._uncertain_closes.append((fd,original,close_error))
+                raise
+            if immutable:
+                os.link(temporary,path,follow_symlinks=False)
+                temporary.unlink()
+            else:
+                os.replace(temporary,path)
+            published=_identity(path)
+            if published[:4]!=original[:4]: raise ContractError('owned output identity changed at publication')
+            original=published  # Our link/rename advances this SAME inode's ctime.
+            sync_hpo_ancestry(path.parent,ownership=self.owner)
+            if time.monotonic()>=deadline: raise TimeoutError('owned control durability deadline')
+            self.files[path]=original
+            sha=output_hash.hexdigest()
+            self._completed[path]=OwnedControlWriteReceipt(_TOKEN,self,path,original,sha)
+            return sha
+        except BaseException as error:
             if descriptor is not None:
-                fd,descriptor=descriptor,None
-                try: os.close(fd)
+                try: os.close(descriptor)
                 except OSError as cleanup:
-                    self._uncertain_closes.append((fd,None,cleanup))
+                    self._uncertain_closes.append((descriptor,None,cleanup))
                     error.add_note('owned control descriptor close: '+str(cleanup))
             raise
+
+    def _mark_failed(self, path: Path, error: BaseException) -> None:
+        self.failed = True
+        vars(error)['_hpo_storage_uncertain'] = str(path)
+        vars(error)['_owned_storage_writer'] = self
 
 
 class OwnedUpdateTransaction:
