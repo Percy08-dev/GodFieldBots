@@ -44,6 +44,8 @@ from gf_models.arrays import MAX_ARRAY_BYTES, _source_guard
 from gf_models.pt import (
     file_identity,
     pack_rollout,
+    pt_archive_bytes,
+    pt_decode_bytes,
     pt_descriptor,
     read_pt,
     rollout_pack_bytes,
@@ -845,7 +847,7 @@ def _read_reservation(manifest: Json, arrays: dict[str, Any]) -> int:
     raw = [array for name, array in arrays.items() if name.endswith(".payload") or ".raw-events." in name]
     raw_bytes = sum(array.nbytes for array in raw)
     metadata_bytes = json_bytes(manifest, limit=MAX_MANIFEST_BYTES)
-    packed_metadata = manifest["data"]["size"] - decoded
+    packed_metadata = pt_archive_bytes(manifest['data']) - decoded
     frame_count = sum(len(episode["frames"]) for episode in manifest["episodes"])
     return (decoded + 8 * packed_metadata + 32 * (raw_bytes + metadata_bytes)
             + 65536 * (len(raw) + 1) + 8 * (decoded - raw_bytes) + 65536 * frame_count)
@@ -997,8 +999,7 @@ def _read_rollout(directory: Path, expected_digest: str, model: Any, *,
                                 purpose=purpose, synthetic_capacity=synthetic_capacity)
         boundary_meta = closed(episode["boundary"], {"end", "prefix_hash"})
         integer(boundary_meta["end"], 0, model.event.max_episode)
-    decoded = payload['tensor_bytes']
-    initial = decoded + 8 * (payload['size'] - decoded) + 32 * json_bytes(manifest)
+    initial = pt_decode_bytes(payload) + 32 * json_bytes(manifest)
     if initial + extra_owned_bytes > limit:
         raise ContractError('joint rollout PT decode reservation exceeded')
     reserve(initial)

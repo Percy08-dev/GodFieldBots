@@ -490,7 +490,10 @@ impl Sources {
             super::structured_controls::checksum(expected)?;
             if retained {
                 let file = path.join(name);
-                if matches!(name.as_str(), "weights.pt" | "resume.pt" | "rollout.pt") {
+                if matches!(
+                    name.as_str(),
+                    "weights.pt" | "resume.pt" | "rollout.pt" | "rollout.pt.zst"
+                ) {
                     self.remember_pt(&file, expected.string()?, None)?;
                 } else if self.hash(&file)? != expected.string()? {
                     return Err(Error::contract("structured artifact file hash mismatch"));

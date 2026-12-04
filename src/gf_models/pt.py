@@ -24,6 +24,12 @@ FORMAT = 'torch-weights-only-v1'
 MAX_PT_BYTES = 12 * 1024**3
 _PREFIXES = {'weights', 'resume', 'rollout'}
 _DTYPES = {'float32', 'int64', 'uint8'}
+_ZSTD_ROLLOUT = 'rollout.pt.zst'
+_ZSTD_WINDOW_LOG = 21
+_ZSTD_CHUNK = 128 * 1024  # One zstd block.
+# Level-3 stream workspace plus chunk buffers. The decoder also holds one window.
+ROLLOUT_ZSTD_ENCODE_BYTES = 4 * 1024**2 + 4 * _ZSTD_CHUNK
+_ZSTD_DECODE_BYTES = (1 << _ZSTD_WINDOW_LOG) + 6 * _ZSTD_CHUNK
 
 
 def _name(prefix: str) -> str:
@@ -35,12 +41,35 @@ def _name(prefix: str) -> str:
 def pt_descriptor(metadata: Any, prefix: str, *, max_bytes: int = MAX_PT_BYTES) -> Json:
     if not isinstance(metadata, dict) or metadata.get('format') != FORMAT:
         raise ContractError('unsupported neural persistence; use the original run revision for NPZ artifacts')
-    if set(metadata) != {'format', 'file', 'size', 'tensor_bytes', 'sha256'} or metadata['file'] != _name(prefix):
+    name = _name(prefix)
+    fields = {'format', 'file', 'size', 'tensor_bytes', 'sha256'}
+    compressed = prefix == 'rollout' and metadata.get('file') == _ZSTD_ROLLOUT
+    if compressed:
+        fields.add('archive_bytes')
+        name = _ZSTD_ROLLOUT
+    if set(metadata) != fields or metadata['file'] != name:
         raise ContractError('unexpected neural PT descriptor fields or filename')
     decoded = integer(metadata['tensor_bytes'], 0, max_bytes)
-    integer(metadata['size'], decoded + 1, decoded + MAX_MANIFEST_BYTES)
+    if compressed:
+        integer(metadata['size'], 1, 2**63 - 1)
+    integer(pt_archive_bytes(metadata), decoded + 1, decoded + MAX_MANIFEST_BYTES)
     _hash(metadata['sha256'])
     return metadata
+
+
+def pt_archive_bytes(info: Json) -> int:
+    return cast(int, info.get('archive_bytes', info['size']))
+
+
+def pt_decode_bytes(info: Json) -> int:
+    archive = pt_archive_bytes(info)
+    tensors = cast(int, info['tensor_bytes'])
+    torch_bytes = tensors + 8 * (archive - tensors)
+    if info['file'] == _ZSTD_ROLLOUT:
+        # Retain the RAM file during Torch acquisition. Decoder buffers are
+        # released before Torch constructs its archive inventory and tensors.
+        return archive + max(_ZSTD_DECODE_BYTES, torch_bytes)
+    return torch_bytes
 
 
 def payload_files(metadata: Any, prefix: str) -> Json:
@@ -112,11 +141,42 @@ class _HashingOutput:
         self.target.flush()
 
 
+class _ZstdOutput:
+    def __init__(self, target: _HashingOutput) -> None:
+        from compression import zstd
+
+        self.target = target
+        self.archive_bytes = 0
+        self.compressor = zstd.ZstdCompressor(options={
+            zstd.CompressionParameter.compression_level: 3,
+            zstd.CompressionParameter.window_log: _ZSTD_WINDOW_LOG})
+
+    def write(self, data: bytes) -> int:
+        view = memoryview(data)
+        for start in range(0, len(view), _ZSTD_CHUNK):
+            encoded = self.compressor.compress(view[start:start + _ZSTD_CHUNK])
+            if encoded:
+                self.target.write(encoded)
+        self.archive_bytes += len(view)
+        return len(view)
+
+    def flush(self) -> None:
+        self.target.flush()
+
+    def finish(self) -> None:
+        self.target.write(self.compressor.flush())
+
+
 def save_pt(directory: Path, prefix: str, payload: Any, *,
-            identities: dict[str, tuple[int, ...]] | None = None) -> Json:
+            identities: dict[str, tuple[int, ...]] | None = None,
+            compress: bool = False) -> Json:
     import torch
 
     name = _name(prefix)
+    if compress:
+        if prefix != 'rollout':
+            raise ContractError('zstd persistence is supported only for neural PT rollouts')
+        name = _ZSTD_ROLLOUT
     tensor_bytes = tensor_storage_bytes(payload)
     path = directory / name
     owner = active_checkpoint_mirror() if prefix in {'weights', 'resume'} else None
@@ -126,10 +186,18 @@ def save_pt(directory: Path, prefix: str, payload: Any, *,
             staged = Path(temporary.name)
             try:
                 stream = _HashingOutput(temporary.file, mirror)
-                torch.save(payload, cast("IO[bytes]", stream))
+                archive: Json = {}
+                if compress:
+                    encoder = _ZstdOutput(stream)
+                    torch.save(payload, cast('IO[bytes]', encoder))
+                    encoder.finish()
+                    archive['archive_bytes'] = encoder.archive_bytes
+                    del encoder
+                else:
+                    torch.save(payload, cast('IO[bytes]', stream))
                 stream.flush()
                 info = pt_descriptor({'format': FORMAT, 'file': name, 'size': temporary.tell(),
-                    'tensor_bytes': tensor_bytes, 'sha256': stream.hash.hexdigest()}, prefix)
+                    'tensor_bytes': tensor_bytes, 'sha256': stream.hash.hexdigest(), **archive}, prefix)
                 os.fsync(temporary.fileno())
                 os.link(staged, path)
                 staged.unlink()
@@ -169,7 +237,35 @@ def open_pt(path: Path, metadata: Json) -> Iterator[tuple[BinaryIO, os.stat_resu
         raise ContractError('missing neural PT payload') from exc
 
 
-def read_pt_stream(source: BinaryIO, metadata: Json) -> Any:
+def read_pt_stream(source: BinaryIO, metadata: Json, *, _check: Callable[[], None] | None = None) -> Any:
+    if metadata['file'] != _ZSTD_ROLLOUT:
+        return _read_pt_archive(source, metadata)
+
+    from compression import zstd
+
+    remaining = pt_archive_bytes(metadata)
+    fd = os.memfd_create('gf-neural-pt-rollout', os.MFD_CLOEXEC)
+    with os.fdopen(fd, 'w+b') as archive:
+        with zstd.ZstdFile(source, 'rb', options={
+                zstd.DecompressionParameter.window_log_max: _ZSTD_WINDOW_LOG}) as decoded:
+            while remaining:
+                if _check is not None:
+                    _check()
+                chunk = decoded.read(min(remaining, _ZSTD_CHUNK))
+                if not chunk:
+                    break
+                archive.write(chunk)
+                remaining -= len(chunk)
+            if remaining or decoded.read(1):
+                raise ContractError('expanded neural PT archive size mismatch')
+        del chunk
+        archive.seek(0)
+        if _check is not None:
+            _check()
+        return _read_pt_archive(archive, metadata)
+
+
+def _read_pt_archive(source: BinaryIO, metadata: Json) -> Any:
     import torch
 
     try:
@@ -181,7 +277,7 @@ def read_pt_stream(source: BinaryIO, metadata: Json) -> Any:
             if len(names) != len(entries) or any(entry.compress_type != zipfile.ZIP_STORED for entry in entries):
                 raise ContractError('invalid neural PT ZIP inventory')
             storage_bytes = sum(entry.file_size for entry in entries if '/data/' in entry.filename)
-            if storage_bytes != metadata['tensor_bytes'] or sum(entry.file_size for entry in entries) > metadata['size']:
+            if storage_bytes != metadata['tensor_bytes'] or sum(entry.file_size for entry in entries) > pt_archive_bytes(metadata):
                 raise ContractError('neural PT ZIP storage size mismatch')
         source.seek(0)
         payload = torch.load(source, weights_only=True, map_location='cpu')
@@ -198,23 +294,23 @@ def read_pt(directory: Path, prefix: str, metadata: Any, *, verify_hashes: bool 
             max_bytes: int = MAX_PT_BYTES, deadline: float = math.inf,
             _check: Callable[[], None] | None = None,
             _expected_identity: tuple[int, ...] | None = None) -> Any:
+    def check() -> None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError('neural PT acquisition deadline')
+        if _check is not None:
+            _check()
+
     info = pt_descriptor(metadata, prefix, max_bytes=max_bytes)
-    if time.monotonic() >= deadline:
-        raise TimeoutError('neural PT acquisition deadline')
+    check()
     path = directory / info['file']
-    if _check is not None:
-        _check()
     with open_pt(path, info) as (source, before):
         if _expected_identity is not None and file_identity(before) != _expected_identity:
             raise ContractError('neural PT differs from the retained source inode')
         verify = verify_hashes_enabled() if verify_hashes is None else verify_hashes
         if verify and sha256(path, deadline, _source=source, _check=_check) != info['sha256']:
             raise ContractError('neural PT hash mismatch')
-        payload = read_pt_stream(source, info)
-    if time.monotonic() >= deadline:
-        raise TimeoutError('neural PT acquisition deadline')
-    if _check is not None:
-        _check()
+        payload = read_pt_stream(source, info, _check=check)
+    check()
     return payload
 
 

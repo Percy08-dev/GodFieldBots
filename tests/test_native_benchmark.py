@@ -27,6 +27,37 @@ def fake_preflight(source: Path, kind: str, **kwargs: Any) -> dict[str, Any]:
     return proof
 
 
+def test_source_inventory_follows_file_map_and_reads_legacy_update(tmp_path: Path) -> None:
+    parent = tmp_path / 'parent'
+    contents = {
+        'run.json': '{"updates":3}', 'latest.json': '{}', 'artifact-registry.json': json.dumps({
+            str(n): {'status': 'retired'} for n in range(4)}),
+    }
+    payloads = ('rollout.pt', 'rollout.pt.zst')
+    for n in range(4):
+        contents[f'generations/{n:06}.json'] = '{}'
+        contents[f'artifacts/{n:06}/inference.json'] = '{}'
+    for n, payload in enumerate(payloads, start=1):
+        numeric = f'numeric/{n:06}'
+        contents[f'{numeric}/rollout.json'] = '{}'
+        contents[f'{numeric}/{payload}'] = 'artifact'
+        contents[f'updates/{n:06}.json'] = json.dumps({'numeric': numeric,
+            'numeric_files': {'rollout.json': '0' * 64, payload: '1' * 64}})
+    contents['numeric/000003/rollout.json'] = '{}'
+    contents['numeric/000003/rollout.pt'] = 'legacy artifact'
+    contents['updates/000003.json'] = json.dumps({'schema_version': 1, 'status': 'complete',
+        'generation': 3, 'numeric': 'numeric/000003', 'numeric_sha256': hashlib.sha256(b'{}').hexdigest()})
+    for name, data in contents.items():
+        file = parent / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(data)
+    dataset = tmp_path / 'dataset.json'
+    dataset.write_text(json.dumps({'collections': [], 'ppo_runs': [str(parent)]}))
+
+    entries = workload.source_inventory(dataset)['entries']
+    assert {item['path'] for item in entries} == {str(dataset), *(str(parent / name) for name in contents)}
+
+
 @pytest.mark.parametrize('workers', [1, 2, 4, 8])
 def test_native_plan_is_only_matching_budget_and_alternating_pairs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], workers: int,

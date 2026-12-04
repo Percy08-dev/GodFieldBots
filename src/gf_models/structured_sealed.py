@@ -37,7 +37,7 @@ from gf_common.domain import (
 from gf_common.structured import GENERATOR_V2, INPUT_RECIPE
 from gf_common.structured_layout import StructuredLayout, layout_for_contract
 from gf_models.arrays import sha256
-from gf_models.pt import open_pt, payload_files, pt_descriptor, read_pt_stream
+from gf_models.pt import open_pt, payload_files, pt_decode_bytes, pt_descriptor, read_pt_stream
 from gf_models.sharded_arrays import MAX_MANIFEST_BYTES, _pairs
 from gf_models.structured_binding import (
     check_input_binding,
@@ -306,8 +306,8 @@ class SealedScan:
                     raise ContractError('sealed neural PT hash mismatch')
             if decode:
                 if not _admitted_decode:
-                    self.charge(info['tensor_bytes'] + 8 * (info['size'] - info['tensor_bytes']), temporary=True)
-                payload = read_pt_stream(source, info)
+                    self.charge(pt_decode_bytes(info), temporary=True)
+                payload = read_pt_stream(source, info, _check=self.check)
             else:
                 payload = None
         if previous is None:

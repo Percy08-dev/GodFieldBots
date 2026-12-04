@@ -22,7 +22,8 @@ v7は通常の捨て札を5枚までとし、同型の防御順をまとめま�
 [v7の候補生成](../adr/0099-grouped-discard-defense-equivalence.md)
 
 MLP、GRU、Transformer の推論は `weights.pt` を読み込みます。学習の再開には同じ世代の
-`weights.pt` と `resume.pt` が必要です。PPO の判断データは `rollout.pt` に保存します。
+`weights.pt` と `resume.pt` が必要です。PPO の判断データには `rollout.pt.zst` と
+`rollout.pt` の形式があります。
 旧 NPZ run は記録された Git リビジョンと実行環境で再現してください。LightGBM の学習済みモデルは
 `model.txt` です。 [保存契約](../adr/0094-neural-pt-persistence.md)
 

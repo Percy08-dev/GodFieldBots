@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from compression import zstd
 from pathlib import Path
 
 import numpy as np
@@ -9,19 +10,23 @@ import pytest
 from gf_common.domain import ContractError
 
 
-def test_pt_save_hash_and_grouped_rollout(tmp_path: Path) -> None:
+@pytest.mark.parametrize('compress', [False, True])
+def test_pt_save_hash_and_grouped_rollout(tmp_path: Path, compress: bool) -> None:
     pytest.importorskip('torch')
     from gf_models import pt
 
     arrays = {'z': np.arange(4, dtype=np.float32).reshape(2, 2),
-        'a': np.empty((0, 2), dtype=np.float32), 'b': np.asarray(4, dtype=np.int64)}
+        'a': np.empty((0, 2), dtype=np.float32), 'b': np.asarray(4, dtype=np.int64),
+        'c': np.resize(np.arange(256, dtype=np.uint8), 128 * 1024 + 1)}
     grouped = pt.pack_rollout(arrays)
-    assert len(grouped) == 2
-    metadata = pt.save_pt(tmp_path, 'rollout', grouped)
-    path = tmp_path / 'rollout.pt'
+    assert len(grouped) == 3
+    metadata = pt.save_pt(tmp_path, 'rollout', grouped, compress=compress)
+    path = tmp_path / ('rollout.pt.zst' if compress else 'rollout.pt')
     assert list(tmp_path.iterdir()) == [path]
-    assert metadata == {'format': 'torch-weights-only-v1', 'file': 'rollout.pt',
-        'size': path.stat().st_size, 'tensor_bytes': 24, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+    stored = path.read_bytes()
+    archive = {'archive_bytes': len(zstd.decompress(stored))} if compress else {}
+    assert metadata == {'format': 'torch-weights-only-v1', 'file': path.name,
+        'size': len(stored), 'tensor_bytes': 131097, 'sha256': hashlib.sha256(stored).hexdigest(), **archive}
     restored = pt.unpack_rollout(pt.read_pt(tmp_path, 'rollout', metadata, verify_hashes=True))
     assert set(restored) == set(arrays)
     for name, array in restored.items():
@@ -62,18 +67,39 @@ def test_hash_mode_and_size_always_checked(tmp_path: Path, monkeypatch: pytest.M
         pt.inspect_pt(tmp_path, 'weights', {'arrays': {}, 'sha256': '0' * 64})
 
 
-def test_incomplete_pt_save_never_installs_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize('compress', [False, True])
+def test_incomplete_pt_save_never_installs_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compress: bool) -> None:
     torch = pytest.importorskip('torch')
     from gf_models import pt
 
     def write_then_fail(value, destination):
-        destination.write(b'partial')
+        destination.write(b'partial' * 1024**2)
         raise OSError('write failure')
 
     monkeypatch.setattr(torch, 'save', write_then_fail)
     with pytest.raises(OSError, match='write failure'):
-        pt.save_pt(tmp_path, 'weights', {'value': torch.tensor([1.0])})
+        pt.save_pt(tmp_path, 'rollout' if compress else 'weights', {'value': torch.tensor([1.0])}, compress=compress)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('damage', ['short', 'long', 'truncated', 'invalid'])
+def test_compressed_rollout_enforces_archive_size_and_eof(tmp_path: Path, damage: str) -> None:
+    torch = pytest.importorskip('torch')
+    from gf_models import pt
+
+    metadata = pt.save_pt(tmp_path, 'rollout', {'value': torch.ones(128)}, compress=True)
+    if damage in {'truncated', 'invalid'}:
+        path = tmp_path / 'rollout.pt.zst'
+        stored = path.read_bytes()
+        stored = stored[:-1] if damage == 'truncated' else b'\x00' + stored[1:]
+        path.write_bytes(stored)
+        metadata.update(size=len(stored), sha256=hashlib.sha256(stored).hexdigest())
+        expected_error = EOFError if damage == 'truncated' else zstd.ZstdError
+    else:
+        metadata['archive_bytes'] += -1 if damage == 'short' else 1
+        expected_error = ContractError
+    with pytest.raises(expected_error):
+        pt.read_pt(tmp_path, 'rollout', metadata, verify_hashes=True)
 
 
 @pytest.mark.parametrize('initial_steps', [0, 1])
@@ -211,7 +237,8 @@ def test_cold_decoded_reservation_retires_without_cyclic_gc(tmp_path: Path) -> N
             gc.enable()
 
 
-def test_numeric_handoff_rejects_same_size_replacement(tmp_path: Path) -> None:
+@pytest.mark.parametrize('compress', [False, True])
+def test_numeric_handoff_rejects_same_size_replacement(tmp_path: Path, compress: bool) -> None:
     from types import SimpleNamespace
 
     torch = pytest.importorskip('torch')
@@ -219,14 +246,14 @@ def test_numeric_handoff_rejects_same_size_replacement(tmp_path: Path) -> None:
     from gf_training.rust_player_source import RustPlayerSource
 
     identities: dict[str, tuple[int, ...]] = {}
-    receipt = save_pt(tmp_path, 'rollout', {'row': torch.ones(1)}, identities=identities)
-    path = tmp_path / 'rollout.pt'
+    receipt = save_pt(tmp_path, 'rollout', {'row': torch.ones(1)}, identities=identities, compress=compress)
+    path = tmp_path / receipt['file']
     replacement = tmp_path / 'foreign.pt'
     replacement.write_bytes(path.read_bytes())
     replacement.replace(path)
     source = RustPlayerSource.__new__(RustPlayerSource)
     source._plan = SimpleNamespace(execution_deadline=float('inf'))
-    source._numeric_files = {'rollout.pt': receipt['sha256']}
+    source._numeric_files = {path.name: receipt['sha256']}
     source._numeric_originals = {}
     try:
         with pytest.raises(ContractError, match='differs from the actual writer'):

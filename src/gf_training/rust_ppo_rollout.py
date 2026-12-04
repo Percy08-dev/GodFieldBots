@@ -18,7 +18,13 @@ from gf_common.checkpoint_mirror import file_identity
 from gf_common.domain import ContractError, Json, canonical, digest, integer
 from gf_common.hpo import optimizer_delta, selected_locations
 from gf_common.rust_ppo_source import NATIVE_HPO_ROLLOUT_SCHEMA, NATIVE_ROLLOUT_SCHEMA, source_mode
-from gf_models.pt import pack_rollout, payload_files, rollout_pack_bytes, save_pt
+from gf_models.pt import (
+    ROLLOUT_ZSTD_ENCODE_BYTES,
+    pack_rollout,
+    payload_files,
+    rollout_pack_bytes,
+    save_pt,
+)
 from gf_models.sharded_arrays import (
     MAX_MANIFEST_BYTES,
     create_output_directory,
@@ -292,8 +298,9 @@ class _RustTrainingRollout:
         if self._state != 'SEALED':
             raise ContractError('native rollout persistence is single use')
         self._state = 'FAILED'
-        # Grouped slabs and index tables coexist with the original Source.
-        scratch = rollout_pack_bytes((name, a.nbytes, a.ndim) for name, a in self._arrays.items()) + 2 * json_bound(self._metadata) + 65536
+        # Grouped slabs and the encoder retire before the JSON control is written.
+        packed = rollout_pack_bytes((name, a.nbytes, a.ndim) for name, a in self._arrays.items())
+        scratch = max(packed + ROLLOUT_ZSTD_ENCODE_BYTES, 2 * json_bound(self._metadata) + 65536)
         if self.resident_bytes + scratch > self._numeric_limit:
             raise ContractError('native numeric PT persistence exceeds its phase budget')
         with self._budget.reserve(scratch):
@@ -301,7 +308,7 @@ class _RustTrainingRollout:
             create_output_directory(directory, 'rollout.json')
             self._file_identities: dict[str, tuple[int, ...]] = {}
             self._metadata['data'] = save_pt(directory, 'rollout', pack_rollout(self._arrays),
-                identities=self._file_identities)
+                identities=self._file_identities, compress=True)
             self._control_receipt = _write_rollout_control(directory / 'rollout.json', self._metadata)
             files = {**payload_files(self._metadata['data'], 'rollout'), 'rollout.json': self._control_receipt.sha256}
             self._check()

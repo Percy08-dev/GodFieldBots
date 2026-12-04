@@ -81,13 +81,16 @@ def test_swapping_valid_sealed_collection_is_rejected(tmp_path):
             deadline=deadline, budget=budget)
 
 
-def test_numeric_verification_rejects_missing_and_detects_corrupt_pt_when_requested(tmp_path, monkeypatch):
-    path = tmp_path / 'rollout.pt'
+@pytest.mark.parametrize('name', ['rollout.pt', 'rollout.pt.zst'])
+def test_numeric_verification_rejects_missing_and_detects_corrupt_pt_when_requested(tmp_path, monkeypatch, name):
+    path = tmp_path / name
     path.write_bytes(b'original')
     deadline = time.monotonic() + 10
     budget = StorageBudget(StorageSettings(), deadline)
     descriptor = {'format': 'torch-weights-only-v1', 'file': path.name, 'size': 8, 'tensor_bytes': 0,
                   'sha256': hashlib.sha256(b'original').hexdigest()}
+    if name.endswith('.zst'):
+        descriptor['archive_bytes'] = 10
     verify_numeric_files(tmp_path, descriptor, deadline=deadline, budget=budget)
     path.write_bytes(b'changed!')
     verify_numeric_files(tmp_path, descriptor, deadline=deadline, budget=budget)

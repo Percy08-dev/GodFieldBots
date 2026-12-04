@@ -1059,21 +1059,64 @@ fn neural_pt_descriptor_names_are_closed() {
     assert!(payload_files(&wrong, "weights").is_err());
 }
 
+#[cfg(test)]
+#[test]
+fn compressed_rollout_descriptor_uses_stored_file_size() {
+    let mut descriptor = json::object([
+        ("format", json::text("torch-weights-only-v1")),
+        ("file", json::text("rollout.pt.zst")),
+        ("size", json::integer(128)),
+        ("archive_bytes", json::integer(8192)),
+        ("tensor_bytes", json::integer(4096)),
+        ("sha256", json::text(&"a".repeat(64))),
+    ]);
+    let files = payload_files(&descriptor, "rollout").unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files.contains_key("rollout.pt.zst"));
+    assert_eq!(pt_metadata(&descriptor, "rollout").unwrap(), 4096);
+    assert!(pt_metadata(&descriptor, "weights").is_err());
+    descriptor["archive_bytes"] = json::integer(4096);
+    assert!(pt_metadata(&descriptor, "rollout").is_err());
+}
+
 pub(crate) fn pt_metadata(value: &Value, prefix: &str) -> Result<usize> {
-    if value.get("format").and_then(|format| format.string().ok()) != Some("torch-weights-only-v1") {
-        return Err(Error::contract("unsupported neural persistence; use the original run revision for NPZ artifacts"));
+    if value.get("format").and_then(|format| format.string().ok()) != Some("torch-weights-only-v1")
+    {
+        return Err(Error::contract(
+            "unsupported neural persistence; use the original run revision for NPZ artifacts",
+        ));
     }
-    value.closed(&["format", "file", "size", "tensor_bytes", "sha256"], &[])?;
-    is(value, "file", &format!("{prefix}.pt"))?;
+    let compressed = prefix == "rollout" && value.require("file")?.string()? == "rollout.pt.zst";
+    value.closed(
+        &["format", "file", "size", "tensor_bytes", "sha256"],
+        if compressed { &["archive_bytes"] } else { &[] },
+    )?;
+    let archive_size = if compressed {
+        n(value, "size", 1, i64::MAX as i128)?;
+        "archive_bytes"
+    } else {
+        is(value, "file", &format!("{prefix}.pt"))?;
+        "size"
+    };
     checksum(value.require("sha256")?)?;
     let tensor_bytes = n(value, "tensor_bytes", 0, 12i128 << 30)?;
-    n(value, "size", tensor_bytes + 1, tensor_bytes + (64i128 << 20))?;
+    n(
+        value,
+        archive_size,
+        tensor_bytes + 1,
+        tensor_bytes + (64i128 << 20),
+    )?;
     Ok(tensor_bytes as usize)
 }
 
 pub(crate) fn payload_files(value: &Value, prefix: &str) -> Result<json::Map<String, Value>> {
     pt_metadata(value, prefix)?;
-    Ok([(format!("{prefix}.pt"), value.require("sha256")?.clone())].into_iter().collect())
+    Ok([(
+        value.require("file")?.string()?.to_owned(),
+        value.require("sha256")?.clone(),
+    )]
+    .into_iter()
+    .collect())
 }
 
 fn weights_bytes(value: &Value, shapes: &BTreeMap<String, Vec<i128>>) -> Result<()> {

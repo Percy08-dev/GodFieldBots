@@ -232,7 +232,8 @@ def source_inventory(path: Path) -> dict[str, Any]:
                     update = json.loads(update_path.read_text())
                 files.add(update_path.resolve())
                 numeric = parent / update['numeric']
-                files.update((numeric / item).resolve() for item in ('rollout.json', 'rollout.pt'))
+                numeric_files = update.get('numeric_files', ('rollout.json', 'rollout.pt'))
+                files.update((numeric / item).resolve() for item in numeric_files)
     entries = [{'path': str(file), 'logical_bytes': file.stat().st_size} for file in sorted(files)]
     encoded = json.dumps(entries, ensure_ascii=False, separators=(',', ':')).encode()
     return {'schema_version': 1, 'scope': 'declared frozen collection and parent-chain evidence; stat once outside trials',

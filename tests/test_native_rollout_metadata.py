@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import copy
-import shutil
+import hashlib
+from compression import zstd
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 
@@ -140,6 +141,17 @@ def _legacy_manifest(manifest, cohort):
     return legacy
 
 
+def _write_legacy_rollout(directory, compressed, manifest, cohort):
+    legacy = _legacy_manifest(manifest, cohort)
+    archive = zstd.decompress((compressed / 'rollout.pt.zst').read_bytes())
+    directory.mkdir()
+    (directory / 'rollout.pt').write_bytes(archive)
+    legacy['data'].pop('archive_bytes')
+    legacy['data'].update(file='rollout.pt', size=len(archive), sha256=hashlib.sha256(archive).hexdigest())
+    atomic_json(directory / 'rollout.json', legacy)
+    return legacy
+
+
 def test_native_writer_omits_redundancy_and_both_schemas_keep_exact_source(tmp_path, cohort, monkeypatch):
     compact = tmp_path / 'compact'
     def checked_asdict(value):
@@ -149,16 +161,14 @@ def test_native_writer_omits_redundancy_and_both_schemas_keep_exact_source(tmp_p
         patch.setattr(rust_ppo_rollout, 'asdict', checked_asdict)
         manifest = _persist(compact, cohort)
     assert manifest['schema_version'] == (10 if cohort.hpo else 9)
+    assert {path.name for path in compact.iterdir()} == {'rollout.json', 'rollout.pt.zst'}
     for episode in manifest['episodes']:
         assert 'selections' not in episode
         assert all('key' not in block for block in episode['raw_blocks'])
         assert all(not {'payload_key', 'token_prefix', 'event_token_prefix'} & frame.keys() for frame in episode['frames'])
     assert not manifest['episodes'][1]['frames']
     legacy = tmp_path / 'legacy'
-    legacy.mkdir()
-    shutil.copyfile(compact / 'rollout.pt', legacy / 'rollout.pt')
-    atomic_json(legacy / 'rollout.json', _legacy_manifest(manifest, cohort))
-    assert (compact / 'rollout.pt').read_bytes() == (legacy / 'rollout.pt').read_bytes()
+    _write_legacy_rollout(legacy, compact, manifest, cohort)
     assert (compact / 'rollout.json').stat().st_size < (legacy / 'rollout.json').stat().st_size
     reference = tmp_path / 'reference'
     reference_manifest = (write_hpo_rollout(reference, cohort.reference, selection=cohort.selection) if cohort.hpo
@@ -232,10 +242,7 @@ def test_fixed_input_diagnostics_derive_identical_frame_operands(tmp_path, cohor
     compact = tmp_path / 'compact'
     manifest = _persist(compact, cohort)
     legacy = tmp_path / 'legacy'
-    legacy.mkdir()
-    shutil.copyfile(compact / 'rollout.pt', legacy / 'rollout.pt')
-    old = _legacy_manifest(manifest, cohort)
-    atomic_json(legacy / 'rollout.json', old)
+    old = _write_legacy_rollout(legacy, compact, manifest, cohort)
     _, new_rows = replay_rows(compact, cohort.learner.network)
     _, old_rows = replay_rows(legacy, cohort.learner.network)
     _assert_replay_rows_equal(old_rows, new_rows)

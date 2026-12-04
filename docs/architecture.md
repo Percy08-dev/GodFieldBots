@@ -34,6 +34,12 @@ in the existing PT tensors. The audit reconstructs each selection and derives
 array names from the persisted episode, frame and event-block order. It reads
 the earlier PT rollout schemas as well.
 
+[ADR0119](adr/0119-zstd-native-ppo-rollouts.md) compresses Native PPO numerical
+payloads before the temporary file receives any data. File receipts bind the
+stored bytes and the basename selects decompression on numerical reads. A
+temporary memory-backed archive supplies seeks to the existing Torch reader.
+Control-only readers accept both rollout basenames without decoding tensors.
+
 [ADR0090](adr/0090-single-shared-testserver.md) adds explicitly selected
 single-process Simulator collection for native PPO and HPO with revision
 `2e8435e`. The collection owns one seed plan and one process.
