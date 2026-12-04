@@ -155,10 +155,9 @@ def test_native_eval8_stages_each_original_pack_once_and_retires_grant(
 def test_native_audit_selection_refuses_fresh_before_opening_original(tmp_path: Path) -> None:
     from gf_cli.hpo_config import campaign_config
     from gf_cli.hpo_evaluation import verify_saved_evaluation
-    from tests.test_hpo_checkpoint_config import _campaign_file
+    from tests.test_hpo_checkpoint_config import _model5_fresh_evaluation_campaign
 
-    raw = _campaign_file('model5-w8-grouped-v7-v2')
-    raw['operating']['checkpoint_evaluation'].pop('runtime', None)
+    raw = _model5_fresh_evaluation_campaign()
     loaded = campaign_config(raw, origin=tmp_path)
     with pytest.raises(ContractError, match='Native Eval8'):
         verify_saved_evaluation(tmp_path / 'absent', loaded, {}, deadline=time.monotonic() + 30,
@@ -200,9 +199,9 @@ def test_saved_verifier_uses_frozen_worker_selection(
     )
     from gf_training import structured_source
     from gf_training.group_pack_game_source import PackedSourceOwner
-    from tests.test_hpo_checkpoint_config import _campaign_file
+    from tests.test_hpo_checkpoint_config import _model5_fresh_evaluation_campaign
 
-    raw = _campaign_file('model5-w8-grouped-v7-v2')
+    raw = _model5_fresh_evaluation_campaign()
     evaluation = raw['operating']['checkpoint_evaluation']
     evaluation['runtime'] = NATIVE_BATCHED_EVALUATION
     if case != 'legacy':

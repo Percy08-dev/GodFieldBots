@@ -26,6 +26,15 @@ def _campaign_file(stem: str) -> dict[str, Any]:
     return raw
 
 
+def _model5_fresh_evaluation_campaign() -> dict[str, Any]:
+    raw = _campaign_file("model5-w8-grouped-v7")
+    checkpoint = raw["operating"]["checkpoint_evaluation"]
+    checkpoint.pop("runtime")
+    checkpoint.pop("audit_workers")
+    checkpoint["game_concurrency"] = 8
+    return raw
+
+
 def _schedule(raw: dict[str, Any], options: object, *, cap: int = 2) -> dict[str, Any]:
     return raw | {"operating": raw.get("operating", {}) | {
         "max_updates": cap, "checkpoint_evaluation": options}}
@@ -363,7 +372,7 @@ def test_batched_evaluation_roundtrips_and_admits_one_service(tmp_path: Path, au
     from gf_cli.hpo_evaluation import prospective_evaluation_admission
     from gf_cli.rust_player_campaign import campaign_snapshot, load_campaign_snapshot
 
-    raw = _campaign_file("model5-w8-grouped-v7-v2")
+    raw = _model5_fresh_evaluation_campaign()
     fresh = campaign_config(raw, origin=tmp_path)
     options = raw["operating"]["checkpoint_evaluation"]
     assert "runtime" not in fresh.effective["operating"]["checkpoint_evaluation"]
@@ -408,7 +417,7 @@ def test_batched_evaluation_rejects_other_profiles(stem: str | None, tmp_path: P
      ('rust-player-batched-v1', True), ('rust-player-batched-v1', 2.0)],
 )
 def test_saved_pair_audit_refuses_fresh_and_invalid_workers(tmp_path: Path, runtime, workers) -> None:
-    raw = _campaign_file('model5-w8-grouped-v7-v2')
+    raw = _model5_fresh_evaluation_campaign()
     options = raw['operating']['checkpoint_evaluation']
     if runtime is None:
         options.pop('runtime', None)

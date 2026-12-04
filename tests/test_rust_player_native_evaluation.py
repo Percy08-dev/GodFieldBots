@@ -192,7 +192,7 @@ def test_conditions_identify_native_route_and_original_wheel_without_altering_fr
     from gf_models import arrays
     from gf_simulator_client.card_instance_runtime import CardInstanceRuntimeEvidence
     from gf_training import ppo_run
-    from tests.test_hpo_checkpoint_config import _campaign_file
+    from tests.test_hpo_checkpoint_config import _model5_fresh_evaluation_campaign
 
     monkeypatch.setattr(CardInstanceRuntimeEvidence, "preflight", lambda self: {
         "schema_version": 2, "binary": {"sha256": "a" * 64}, "source": {"revision": "x", "dirty": False},
@@ -208,7 +208,7 @@ def test_conditions_identify_native_route_and_original_wheel_without_altering_fr
         return identity
 
     monkeypatch.setattr(native, "native_evaluation_identity", binary_identity)
-    raw = _campaign_file("model5-w8-grouped-v7-v2")
+    raw = _model5_fresh_evaluation_campaign()
     fresh = hpo._conditions(campaign_config(raw, origin=tmp_path))
     assert fresh["evaluation_runtime"] is None
     assert not {"native_identity", "evaluation_native_identity"} & fresh.keys()
