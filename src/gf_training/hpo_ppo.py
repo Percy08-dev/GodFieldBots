@@ -10,6 +10,7 @@ from typing import Any
 from gf_common.card_instance import ActionConfigV3
 from gf_common.card_instance_rules import card_instance_rules
 from gf_common.domain import ContractError, Json, canonical, digest
+from gf_common.hpo import LEARNING_DIAGNOSTICS_CAPABILITY
 from gf_common.hpo_progress import ActiveRate, ProgressCallback, observe
 from gf_common.hpo_storage import HPO_STORAGE_EXTENSIONS
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
@@ -338,6 +339,11 @@ class _HpoOperations(_GameOperations):
 
     def commit(self,directory: Path,state: Json,config: Any,*,generation: int,update: Json | None,
                controls: Json,acknowledgement: Json,deadline: float) -> Json:
+        if update is not None and self.native is not None and 'learning_diagnostics' in update['metrics']:
+            build = dict(self.native.build_info())
+            if build.get('card_instance_hpo_learning_diagnostics') != LEARNING_DIAGNOSTICS_CAPABILITY:
+                # Keep this schema-5 record readable by its original Native Source reader.
+                update['metrics'].pop('learning_diagnostics')
         result = commit_hpo_generation(directory,state,generation=generation,update=update,controls=controls,
             artifact_files=acknowledgement['artifact']['files'],max_owned_bytes=self.cap(config),deadline=deadline,
             projection=self.projection if generation else None,ownership=self.ownership)

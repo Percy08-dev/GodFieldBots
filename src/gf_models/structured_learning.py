@@ -105,7 +105,8 @@ def _pack(network: Any,frames: list[Any],candidates: list[Any],vectors: list[Any
     if frames:
         arrays['event_lengths'][:] = [len(f.interval_numerics) for f in frames]
     cpu=tuple(torch.from_numpy(slab) for slab in slabs)
-    device=tuple(value.to(network.device) for value in cpu)
+    non_blocking = getattr(network, '_hpo_final_probe', False)
+    device=tuple(value.to(network.device, non_blocking=non_blocking) for value in cpu)
     operands={name:device[index][offset:offset+prod(shape)].view(shape)
         for name,(index,offset,shape) in locations.items()}
     # NumPy owners are deliberately frozen only after construction completes.

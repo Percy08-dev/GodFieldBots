@@ -21,6 +21,7 @@ from gf_cli.hpo_progress_records import (
 )
 from gf_common.card_instance_collection import hpo_evaluation_groups
 from gf_common.domain import ContractError, Json, digest, integer
+from gf_common.hpo_progress import finite_number
 from gf_common.hpo_storage import safe_storage_path
 from gf_common.rust_player import hex_identity, validate_campaign_awaiting, validate_campaign_cursor
 from gf_common.schedule import serialize_schedule
@@ -122,6 +123,9 @@ class CampaignScalarHistory:
         self.budget = integer(self.config['decision_budget'], 1)
         schedule = self.config['operating'].get('checkpoint_evaluation') or {}
         self.steps = tuple(integer(step, 0, self.target) for step in schedule.get('updates', ())) if schedule.get('enabled') else ()
+        curriculum = self.config.get('training_opponents') or {}
+        self._live_interval = (integer(curriculum['generation_interval_updates'], 1)
+                               if curriculum.get('version') == '2' else None)
         self._histories: dict[str, tuple[CampaignParent, _History]] = {}
         self._last_parent: CampaignParent | None = None
         self._idle_key: tuple[str | None, int, int, int] | None = None
@@ -213,14 +217,53 @@ class CampaignScalarHistory:
                         yield self._parent(number, seed, row), row
                 except _READ_ERRORS:
                     pass
-                for generation in reversed(self.steps):
+                if self._live_interval is not None:
+                    yield from self._retired_live_candidates(folder, number, seed)
+                else:
+                    for generation in reversed(self.steps):
+                        yield None
+                        try:
+                            row, _ = self._boundary(folder, generation)
+                            if row['training_seed'] == seed:
+                                yield self._parent(number, seed, row), row
+                        except _READ_ERRORS:
+                            continue
+
+    def _retired_live_candidates(self, folder: Path, proposal: int, seed: int) -> Generator[tuple[CampaignParent, Json] | None]:
+        path = folder / 'live-validations'
+        steps = []
+        try:
+            safe_storage_path(path)
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if (len(name) <= 19 and name.isascii() and name.isdecimal()
+                            and name == str(int(name)) and int(name) <= self.target
+                            and entry.is_dir(follow_symlinks=False)):
+                        steps.append(int(name))
                     yield None
-                    try:
-                        row, _ = self._boundary(folder, generation)
-                        if row['training_seed'] == seed:
-                            yield self._parent(number, seed, row), row
-                    except _READ_ERRORS:
-                        continue
+        except _READ_ERRORS:
+            return
+        for step in sorted(steps, reverse=True):
+            yield None
+            try:
+                boundary, panel = self._live_panel(folder, step)
+                _panel_scalars(panel, step, 'checkpoint')
+                run_id = _uuid(boundary['run_id'])
+                state = _run_state(self.parent_root / run_id, _record_scan())
+                if (boundary['training_seed'] != seed or boundary['train_config_sha256'] != state['config_sha256']
+                        or not self._live_due(step, state)):
+                    continue
+                row = {**boundary, 'config_sha256': state['config_sha256'],
+                       'runtime_binding_sha256': state['runtime_binding_sha256']}
+                yield self._parent(proposal, seed, row), row
+            except _READ_ERRORS:
+                continue
+
+    def _live_due(self, step: int, state: Json) -> bool:
+        assert self._live_interval is not None
+        return step <= state['updates'] and (step in self.steps or step % self._live_interval == 0
+            or step == state['updates'] and state['status'] == 'incomplete')
 
     def _reset_idle(self) -> None:
         if self._idle_scan is not None:
@@ -282,7 +325,8 @@ class CampaignScalarHistory:
             raise ContractError('dashboard Run5 differs from its original campaign, proposal or training record')
         known = self._histories.get(parent.run_id)
         if known is None:
-            history = _History(CommittedScalarHistory(directory, evaluation_steps=self.steps))
+            history = _History(CommittedScalarHistory(directory, evaluation_steps=self.steps,
+                                                     evaluation_interval=self._live_interval))
         else:
             original, history = known
             if original != parent:
@@ -296,7 +340,8 @@ class CampaignScalarHistory:
                 anchor = (expected[0], saved_generation['inference_sha256'], saved_generation['used_decisions'])
             if anchor != expected:
                 raise ContractError('retired dashboard receipt differs from the saved parent generation')
-        rows = history.training.read(state, scan, finished=state['status'] == 'complete')
+        rows = history.training.read(state, scan, finished=(state['status'] == 'complete'
+            or self._live_interval is not None and state['status'] == 'incomplete'))
         if rows is None:
             return None
         self._histories[parent.run_id] = parent, history
@@ -306,9 +351,12 @@ class CampaignScalarHistory:
         elif history.step == 0:
             history.used = 0
         folder = self.root / 'proposals' / f'{parent.proposal:06d}' / 'seeds' / str(parent.seed)
-        for generation in self.steps:
+        steps = (self.steps if self._live_interval is None else history.training.evaluation_anchors)
+        for generation in sorted(steps):
             if generation > state['updates']:
                 break
+            if self._live_interval is not None and not self._live_due(generation, state):
+                continue
             self._append_evaluation(rows, history, parent, folder, 'checkpoint', generation)
         if state['status'] == 'complete':
             self._append_evaluation(rows, history, parent, folder, 'final', state['updates'])
@@ -320,11 +368,63 @@ class CampaignScalarHistory:
         if key in history.evaluations:
             return
         try:
-            point = self._evaluation(history, parent, folder, kind, generation)
+            if kind == 'checkpoint' and self._live_interval is not None:
+                point = self._live_evaluation(history, parent, folder, generation)
+            else:
+                point = self._evaluation(history, parent, folder, kind, generation)
         except _READ_ERRORS:
             return
         history.evaluations[key] = point
         rows.append(point)
+
+    def _live_panel(self, folder: Path, generation: int) -> tuple[Json, Json]:
+        folder = folder / 'live-validations' / str(generation)
+        checkpoint, checkpoint_sha = _control(self.root, folder / 'checkpoint.json')
+        intent, _ = _control(self.root, folder / 'intent.json')
+        panel, panel_sha = _control(self.root, folder / 'evaluation.json')
+        _shape(checkpoint, 'hpo-live-checkpoint-v2', 2)
+        _shape(intent, 'hpo-live-validation-intent-v2', 2)
+        _shape(panel, 'hpo-live-validation-v2', 2)
+        identifier = _uuid(checkpoint['evaluation_id'])
+        session = self.root / 'supervision' / hex_identity(checkpoint['supervision_id'], 32)
+        parked, parked_sha = _control(self.root, session / f'live-park-{identifier}.json',
+                                     expected=intent['boundary_sha256'])
+        retirement, retirement_sha = _control(self.root, session / f'live-evaluation-{identifier}.json',
+                                             expected=panel['retirement_sha256'])
+        resumed, _ = _control(self.root, session / f'live-resume-{identifier}.json')
+        _shape(parked, 'rust-player-live-evaluation-boundary-v2', 2)
+        _shape(retirement, 'rust-player-live-evaluation-retirement-v2', 2)
+        result, exited = retirement['result'], retirement['evaluator_retirement']
+        link = panel['linkage']
+        bound = link['left_parent']
+        if (resumed != {'schema_version': 2, 'kind': 'rust-player-live-evaluation-resume-v2',
+                        'boundary_sha256': parked_sha, 'retirement_sha256': retirement_sha, 'panel_sha256': panel_sha}
+                or retirement['boundary_sha256'] != parked_sha or result['request_sha256'] != parked['request_sha256']
+                or result['manifest_sha256'] != panel['manifest_sha256'] or result['cleanup_confirmed'] is not True
+                or result['error'] is not None or exited['descendants_reaped'] is not True or exited['wait']['exit_code'] != 0
+                or panel['status'] != 'complete' or panel['checkpoint_sha256'] != checkpoint_sha
+                or intent['checkpoint_sha256'] != checkpoint_sha or checkpoint['generation'] != generation
+                or any(parked[key] != checkpoint[key] for key in ('run_id', 'invocation_id', 'generation',
+                    'generation_sha256', 'inference_sha256', 'source_manifest_sha256', 'evaluation_id', 'panel_sha256'))
+                or intent['linkage'] != link or intent['config_sha256'] != panel['config_sha256']
+                or intent['directory'] != panel['directory'] or panel['directory'] != str(self.root / 'evaluations' / identifier)
+                or link['evaluation_id'] != identifier or link['campaign_id'] != self.campaign['campaign_id']
+                or link['conditions_sha256'] != self.campaign['conditions_sha256'] or link['purpose'] != 'checkpoint'
+                or tuple(link['game_seeds']) != self.games or bound['checkpoint_receipt_sha256'] != checkpoint_sha
+                or any(bound[key] != checkpoint[key] for key in ('run_id', 'run_path', 'training_seed', 'generation',
+                    'generation_sha256', 'inference_sha256', 'policy_label'))):
+            raise ContractError('dashboard live evaluation differs from the settled supervisor and campaign records')
+        return checkpoint, panel
+
+    def _live_evaluation(self, history: _History, parent: CampaignParent, folder: Path, generation: int) -> ScalarUpdate:
+        checkpoint, receipt = self._live_panel(folder, generation)
+        anchor = history.training.evaluation_anchors[generation]
+        if (checkpoint['proposal_sha256'] != parent.proposal_sha or checkpoint['train_config_sha256'] != parent.config_sha
+                or checkpoint['run_id'] != parent.run_id or checkpoint['run_path'] != str(history.training.root)
+                or checkpoint['training_seed'] != parent.seed
+                or (checkpoint['generation_sha256'], checkpoint['inference_sha256'], checkpoint['used_decisions']) != anchor):
+            raise ContractError('dashboard live checkpoint differs from its committed generation')
+        return _panel_scalars(receipt, generation, 'checkpoint')
 
     def _evaluation(self, history: _History, parent: CampaignParent, folder: Path,
                     kind: str, generation: int) -> ScalarUpdate:
@@ -379,12 +479,7 @@ class CampaignScalarHistory:
                     or any(receipt[key] != original[key] for key in ('run_id', 'generation', 'training_seed',
                         'generation_sha256', 'inference_sha256', 'used_decisions', 'decision_budget', 'training_games'))):
                 raise ContractError('dashboard checkpoint receipt differs from its boundary')
-            panel = receipt['panel']
-            games = [(pair['game_seed'], item) for pair in panel['pairs'] for item in pair['games']]
-            wins, draws, total = _results(games, link)
-            if (panel['wins'], panel['draws'], panel['losses'], panel['games'], panel['win_rate'], panel['score']) != (
-                    wins, draws, total - wins - draws, total, wins / total, (wins + .5 * draws) / total):
-                raise ContractError('dashboard checkpoint scores differ from its terminal projections')
+            return _panel_scalars(receipt, generation, kind)
         else:
             projection = receipt['projection']
             if (any(projection[flag] is not True for flag in ('completed_normally', 'source_ok', 'save_ok', 'cleanup_ok'))
@@ -401,8 +496,7 @@ class CampaignScalarHistory:
                 identity = game['identity']
                 games.append((identity['game_seed'], {**identity, 'outcome': json.loads(game['result_json'])}))
             wins, draws, total = _results(games, link)
-        return ScalarUpdate(generation, {f'evaluation/{kind}/win_rate': wins / total,
-                                        f'evaluation/{kind}/paired_score': (wins + .5 * draws) / total})
+        return _evaluation_scalars(receipt, generation, kind, wins / total, (wins + .5 * draws) / total)
 
     def poll(self, observation: Json) -> CampaignObservation:
         live = observation.get('snapshot') or {}
@@ -463,6 +557,25 @@ class CampaignScalarHistory:
         else:
             parts.append('Unavailable')
         return CampaignObservation(parent, step, '\n\n'.join(parts), rows)
+
+
+def _panel_scalars(receipt: Json, generation: int, kind: str) -> ScalarUpdate:
+    panel = receipt['panel']
+    games = [(pair['game_seed'], item) for pair in panel['pairs'] for item in pair['games']]
+    wins, draws, total = _results(games, receipt['linkage'])
+    win_rate, score = wins / total, (wins + .5 * draws) / total
+    if (panel['wins'], panel['draws'], panel['losses'], panel['games'], panel['win_rate'], panel['score']) != (
+            wins, draws, total - wins - draws, total, win_rate, score):
+        raise ContractError('dashboard checkpoint scores differ from its terminal projections')
+    return _evaluation_scalars(receipt, generation, kind, win_rate, score)
+
+
+def _evaluation_scalars(receipt: Json, generation: int, kind: str, win_rate: float, score: float) -> ScalarUpdate:
+    values = {f'evaluation/{kind}/win_rate': win_rate, f'evaluation/{kind}/paired_score': score}
+    elapsed = receipt.get('elapsed_seconds')
+    if elapsed is not None and finite_number(elapsed) and elapsed >= 0:
+        values[f'evaluation/{kind}/evaluation_seconds'] = elapsed
+    return ScalarUpdate(generation, values)
 
 
 def _results(games: list[tuple[str, Json]], link: Json) -> tuple[int, int, int]:

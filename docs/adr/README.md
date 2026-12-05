@@ -14,6 +14,8 @@
 
 ## 一覧
 
+[0122](0122-hpo-learning-diagnostics.md) — 確定 PPO 更新に Epoch・対戦相手別の学習診断を加える。
+
 [0121](0121-hpo6-training-opponents-and-live-validation.md) — HPO6 の対戦割合、学習席、固定世代、常駐評価の契約。
 
 [0118](0118-stream-native-retirement-report.md) — Native 終了記録を分割して書き出し、書き込み中の領域を予約する。

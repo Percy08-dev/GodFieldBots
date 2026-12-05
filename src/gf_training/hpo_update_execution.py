@@ -74,6 +74,48 @@ def finite_window_forward(learner: Any, rollout: Any, indices: tuple[int, ...], 
 
 def group_forward(learner: Any, rollout: Any, group: UpdateGroup, spec: TrainingExecutionSpec,
                   forward: Any, *, _device_bytes: int | None = None) -> tuple[Any, Any, Any, Any, int, int]:
+    logs, values, raw, window, frames, copies = _group_operands(
+        learner, rollout, group, spec, forward, _device_bytes=_device_bytes)
+    loss, metrics = endpoint_terms(logs, values, raw['mask'], raw['selected'], *raw['vectors'],
+        training=learner.training)
+    return loss, metrics, window, None, frames, copies
+
+
+def final_policy_change(learner: Any, rollout: Any, spec: TrainingExecutionSpec, forward: Any, *,
+                        _device_bytes: int | None) -> Any:
+    """Re-score every selected endpoint with the post-Adam policy."""
+    torch = learner.torch
+    device = learner.binding.device
+    cuda_devices = [] if device == 'cpu' else [torch.device(device).index]
+    network = learner.network
+    training = network.training
+    graph = network._packed_hpo_frame_graph
+    try:
+        with torch.random.fork_rng(devices=cuda_devices), torch.no_grad():
+            network.eval()
+            network._packed_hpo_frame_graph = None
+            network._hpo_final_probe = True
+            result = torch.zeros(2, dtype=torch.float64, device=device)
+            width = learner.training.minibatch_size
+            for start in range(0, len(rollout), width):
+                logical = list(range(start, min(start + width, len(rollout))))
+                for group in execution_groups(learner, rollout, logical, spec, _device_bytes=_device_bytes):
+                    logs, values, raw, window, _, _ = _group_operands(
+                        learner, rollout, group, spec, forward, _device_bytes=_device_bytes)
+                    chosen = logs.gather(1, raw['selected'][:, None]).squeeze(1)
+                    kl = (raw['vectors'][0] - chosen).masked_fill(~torch.isfinite(values), torch.nan)
+                    clip = ((-kl).exp() - 1).abs() > learner.training.clip_range
+                    result += torch.stack((kl.sum(dtype=torch.float64), clip.sum(dtype=torch.float64)))
+                    del logs, values, raw, window
+            return result
+    finally:
+        network._hpo_final_probe = False
+        network.train(training)
+        network._packed_hpo_frame_graph = graph
+
+
+def _group_operands(learner: Any, rollout: Any, group: UpdateGroup, spec: TrainingExecutionSpec,
+                    forward: Any, *, _device_bytes: int | None) -> tuple[Any, Any, Any, Any, int, int]:
     from gf_training.rust_ppo_rollout import _RustTrainingRollout
 
     torch = learner.torch
@@ -90,13 +132,13 @@ def group_forward(learner: Any, rollout: Any, group: UpdateGroup, spec: Training
         logs,value,_ = forward(frames,candidates,suffix_length=suffix)
         mask = torch.ones((1,len(candidates.kinds)),dtype=torch.bool,device=learner.binding.device)
         selected,old,_,advantage,target=rollout.vector(group.indices[0])
-        selected_t = torch.tensor([selected],dtype=torch.int64,device=learner.binding.device)
-        targets=[torch.tensor([number],dtype=torch.float32,device=learner.binding.device) for number in (old,advantage,target)]
-        loss,metrics=endpoint_terms(logs[None],value[None],mask,selected_t,*targets,training=learner.training)
+        selected_t = learner.network._tensor([selected], dtype=torch.int64)
+        targets = [learner.network._tensor([number], dtype=torch.float32) for number in (old, advantage, target)]
         window_size = temporal_window_size(learner.model)
         frames_encoded = (min(lengths[0], window_size) if window_size is not None else
                           1 if learner.model.model_id == 'mlp' else lengths[0])
-        return loss,metrics,None,None,frames_encoded,4
+        raw = {'mask': mask, 'selected': selected_t, 'vectors': targets}
+        return logs[None], value[None], raw, None, frames_encoded, 4
     plan=group.plan or execution_plan(endpoints,learner.model,learner.binding,learner.training.tbptt_length,
         layout=learner.network.layout,reservation_bytes=learner._training_reservation_bytes,
         resident_bytes=rollout.resident_bytes,shared=group.shared,device_bytes=device_bytes)
@@ -110,9 +152,7 @@ def group_forward(learner: Any, rollout: Any, group: UpdateGroup, spec: Training
             packed=native and learner.binding.device != 'cpu' and spec.variant == 'microbatch',
         )
         raw = finite_window.operands
-        loss, metrics = endpoint_terms(logs, values, raw['mask'], raw['selected'], *raw['vectors'],
-                                       training=learner.training)
-        return loss, metrics, finite_window, None, finite_window.frame_count, finite_window.transfer_count
+        return logs, values, raw, finite_window, finite_window.frame_count, finite_window.transfer_count
     frames=group_frames(endpoints,learner.model,group.shared)
     window: Any
     if native:
@@ -177,5 +217,4 @@ def group_forward(learner: Any, rollout: Any, group: UpdateGroup, spec: Training
         else:
             logs,values=learner.network._learning_forward(window,lengths,suffix,shared=group.shared)
     raw=window.operands
-    loss,metrics=endpoint_terms(logs,values,raw['mask'],raw['selected'],*raw['vectors'],training=learner.training)
-    return loss,metrics,window,None,len(frames),window.transfer_count
+    return logs, values, raw, window, len(frames), window.transfer_count

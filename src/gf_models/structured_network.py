@@ -174,6 +174,7 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             self._input_packing_seconds = 0.
             self._packed_hpo_category_offsets: dict[tuple[int, ...], Any] | None = None
             self._packed_hpo_frame_graph: Any = None
+            self._hpo_final_probe = False
             self.state_encoder = (mlp((layout.state_width,
                                        *model.state.hidden_sizes, model.state.output_size), True, model.state.activation)
                                   if model.state.kind == "mlp" else nn.Identity())
@@ -242,6 +243,9 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             return self._input_packing_seconds * 1000
 
         def _tensor(self, values: Any, *, dtype: Any = None, device: Any = None) -> Any:
+            if self._hpo_final_probe:
+                return torch.tensor(values, dtype=dtype, device='cpu').to(
+                    self.device if device is None else device, non_blocking=True)
             if not self._measure_input_packing:
                 return torch.tensor(values, dtype=dtype, device=self.device if device is None else device)
             started = time.perf_counter()
@@ -451,15 +455,23 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                 event = torch.zeros((len(batch_lengths), model.event.hidden_size), device=self.device)
                 positive = [index for index, length in enumerate(batch_lengths) if length]
                 if positive:
+                    lengths = [batch_lengths[index] for index in positive]
+                    if self._hpo_final_probe:
+                        # The ordinary unsorted pack transfers sort indices
+                        # with a stream fence. Use the same CPU sort and
+                        # scatter the sorted GRU result back only once.
+                        lengths, order = torch.sort(torch.tensor(lengths, device='cpu'), descending=True)
+                        positive = torch.tensor(positive, device='cpu')[order].to(self.device, non_blocking=True)
                     event_input = torch.cat((self._float_tensor(raw("interval_numerics")[positive]),
                         raw("interval_present")[positive],
                         self._onehot_tensor(raw("interval_categories")[positive], layout.event_categories,
                                             _packed_hpo_mlp=_packed_hpo_mlp)), -1)
-                    packed = nn.utils.rnn.pack_padded_sequence(event_input,
-                        [batch_lengths[index] for index in positive], batch_first=True, enforce_sorted=False)
+                    packed = nn.utils.rnn.pack_padded_sequence(event_input, lengths, batch_first=True,
+                        enforce_sorted=self._hpo_final_probe)
                     with no_cudnn():
                         _, hidden = self.event_encoder(packed)
-                    event = event.index_copy(0, torch.tensor(positive, device=self.device), hidden[-1])
+                    active = positive if self._hpo_final_probe else torch.tensor(positive, device=self.device)
+                    event = event.index_copy(0, active, hidden[-1])
             elif len(tokens.interval_numerics):
                 event_input = torch.cat((self._float_tensor(raw("interval_numerics")),
                                          raw("interval_present"),
@@ -702,13 +714,17 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             logits = (self.dense_logits(context, cards, tokens) if dense else
                       self.factorized_logits(context, cards, tokens, chunk_size, _operands=_operands))
             if mask is not None:
-                if mask.dtype != torch.bool or tuple(mask.shape) != tuple(logits.shape) or not mask.any():
+                if (mask.dtype != torch.bool or tuple(mask.shape) != tuple(logits.shape)
+                        or (not self._hpo_final_probe and not mask.any())):
                     raise ContractError("invalid/all-masked candidate mask")
                 logits = logits.masked_fill(~mask, -torch.inf)
-            if not torch.isfinite(logits).any() or torch.isnan(logits).any() or torch.isposinf(logits).any():
+            if not self._hpo_final_probe and (
+                    not torch.isfinite(logits).any() or torch.isnan(logits).any() or torch.isposinf(logits).any()):
                 raise ContractError("nonfinite actor output")
             # Exactly ONE normalization across every chunk's candidate logits.
             logprob = logits.log_softmax(-1)
+            if self._hpo_final_probe:
+                return logprob, None
             entropy = -(logprob.exp() * logprob.masked_fill(~torch.isfinite(logprob), 0)).sum()
             return logprob, entropy
 
@@ -743,13 +759,14 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                 lambda index: self._encode_frame_operands(frames[-1] if current_frame_mlp else frames[index],lambda name: window.operands[name][index][:window.event_lengths[index]] if name.startswith("interval_") else window.operands[name][index]))
             logs, _ = self.distribution(context,cards,tokens,_operands=window.operands)
             value = self.value(context)
-            if not torch.isfinite(value):
+            if not self._hpo_final_probe and not torch.isfinite(value):
                 raise ContractError("nonfinite critic output")
             return logs[None],value[None]
 
         def _learning_frames(self, window: Any, indices: list[int]) -> tuple[Any, Any]:
             lengths=[window.event_lengths[index] for index in indices]
             maximum=max(lengths)
+            gather = self._tensor(indices) if self._hpo_final_probe else indices
             # Trim the event-axis VIEW before advanced frame gathering or
             # one-hot/feature expansion. The admitted phase-local geometry must
             # never inherit another phase's global packed interval padding.
@@ -757,7 +774,7 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                 values=window.operands[name]
                 if name.startswith('interval_'):
                     values=values[:,:maximum]
-                return values[indices]
+                return values[gather]
             return self._encode_frame_operands(None,raw,batch_lengths=lengths)
 
         def _learning_forward(self, window: Any, lengths: list[int], suffix_length: int,
@@ -778,7 +795,8 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                 encoded, all_cards = self._learning_frames(window, list(range(max(lengths))))
                 output, _ = self.encode_temporal(encoded)
                 endpoints = [length-1 for length in lengths]
-                context, cards = output[endpoints], all_cards[endpoints]
+                gather = self._tensor(endpoints) if self._hpo_final_probe else endpoints
+                context, cards = output[gather], all_cards[gather]
             else:
                 length = lengths[0]
                 if any(other != length for other in lengths):
@@ -827,7 +845,7 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                             gathered += 1
                             selected.append(local)
                     if selected:
-                        indices = torch.tensor(selected, device=self.device)
+                        indices = self._tensor(selected)
                         cards.append(actor_cards.index_select(0, indices))
                 else:
                     cards.append(actor_cards)
@@ -840,7 +858,7 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             actor_cards = cards[0] if len(cards) == 1 else torch.cat(cards)
             del encoded, cards
             if window_size == 1:
-                rows = torch.tensor(current, device=self.device)
+                rows = self._tensor(current)
                 current_rows = rows
             else:
                 # Zero padding is supplied by entry 0, with all real rows
@@ -849,12 +867,12 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                            for history in history_indices for index in history]
                 if not staged:
                     indices.extend(current)
-                bank = torch.tensor(indices, device=self.device)
+                bank = self._tensor(indices)
                 span = len(history_indices) * window_size
                 rows, current_rows = bank[:span], bank[span:]
             if staged:
                 if actor_order != list(range(len(actor_order))):
-                    actor_cards = actor_cards.index_select(0, torch.tensor(actor_order, device=self.device))
+                    actor_cards = actor_cards.index_select(0, self._tensor(actor_order))
             else:
                 actor_cards = actor_cards.index_select(0, current_rows)
             actor_operands = self._prepare_batched_actor(window.operands, actor_cards,
@@ -894,7 +912,9 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             elif shared:
                 projected,actor_cards=stage(window.staging.suffix_chunks,True)
                 output,_=self.encode_temporal(torch.stack([projected[index] for index in range(max(lengths))]))
-                context=output[[length-1 for length in lengths]]
+                endpoints = [length-1 for length in lengths]
+                gather = self._tensor(endpoints) if self._hpo_final_probe else endpoints
+                context=output[gather]
                 cards=torch.stack([actor_cards[length-1] for length in lengths])
             else:
                 length=lengths[0]
@@ -963,7 +983,7 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             values = self.value(context) if actor_operands is not None else None
             scores = self._batched_logits(raw, context, cards, _packed_hpo_mlp=_packed_hpo_mlp,
                                           actor_operands=actor_operands)
-            if parallel:
+            if parallel or self._hpo_final_probe:
                 absent = ~raw["mask"]
                 scores = scores.masked_fill(absent, -torch.inf)
                 # The range check avoids both a variable-size gather and
@@ -972,6 +992,10 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
                 del absent
                 if values is None:
                     values = self.value(context)
+                if self._hpo_final_probe:
+                    # Keep invalid values on-device. The probe omits KL and
+                    # clip fraction if any group marks an invalid endpoint.
+                    return scores.log_softmax(-1), values.masked_fill(~actor_ok, torch.nan)
                 critic_ok = torch.isfinite(values).all()
                 if not (actor_ok & critic_ok).item():
                     if not actor_ok.item():
@@ -1007,7 +1031,7 @@ def make_network(model: ModelConfigV2 | ModelConfigV3 | ModelConfigV4, seed: int
             context, cards = encode_history(frames, suffix_length)
             logprob, entropy = self.distribution(context, cards, tokens, mask, dense=dense, chunk_size=chunk_size)
             value = self.value(context)
-            if not torch.isfinite(value):
+            if not self._hpo_final_probe and not torch.isfinite(value):
                 raise ContractError("nonfinite critic output")
             return logprob, value, entropy
 

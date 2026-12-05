@@ -1050,7 +1050,8 @@ class _GameBatchSource:
             from gf_training.hpo_rollout import HpoRollout
             recipe = hpo_training_config(hpo_spec(self.state)['training_recipe'])
             rollout = HpoRollout(self.records, self.model, recipe, actions=self.actions, rules=card_instance_rules(),
-                selected_locations=replay_selection(self.selection, tuple(len(record.frames) for record in self.records)), _reserved_bytes=extra)
+                selected_locations=replay_selection(self.selection, tuple(len(record.frames) for record in self.records)),
+                _reserved_bytes=extra, _generation=self.selection['context']['batch'])
             from gf_training.hpo_rollout import _numeric_context
             extra_context = {'_hpo': _numeric_context(rollout, self.selection)}
         else:

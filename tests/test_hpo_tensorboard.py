@@ -48,7 +48,7 @@ class HistoryFiles:
         (self.root / path).write_bytes(data)
         return sha256(data).hexdigest()
 
-    def generation(self, n, parent_sha, *, update_parent=None):
+    def generation(self, n, parent_sha, *, update_parent=None, learning_diagnostics=None):
         update_sha = None
         if n:
             metrics = {'total_loss': n / 10, 'policy_loss': -.03, 'value_mse': .4,
@@ -57,10 +57,13 @@ class HistoryFiles:
                 metrics['diagnostics'] = {'schema_version': 1, 'clip_fraction': .3,
                     'explained_variance': None, 'pre_clip_grad_norm_mean': True,
                     'pre_clip_grad_norm_max': 17, 'learning_rate': .001}
+            if learning_diagnostics is not None:
+                metrics['learning_diagnostics'] = learning_diagnostics
             data = encode_update({
                 'schema_version': 8, 'status': 'complete', 'run_id': self.root.name, 'model_id': 'mlp',
                 'generation': n, 'parent_sha256': update_parent or parent_sha,
-                'metrics': metrics, 'collection_seconds': 3.4, 'update_seconds': 1.2,
+                'metrics': metrics, 'collection_seconds': 3.4, 'update_seconds': 1.2, 'actual_games': 5,
+                'used_decisions': 2,
             }, compressed=self.compressed)
             path = self.root / 'updates' / update_name(n, compressed=self.compressed)
             path.write_bytes(data)
@@ -80,8 +83,9 @@ class HistoryFiles:
         self.state.update(updates=n, generation_sha256=self.hashes[n])
         self.write('run.json', self.state)
 
-    def add(self, n, *, publish=True, update_parent=None):
-        self.hashes[n] = self.generation(n, self.hashes[n - 1], update_parent=update_parent)
+    def add(self, n, *, publish=True, update_parent=None, learning_diagnostics=None):
+        self.hashes[n] = self.generation(n, self.hashes[n - 1], update_parent=update_parent,
+            learning_diagnostics=learning_diagnostics)
         self.commit_pointer(n, publish=publish)
 
 
@@ -135,6 +139,27 @@ def test_requires_verified_generation_zero_and_no_point_at_zero(history_files):
     assert history.poll() == []
     history_files.add(1)
     assert [row.step for row in history.poll()] == [1]
+
+
+def test_extended_cumulative_counters_include_old_commits_once(history_files):
+    from gf_cli.hpo_progress_records import StandaloneScalarHistory
+
+    history_files.add(1)
+    history = StandaloneScalarHistory(history_files.root)
+    first = history.poll()[0].values
+    assert 'progress/cumulative_games' not in first
+    expanded = {'schema_version': 1, 'update': {}, 'epochs': [], 'opponents': {}}
+    history_files.add(2, learning_diagnostics=expanded)
+    second = history.poll()[0].values
+    assert second['progress/cumulative_games'] == 10
+    assert second['timing/cumulative_active_seconds'] == pytest.approx(9.2)
+    history_files.add(3, learning_diagnostics=expanded, update_parent='a' * 64)
+    assert history.poll() is None
+    history_files.add(3, learning_diagnostics=expanded)
+    third = history.poll()[0].values
+    assert third['progress/cumulative_games'] == 15
+    assert third['timing/cumulative_active_seconds'] == pytest.approx(13.8)
+    assert history.poll() == []
 
 
 @pytest.mark.parametrize('fault', ['update-bytes', 'update-parent', 'previous-anchor', 'rewind'])
@@ -288,7 +313,11 @@ def test_worker_writes_tensorboard_scalar_events(tmp_path, monkeypatch):
     loader = pytest.importorskip('tensorboard.backend.event_processing.event_file_loader')
     summary_pb2 = pytest.importorskip('tensorboard.compat.proto.summary_pb2')
     files = HistoryFiles(tmp_path / 'standalone', compressed=True)
-    files.add(1)
+    files.add(1, learning_diagnostics={
+        'schema_version': 1, 'update': {'gradient/gradient_clipping_rate': .9},
+        'epochs': [{'approx_kl': .02}, {'approx_kl': .1}],
+        'opponents': {'self': {'used_decisions': 2}, 'heuristic/refresh': {'used_decisions': 1}},
+    })
     files.add(2)
     work_dir = tmp_path / 'dashboard'
     work_dir.mkdir()
@@ -315,6 +344,19 @@ def test_worker_writes_tensorboard_scalar_events(tmp_path, monkeypatch):
     assert loss.metadata.plugin_data.plugin_name == 'scalars'
     assert loss.metadata.data_class == summary_pb2.DATA_CLASS_SCALAR
     assert list(loss.tensor.double_val) == [.1]
+    assert {tag: list(summaries[0][1][tag].tensor.double_val) for tag in (
+        'diagnostics/clip_fraction', 'gradient/gradient_clipping_rate',
+        'epoch/01/approx_kl', 'epoch/02/approx_kl', 'opponent/self/used_decisions',
+        'opponent/heuristic%2Frefresh/used_decisions', 'progress/cumulative_games',
+        'progress/cumulative_decisions', 'progress/used_decisions_this_update', 'timing/cumulative_active_seconds',
+    )} == {
+        'diagnostics/clip_fraction': [.3], 'gradient/gradient_clipping_rate': [.9],
+        'epoch/01/approx_kl': [.02], 'epoch/02/approx_kl': [.1], 'opponent/self/used_decisions': [2.],
+        'opponent/heuristic%2Frefresh/used_decisions': [1.], 'progress/cumulative_games': [5.],
+        'progress/cumulative_decisions': [2.], 'progress/used_decisions_this_update': [2.],
+        'timing/cumulative_active_seconds': [4.6],
+    }
+    assert 'policy/final_approx_kl' not in summaries[0][1]
     assert 'diagnostics/clip_fraction' not in summaries[1][1]
 
 
@@ -504,7 +546,7 @@ class CampaignFiles:
     other_id = '83355bf4-1cf3-43c3-94be-9dae91de7290'
     game_seed = '10000000-0000-0000-0000-000000000001'
 
-    def __init__(self, tmp_path, *, budget=500):
+    def __init__(self, tmp_path, *, budget=500, generation_interval=None):
         self.seats = {'eval-p000000-seat0': 1, 'eval-p000000-seat1': 2}
         self.root = tmp_path / 'campaign'
         self.root.mkdir()
@@ -515,6 +557,9 @@ class CampaignFiles:
             'model_id': 'mlp', 'learning_seeds': [17], 'evaluation_game_seeds': [self.game_seed],
             'decision_budget': budget, 'storage': {'parent_root': str(tmp_path), 'campaign_dir': str(self.root)},
             'operating': {'max_updates': 1000, 'checkpoint_evaluation': {'enabled': True, 'updates': [0, 1]}}}
+        if generation_interval is not None:
+            self.config['training_opponents'] = {'version': '2', 'generation_interval_updates': generation_interval,
+                                                'weights': {'self': '1'}}
         self.loaded_sha = digest({'campaign': self.config, 'base': self.config['base_config_sha256']})
         conditions = {'decision_budget': budget, 'learning_seeds': [17], 'game_seeds': [self.game_seed]}
         self.conditions_sha = digest(conditions)
@@ -621,9 +666,74 @@ class CampaignFiles:
             'kind': 'hpo-checkpoint-evaluation', 'status': 'complete', 'config_sha256': intent['config_sha256'],
             'train_config_sha256': run.state['config_sha256'], 'directory': directory, 'linkage': link,
             'linkage_sha256': digest(link), 'checkpoint_receipt_sha256': boundary_sha,
-            'evaluation_intent_sha256': intent_sha, 'gpu_termination_sha256': gpu_sha,
+            'evaluation_intent_sha256': intent_sha, 'gpu_termination_sha256': gpu_sha, 'elapsed_seconds': 3.75,
             'panel': {'games': 2, 'wins': 1, 'losses': 1, 'draws': 0, 'score': .5, 'win_rate': .5,
                 'pairs': [{'game_seed': self.game_seed, 'games': games}]}})
+
+
+def test_live_validation_is_read_at_curriculum_step_after_supervisor_resume(tmp_path):
+    import json
+
+    from gf_cli.hpo_campaign_progress import CampaignScalarHistory, read_native_campaign
+    from gf_cli.hpo_progress import read_progress
+
+    files = CampaignFiles(tmp_path, generation_interval=2)
+    files.parent.add(1)
+    files.parent.add(2)
+    cold = f'{files.seed_folder}/checkpoint-evaluations/2'
+    live = f'{files.seed_folder}/live-validations/2'
+    files.checkpoint(files.parent, 2)
+    receipt = json.loads((files.root / cold / 'evaluation.json').read_bytes())
+    link = receipt['linkage']
+    identifier, parent = link['evaluation_id'], link['left_parent']
+    boundary = {'schema_version': 2, 'kind': 'hpo-live-checkpoint-v2', **parent,
+        'proposal_sha256': files.proposal_sha, 'train_config_sha256': files.parent.state['config_sha256'],
+        'used_decisions': 4, 'source_manifest_sha256': 'f' * 64, 'panel_sha256': 'd' * 64,
+        'invocation_id': 'e' * 32, 'supervision_id': files.supervision_id, 'evaluation_id': identifier}
+    del boundary['checkpoint_receipt_sha256']
+    checkpoint_sha = files.put(live + '/checkpoint.json', boundary)
+    parent['checkpoint_receipt_sha256'] = checkpoint_sha
+    parked = {key: boundary[key] for key in ('run_id', 'invocation_id', 'generation', 'generation_sha256',
+        'inference_sha256', 'source_manifest_sha256', 'evaluation_id', 'panel_sha256')}
+    parked.update(schema_version=2, kind='rust-player-live-evaluation-boundary-v2', request_sha256='c' * 64)
+    parked_sha = files.put(files.control / f'live-park-{identifier}.json', parked)
+    manifest_sha = 'e' * 64
+    retirement_sha = files.put(files.control / f'live-evaluation-{identifier}.json', {'schema_version': 2,
+        'kind': 'rust-player-live-evaluation-retirement-v2', 'boundary_sha256': parked_sha,
+        'evaluator_retirement': {'descendants_reaped': True, 'wait': {'exit_code': 0}},
+        'result': {'request_sha256': parked['request_sha256'], 'manifest_sha256': manifest_sha,
+                   'cleanup_confirmed': True, 'error': None}})
+    files.put(live + '/intent.json', {'schema_version': 2, 'kind': 'hpo-live-validation-intent-v2',
+        'checkpoint_sha256': checkpoint_sha, 'boundary_sha256': parked_sha, 'linkage': link,
+        'config_sha256': receipt['config_sha256'], 'directory': receipt['directory']})
+    panel_sha = files.put(live + '/evaluation.json', {'schema_version': 2, 'kind': 'hpo-live-validation-v2',
+        'status': 'complete', 'checkpoint_sha256': checkpoint_sha, 'retirement_sha256': retirement_sha,
+        'manifest_sha256': manifest_sha, 'originals_digest': 'f' * 64, 'linkage': link,
+        'config_sha256': receipt['config_sha256'], 'directory': receipt['directory'],
+        'panel': receipt['panel'], 'elapsed_seconds': 3.25})
+    history = CampaignScalarHistory(files.root, read_native_campaign(files.root))
+    first = history.poll(read_progress(files.root))
+    assert first.step == 2
+    assert all('evaluation/checkpoint/evaluation_seconds' not in row.values for row in first.rows)
+
+    resume_path = files.control / f'live-resume-{identifier}.json'
+    resume = {'schema_version': 2,
+        'kind': 'rust-player-live-evaluation-resume-v2', 'boundary_sha256': parked_sha,
+        'retirement_sha256': retirement_sha, 'panel_sha256': panel_sha}
+    files.put(resume_path, {**resume, 'panel_sha256': '0' * 64})
+    assert not history.poll(read_progress(files.root)).rows
+
+    files.put(resume_path, resume)
+    settled = history.poll(read_progress(files.root))
+    assert [(row.step, row.values['evaluation/checkpoint/evaluation_seconds']) for row in settled.rows] == [(2, 3.25)]
+    assert settled.rows[0].values['evaluation/checkpoint/paired_score'] == .5
+    assert not history.poll(read_progress(files.root)).rows
+
+    files.select(None)
+    reopened = CampaignScalarHistory(files.root, read_native_campaign(files.root)).poll(read_progress(files.root))
+    assert reopened.parent.run_id == files.run_id
+    assert any(row.step == 2 and row.values.get('evaluation/checkpoint/evaluation_seconds') == 3.25
+               for row in reopened.rows)
 
 
 def test_campaign_history_pins_parent_and_ignores_live_counter_claims(tmp_path):
@@ -642,6 +752,8 @@ def test_campaign_history_pins_parent_and_ignores_live_counter_claims(tmp_path):
     assert '1 / 1,000' in first.markdown
     assert 'checkpoint G0' in first.markdown
     assert {tag: row.step for row in first.rows for tag in row.values}['evaluation/checkpoint/paired_score'] == 0
+    assert {tag: value for row in first.rows for tag, value in row.values.items()}[
+        'evaluation/checkpoint/evaluation_seconds'] == 3.75
 
     other = files.new_run(files.other_id)
     other.add(1)

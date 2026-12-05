@@ -1066,7 +1066,7 @@ def _update(directory: Path, state: Json, records: list[Json], current: Json, sc
     metrics = closed(update["metrics"], {"policy_loss", "value_mse", "entropy", "approx_kl", "total_loss",
         "optimizer_steps", "optimizer_step_delta", "collected_decisions", "used_decisions", "parity", "tbptt_length",
         "epochs", "endpoint_evaluations", "context_decisions", "suffix_decisions", "update_seconds"},
-        {"elapsed_seconds", "save_seconds", "peak_cpu_memory_bytes", "diagnostics"})
+        {"elapsed_seconds", "save_seconds", "peak_cpu_memory_bytes", "diagnostics", "learning_diagnostics"})
     validate_update_diagnostics(metrics)
     for key in ("policy_loss", "value_mse", "entropy", "approx_kl", "total_loss"):
         finite_number(metrics[key], -1e20, 1e20)

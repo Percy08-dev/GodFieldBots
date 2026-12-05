@@ -118,7 +118,7 @@ def test_selected_only_losses_complete_gae_normalization_and_step_counts(monkeyp
     assert len(episode.frames) == rollout.collected_decisions == 5 and len(rollout) == 3
     seen = []
     vector = rollout.vector
-    monkeypatch.setattr(rollout, "vector", lambda index: (seen.append(index), vector(index))[1])
+    monkeypatch.setattr(rollout, "vector", lambda index: (seen.append((index, torch.is_grad_enabled())), vector(index))[1])
     rng = torch.get_rng_state().clone()
     parity = learner.parity(rollout)
     assert torch.equal(rng, torch.get_rng_state())
@@ -127,8 +127,9 @@ def test_selected_only_losses_complete_gae_normalization_and_step_counts(monkeyp
     assert result["collected_decisions"] == 5 and result["used_decisions"] == 3
     assert result["optimizer_step_delta"] == recipe.epochs * 2 == learner.steps
     assert result["endpoint_evaluations"] == 9
-    assert seen[:3] == [0, 1, 2]
-    assert sorted(seen[3:]) == [0] * 3 + [1] * 3 + [2] * 3
+    assert seen[:3] == [(0, True), (1, True), (2, True)]
+    assert sorted(index for index, has_grad in seen[3:] if has_grad) == [0] * 3 + [1] * 3 + [2] * 3
+    assert sorted(index for index, has_grad in seen[3:] if not has_grad) == [0, 1, 2]
 
 
 @pytest.mark.parametrize("kind", ["mlp", "gru", "transformer"])
@@ -278,3 +279,161 @@ def test_explicit_gradient_clip_and_integral_numeric_recipe_normalization(monkey
     monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", measured)
     learner.update(rollout_for(learner))
     assert calls == [.125, .125]
+
+
+def test_learning_diagnostics_use_optimizer_steps_and_real_sample_counts(monkeypatch):
+    recipe = replace(HPOTrainingConfig(), epochs=2, minibatch_size=2, max_grad_norm=.25)
+    learner = learner_for(recipe=recipe)
+    rollout = rollout_for(learner)
+    original_clip = torch.nn.utils.clip_grad_norm_
+    norms = []
+
+    def clip(parameters, limit, **options):
+        norm = original_clip(parameters, limit, **options)
+        norms.append(float(norm))
+        return norm
+
+    monkeypatch.setattr(torch.nn.utils, 'clip_grad_norm_', clip)
+    result = learner.update(rollout)
+    diagnostic = result['learning_diagnostics']
+    update = diagnostic['update']
+    scales = np.minimum(1, recipe.max_grad_norm / (np.array(norms) + 1e-6))
+    assert update['gradient/grad_norm_std'] == pytest.approx(np.std(norms))
+    assert update['gradient/grad_norm_p50'] == pytest.approx(np.median(norms))
+    assert update['gradient/gradient_clipping_count'] == np.count_nonzero(scales < 1)
+    assert update['gradient/gradient_clipping_scale_mean'] == pytest.approx(np.mean(scales))
+    assert update['progress/minibatch_size_actual_mean'] == 1.5
+    assert update['progress/minibatch_size_actual_min'] == 1
+    assert update['progress/minibatch_size_actual_max'] == 2
+    assert [epoch['optimizer_steps'] for epoch in diagnostic['epochs']] == [2, 2]
+    assert [epoch['processed_samples'] for epoch in diagnostic['epochs']] == [3, 3]
+    assert all(epoch['value_loss'] == pytest.approx(recipe.value_coefficient * epoch['value_mse'])
+               for epoch in diagnostic['epochs'])
+    assert sum(epoch['clip_fraction'] for epoch in diagnostic['epochs']) / 2 == pytest.approx(
+        result['diagnostics']['clip_fraction'])
+
+
+def test_learning_working_bank_bounds_preserve_wide_logical_minibatch_statistics(monkeypatch):
+    from gf_training import hpo_learning_diagnostics, hpo_numeric
+
+    recipe = replace(HPOTrainingConfig(), epochs=2, minibatch_size=6)
+    original = learner_for(recipe=recipe)
+    expected = original.update(rollout_for(original, count=8))['learning_diagnostics']['update']
+    actual = learner_for(recipe=recipe)
+
+    class BoundedDiagnostics(hpo_learning_diagnostics.LearningDiagnostics):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            assert len(self.rows) <= 3
+
+    monkeypatch.setattr(hpo_learning_diagnostics, '_BLOCK_ROWS', 3)
+    monkeypatch.setattr(hpo_numeric, 'LearningDiagnostics', BoundedDiagnostics)
+    result = actual.update(rollout_for(actual, count=8))['learning_diagnostics']
+    assert [row['optimizer_steps'] for row in result['epochs']] == [2, 2]
+    observed = {name: value for name, value in result['update'].items() if not name.startswith('timing/')}
+    assert observed == pytest.approx({name: expected[name] for name in observed}, abs=1e-8)
+
+
+def test_final_policy_metrics_rescore_the_entire_selected_rollout_after_adam():
+    recipe = replace(HPOTrainingConfig(), epochs=2, minibatch_size=1)
+    learner = learner_for(recipe=recipe)
+    rollout = rollout_for(learner, count=4, selected=((0, 0), (0, 2), (0, 3)))
+    rng = torch.get_rng_state().clone()
+    first = learner.update(rollout)['learning_diagnostics']['update']
+    with torch.no_grad():
+        differences = []
+        for index in range(len(rollout)):
+            frames, candidates = rollout.endpoint(index)
+            logs, _, _ = learner.network(frames, candidates, suffix_length=1)
+            selected, old, *_ = rollout.vector(index)
+            differences.append(old - float(logs[selected]))
+    assert first['policy/final_approx_kl'] == pytest.approx(np.mean(differences), abs=1e-6)
+    assert first['policy/final_clip_fraction'] == pytest.approx(
+        np.mean(np.abs(np.exp(-np.array(differences)) - 1) > recipe.clip_range))
+    assert learner.network.training
+    assert torch.equal(torch.get_rng_state(), rng)
+    second = learner.update(rollout_for(learner))['learning_diagnostics']['update']
+    assert 'policy/final_approx_kl' not in second
+    assert 'policy/final_clip_fraction' not in second
+
+
+@pytest.mark.parametrize('head', ('actor', 'critic'))
+def test_nonfinite_final_probe_omits_observations_and_keeps_completed_update(monkeypatch, head):
+    learner = learner_for(recipe=replace(HPOTrainingConfig(), epochs=2, minibatch_size=2))
+    rollout = rollout_for(learner)
+    method = '_batched_logits' if head == 'actor' else 'value'
+    actual_head = getattr(learner.network, method)
+
+    def measured_head(*args, **kwargs):
+        output = actual_head(*args, **kwargs)
+        if learner.steps and not torch.is_grad_enabled():
+            output = output.clone()
+            output.reshape(-1)[0] = -torch.inf
+        return output
+
+    monkeypatch.setattr(learner.network, method, measured_head)
+    result = learner.update(rollout)
+    assert result['optimizer_step_delta'] == 4 == learner.steps
+    assert 'policy/final_approx_kl' not in result['learning_diagnostics']['update']
+    assert 'policy/final_clip_fraction' not in result['learning_diagnostics']['update']
+    assert learner.network.training
+
+
+@pytest.mark.parametrize('variant', ['metrics', 'packed', 'microbatch'])
+def test_final_probe_uses_device_checks_without_scalar_reads(monkeypatch, variant):
+    learner = learner_for(recipe=replace(HPOTrainingConfig(), epochs=1, minibatch_size=2))
+    learner._training_execution = TrainingExecutionSpec(variant=variant)
+    rollout = rollout_for(learner)
+    read_bool = torch.Tensor.__bool__
+    read_item = torch.Tensor.item
+
+    def check(read, tensor, *args, **kwargs):
+        if learner.steps and not torch.is_grad_enabled() and not learner.network.training:
+            pytest.fail('final rollout probe performed a host scalar read')
+        return read(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, '__bool__', lambda tensor: check(read_bool, tensor))
+    monkeypatch.setattr(torch.Tensor, 'item', lambda tensor: check(read_item, tensor))
+    result = learner.update(rollout)['learning_diagnostics']['update']
+    assert 'policy/final_approx_kl' in result
+
+
+def test_entropy_normalization_omits_single_candidate_population():
+    learner = learner_for(recipe=replace(HPOTrainingConfig(), epochs=2, minibatch_size=2))
+    record = records_for(learner, empty=True)
+    rollout = HpoRollout((record,), learner.model, learner.training, actions=ACTIONS,
+        rules=RULES, selected_locations=((0, 0), (0, 1), (0, 2)))
+    result = learner.update(rollout)['learning_diagnostics']
+    assert result['update']['entropy/single_action_count'] == 3
+    assert result['update']['entropy/valid_action_count_mean'] == 1
+    assert result['update']['entropy/entropy_std'] == 0
+    assert 'entropy/normalized_entropy_mean' not in result['update']
+    assert all('normalized_entropy' not in epoch for epoch in result['epochs'])
+
+
+def test_opponent_entropy_uses_real_candidates_and_endpoint_weighting():
+    from gf_common.structured import CandidateTable
+    from gf_training.structured_rollout import game_episode_records
+
+    learner = learner_for(recipe=replace(HPOTrainingConfig(), epochs=2, minibatch_size=2))
+    record = records_for(learner)
+    frame = record.frames[0]
+    table = CandidateTable.from_actions(frame, (
+        {'type': 'play_sequence', 'ordered_card_refs': [frame.references[0]], 'target': 2},),
+        action_contract=ACTIONS.action_contract, purpose='qualified_game', synthetic_capacity=False)
+    selection = replace(record.selections[0], table_hash=table.table_hash, logprob=0.)
+    mixed = game_episode_records(record.bank, record.frames, (table, *record.tables[1:]),
+        (selection, *record.selections[1:]), record.end_kind, record.outcome, actions=ACTIONS, rules=RULES)
+    rollout = HpoRollout((mixed,), learner.model, learner.training, actions=ACTIONS,
+        rules=RULES, selected_locations=((0, 0), (0, 1), (0, 2)))
+    rollout._diagnostic_opponents = ('gen-12',)
+    result = learner.update(rollout)
+    diagnostics = result['learning_diagnostics']
+    update = diagnostics['update']
+    opponent = diagnostics['opponents']['gen-12']
+    expected_normalized = result['entropy'] * 3 / (2 * np.log(2))
+    assert update['entropy/single_action_count'] == 1
+    assert update['entropy/normalized_entropy_mean'] == pytest.approx(expected_normalized)
+    assert opponent == pytest.approx({'normalized_entropy': expected_normalized,
+        'valid_action_count_mean': 5 / 3, 'clip_fraction': result['diagnostics']['clip_fraction'],
+        'entropy': result['entropy'], 'approx_kl': result['approx_kl'], 'value_mse': result['value_mse']})

@@ -1394,6 +1394,12 @@ Native HPO6 campaigns. The watcher resolves the owned parent from campaign
 records, verifies its committed update chain and evaluation receipts, and
 keeps separate curves per parent. The current telemetry remains observational.
 
+[ADR0122](adr/0122-hpo-learning-diagnostics.md) adds per-update PPO diagnostics
+to the same committed record. The learner derives optimizer and policy
+statistics from its existing operands. The Source supplies opponent roles
+from the sealed schedule and selected learner endpoints. The companion
+projects the optional block onto update, epoch, and opponent scalar tags.
+
 [ADR0113](adr/0113-model5-v7-default-entry-transition.md) permits the one-time
 Model5 v7 preset entry transition. Version 5 selects the evaluation runtime,
 concurrency and audit workers from version 4 with the base and output paths

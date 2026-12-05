@@ -92,7 +92,7 @@ def _owned_metrics(value: Json, *, batch: Any, training: Any, expected_steps: in
     losses={'policy_loss','value_mse','entropy','approx_kl','total_loss','update_seconds'}
     counters={'optimizer_steps','optimizer_step_delta','collected_decisions','used_decisions',
         'tbptt_length','epochs','endpoint_evaluations','context_decisions','suffix_decisions'}
-    closed(value,losses|counters|{'parity'}, {'diagnostics'})
+    closed(value,losses|counters|{'parity'}, {'diagnostics','learning_diagnostics'})
     validate_update_diagnostics(value, required=not historical)
     if value['parity']!={'status':'not_run'}:
         raise ContractError('Wire8 parity must truthfully record not_run')

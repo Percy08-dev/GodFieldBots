@@ -39,6 +39,11 @@ from gf_models.structured_config import (
     temporal_window_size,
 )
 from gf_models.structured_learning import FrameStagingPlan, PackedLearningWindow, slab_plan
+from gf_training.hpo_source_diagnostics import (
+    collection_diagnostics,
+    learner_terminal_reward,
+    rollout_diagnostics,
+)
 from gf_training.hpo_update_planning import HistoryWindowPlan
 from gf_training.structured_rollout import _hpo_semantics, _RolloutContext
 
@@ -129,6 +134,23 @@ class _RustTrainingRollout:
                 list(selected) if selected is not None else None, self._deadline)
             self.resident_bytes = self._native.resident_bytes
             self._prepare(episodes, mode, source._selection if registry.hpo else None)
+            if selected is not None:
+                assert self.training is not None
+                self._diagnostic_opponents, observed = collection_diagnostics(source._manifest,
+                    [(episode.facts['episode_id'], episode.facts['viewer'], len(episode.rows)) for episode in episodes],
+                    self.locations, self.generation)
+
+                def columns(index: int) -> tuple[Any, Any, Any, int, Any]:
+                    data, episode = self._scalars[index], episodes[index]
+                    return (data['old_value'], data['advantage'], data['target'],
+                            learner_terminal_reward(episode.outcome, episode.facts['viewer']), None)
+
+                statistics = rollout_diagnostics(self.locations, columns, self.training.gae_lambda,
+                                                 self._diagnostic_opponents)
+                observed['update'].update(statistics['update'])
+                for role, metrics in statistics['opponents'].items():
+                    observed['opponents'][role].update(metrics)
+                self._diagnostic_source_metrics = observed
             self._state = 'SEALED'
         except BaseException:
             self.close()
@@ -283,13 +305,14 @@ class _RustTrainingRollout:
         segments = slab_plan(shapes, network.config.resources.max_tensor_bytes, split=part != 'all')
         cpu, device, operands = [], [], {}
         retain_host = part in ('all', 'candidates') or torch.device(network.device).type == 'cpu'
+        non_blocking = getattr(network, '_hpo_final_probe', False)
         for segment in segments:
             index, start, _ = layouts[segment[0]]
             size = sum(math.prod(shapes[name][0]) for name in segment)
             host = torch.from_numpy(slabs[index][start:start + size])
-            # A staged CUDA frame has no remaining host consumer after this
-            # blocking transfer. The candidate host slab stays through backward.
-            target = host.to(network.device, non_blocking=False)
+            # Probe copies stage immutable pageable slabs without a PyTorch
+            # stream fence. Candidate host slabs stay through backward.
+            target = host.to(network.device, non_blocking=non_blocking)
             if retain_host:
                 cpu.append(host)
             device.append(target)

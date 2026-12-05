@@ -7,6 +7,7 @@ pub(crate) const SELECTION_VERSION: &str = "hpo-endpoint-selection-v1";
 pub(crate) const CAPABILITY: &str = "model4;collection6;proof3;numeric5;selection1;provider1";
 pub(crate) const MODEL5_PARALLEL_BASE_CAPABILITY: &str = "model5;parallel-base1;history-frames1";
 pub(crate) const UPDATE_DIAGNOSTICS_CAPABILITY: &str = "ppo-update-diagnostics-v1";
+pub(crate) const LEARNING_DIAGNOSTICS_CAPABILITY: &str = "ppo-learning-diagnostics-v1";
 const OPERATING: &[&str] = &[
     "managed_ram_bytes",
     "managed_cuda_bytes",
@@ -1511,6 +1512,50 @@ fn frozen_registry(
     current.ok_or_else(|| Error::contract("HPO frozen current policy missing"))
 }
 
+fn check_learning_scalars(value: &Value, tagged: bool) -> Result<()> {
+    for (key, scalar) in value.object()? {
+        let name = if tagged {
+            let (category, name) = key
+                .split_once('/')
+                .ok_or_else(|| Error::contract("HPO learning diagnostics require categorized scalars"))?;
+            if !matches!(category, "gradient" | "policy" | "entropy" | "critic" | "advantage"
+                | "reward" | "progress" | "timing" | "resources") {
+                return Err(Error::contract("unknown HPO learning diagnostic category"));
+            }
+            name
+        } else {
+            key.as_str()
+        };
+        if !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            || !name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+            || !scalar.number()?.is_finite()
+        {
+            return Err(Error::contract("HPO learning diagnostics require named finite scalars"));
+        }
+    }
+    Ok(())
+}
+
+fn check_learning_diagnostics(value: &Value, epochs: usize) -> Result<()> {
+    value.closed(&["schema_version", "update", "epochs", "opponents"], &[])?;
+    n(value, "schema_version", 1, 1)?;
+    check_learning_scalars(value.require("update")?, true)?;
+    let epoch_rows = value.require("epochs")?.array()?;
+    if epoch_rows.len() != epochs {
+        return Err(Error::contract("HPO learning diagnostics epoch count differs"));
+    }
+    for row in epoch_rows {
+        check_learning_scalars(row, false)?;
+    }
+    for (role, row) in value.require("opponents")?.object()? {
+        if role.is_empty() {
+            return Err(Error::contract("HPO diagnostic opponents must be identified"));
+        }
+        check_learning_scalars(row, false)?;
+    }
+    Ok(())
+}
+
 fn update_metadata(
     s: &mut Sources,
     value: &Value,
@@ -1887,6 +1932,7 @@ fn update_metadata(
             "save_seconds",
             "peak_cpu_memory_bytes",
             "diagnostics",
+            "learning_diagnostics",
         ],
     )?;
     if let Some(diagnostics) = metrics.get("diagnostics") {
@@ -1939,6 +1985,9 @@ fn update_metadata(
     )?;
     n(metrics, "used_decisions", used as i128, used as i128)?;
     let epochs = n(recipe, "epochs", 1, 1000)?;
+    if let Some(diagnostics) = metrics.get("learning_diagnostics") {
+        check_learning_diagnostics(diagnostics, epochs as usize)?;
+    }
     let tbptt = n(recipe, "tbptt_length", 1, 1024)?;
     n(metrics, "epochs", epochs, epochs)?;
     n(metrics, "tbptt_length", tbptt, tbptt)?;

@@ -137,10 +137,8 @@ def opponent_generation_update(name: str, *, completed_updates: int,
     return (elapsed - int(distance) + 1) * interval
 
 
-def allocate_training_opponents(descriptor: Json, *, collection_games: int,
-                                completed_updates: int) -> tuple[tuple[str, int], ...]:
-    """Split games using exact ratios and the curriculum's stable tie order."""
-    games = integer(collection_games, 1, 65536)
+def resolved_training_opponent_weights(descriptor: Json, *, completed_updates: int) -> dict[str, Fraction]:
+    """Normalize eligible configured roles before rounding to whole games."""
     completed = integer(completed_updates, 0, 2**63 - 1)
     parsed = parse_training_opponents(descriptor, hpo6=True)
     if parsed['version'] != '2':
@@ -152,7 +150,15 @@ def allocate_training_opponents(descriptor: Json, *, collection_games: int,
     if not active:
         raise ContractError('no eligible positive training opponent weights at this update')
     total = sum(active.values(), start=Fraction(0))
-    counts = {name: games * weight // total for name, weight in active.items()}
-    largest = max(active, key=active.__getitem__)
+    return {name: weight / total for name, weight in active.items()}
+
+
+def allocate_training_opponents(descriptor: Json, *, collection_games: int,
+                                completed_updates: int) -> tuple[tuple[str, int], ...]:
+    """Split games using exact ratios and the curriculum's stable tie order."""
+    games = integer(collection_games, 1, 65536)
+    weights = resolved_training_opponent_weights(descriptor, completed_updates=completed_updates)
+    counts = {name: games * weight // 1 for name, weight in weights.items()}
+    largest = max(weights, key=weights.__getitem__)
     counts[largest] += games - sum(counts.values())
     return tuple((name, count) for name, count in counts.items() if count)

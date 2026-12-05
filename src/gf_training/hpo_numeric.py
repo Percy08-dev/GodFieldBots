@@ -30,6 +30,7 @@ from gf_models.structured_config import (
 from gf_models.structured_network import make_network
 from gf_models.torch_runtime import torch_runtime
 from gf_training.hpo_config import HPOTrainingConfig, hpo_training_config
+from gf_training.hpo_learning_diagnostics import LearningDiagnostics
 from gf_training.hpo_rollout import HpoRollout
 from gf_training.structured_numeric import Learner
 from gf_training.structured_rollout import StructuredRollout
@@ -180,6 +181,7 @@ class HpoLearner(Learner):
         self._training_device_bytes: int | None = device_bytes
         self._owned_snapshot: Any = None
         self._owned_generation = 0
+        self._legacy_update_count = 0
         self._owned_failed = False
         self._owned_legacy = False
         self._owned_source_budget: Any = None
@@ -231,7 +233,9 @@ class HpoLearner(Learner):
         parity = self.parity(rollout) if _device_bytes is None else self.parity(rollout, _device_bytes=_device_bytes)
         self._last_parity_seconds = time.perf_counter() - parity_started
         assert type(rollout) is HpoRollout
-        return self._update_numeric(rollout, parity, started, self.network, _device_bytes=_device_bytes)
+        result = self._update_numeric(rollout, parity, started, self.network, _device_bytes=_device_bytes)
+        self._legacy_update_count += 1
+        return result
 
     def update_owned(self, rollout: Any, *, _device_bytes: int | None = None) -> Json:
         self._last_update_execution=None
@@ -322,6 +326,7 @@ class HpoLearner(Learner):
                             self.network._packed_hpo_frame_graph = None
         torch, recipe = self.torch, self.training
         explained_variance = _explained_variance(rollout)
+        learning = LearningDiagnostics(self, rollout, scalar=True)
         totals: dict[str, float] = {}
         denominator = 0
         previous_steps = self.steps
@@ -331,6 +336,7 @@ class HpoLearner(Learner):
         context_decisions = suffix_decisions = 0
         observed = _loss_endpoints(rollout, recipe)
         for _ in range(recipe.epochs):
+            learning.start_epoch()
             order = self.shuffle.permutation(len(rollout)).tolist()
             for start in range(0, len(order), recipe.minibatch_size):
                 logical = order[start:start + recipe.minibatch_size]
@@ -374,6 +380,7 @@ class HpoLearner(Learner):
                         observed.observe((index,), loss.numel())
                     for name, number in measured.items():
                         totals[name] = totals.get(name, 0.) + number
+                    learning.observe((index,), measured, (len(candidates.kinds),))
                     denominator += 1
                     context_decisions += len(frames)
                     suffix_decisions += suffix
@@ -387,6 +394,8 @@ class HpoLearner(Learner):
                 learning_rate = self.optimizer.param_groups[0]["lr"]
                 self.optimizer.step()
                 self.steps += 1
+                learning.step(grad_norm)
+                learning.finish_batch(end_epoch=start + len(logical) == len(order))
             if observed is not None:
                 observed.finish_epoch()
         self.synchronize()
@@ -397,12 +406,15 @@ class HpoLearner(Learner):
         self._last_update_execution='baseline'
         diagnostics = _diagnostics(metrics.pop("clip_fraction"), explained_variance,
             grad_sum / expected, grad_max, float(learning_rate))
+        learning_metrics = self._finish_learning_diagnostics(learning, rollout,
+            TrainingExecutionSpec(variant='metrics'), forward, _device_bytes)
         return {**metrics, "optimizer_steps": self.steps, "optimizer_step_delta": expected,
             "collected_decisions": rollout.collected_decisions, "used_decisions": rollout.used_decisions,
             "parity": parity, "tbptt_length": recipe.tbptt_length, "epochs": recipe.epochs,
             "endpoint_evaluations": denominator, "context_decisions": context_decisions,
             "suffix_decisions": suffix_decisions, "update_seconds": time.perf_counter() - started,
-            "diagnostics": diagnostics, **(observed.metrics() if observed is not None else {})}
+            "diagnostics": diagnostics, "learning_diagnostics": learning_metrics,
+            **(observed.metrics() if observed is not None else {})}
 
     def _validate_singleton_capacity(self, rollout: Any, *, _device_bytes: int | None = None) -> None:
         from gf_training.hpo_update_planning import admit_group, execution_plan
@@ -440,6 +452,7 @@ class HpoLearner(Learner):
             self._validate_singleton_capacity(rollout, _device_bytes=_device_bytes)
         torch, recipe = self.torch, self.training
         explained_variance = _explained_variance(rollout)
+        learning = LearningDiagnostics(self, rollout)
         totals = torch.zeros(len(METRICS) + 1, dtype=torch.float64, device=self.binding.device)
         grad_sum = totals.new_zeros(())
         grad_max = totals.new_zeros(())
@@ -450,6 +463,7 @@ class HpoLearner(Learner):
         self.network.train()
         observed = _loss_endpoints(rollout, recipe)
         for _ in range(recipe.epochs):
+            learning.start_epoch()
             order = self.shuffle.permutation(len(rollout)).tolist()
             for start in range(0,len(order),recipe.minibatch_size):
                 logical = order[start:start+recipe.minibatch_size]
@@ -466,10 +480,13 @@ class HpoLearner(Learner):
                         graph.after_backward()
                     totals += measured.to(torch.float64).sum(0)
                     denominator += len(group.indices)
+                    counts = []
                     for index in group.indices:
-                        frames,_ = rollout.endpoint(index)
+                        frames, candidates = rollout.endpoint(index)
                         context_decisions += len(frames)
                         suffix_decisions += self._suffix_length(len(frames))
+                        counts.append(len(candidates.kinds))
+                    learning.observe(group.indices, measured, tuple(counts))
                     encoded_frames += encoded
                     transfers += copies
                     groups_count += 1
@@ -482,6 +499,8 @@ class HpoLearner(Learner):
                 learning_rate = self.optimizer.param_groups[0]["lr"]
                 self.optimizer.step()
                 self.steps += 1
+                learning.step(norm)
+                learning.finish_batch(end_epoch=start + len(logical) == len(order))
             if observed is not None:
                 observed.finish_epoch()
         self.synchronize()
@@ -501,12 +520,23 @@ class HpoLearner(Learner):
             self._training_update_diagnostics['frame_graph_replays'] = graph.replays if graph is not None else 0
         diagnostics = _diagnostics(clip_fraction, explained_variance, grad_mean, grad_max_value,
             float(learning_rate))
+        learning_metrics = self._finish_learning_diagnostics(learning, rollout, spec, forward, _device_bytes)
         return {**metrics,'optimizer_steps':self.steps,'optimizer_step_delta':expected,
             'collected_decisions':rollout.collected_decisions,'used_decisions':rollout.used_decisions,
             'parity':parity,'tbptt_length':recipe.tbptt_length,'epochs':recipe.epochs,
             'endpoint_evaluations':denominator,'context_decisions':context_decisions,
             'suffix_decisions':suffix_decisions,'update_seconds':time.perf_counter()-started,
-            'diagnostics':diagnostics, **(observed.metrics() if observed is not None else {})}
+            'diagnostics':diagnostics, 'learning_diagnostics': learning_metrics,
+            **(observed.metrics() if observed is not None else {})}
+
+    def _finish_learning_diagnostics(self, learning: LearningDiagnostics, rollout: Any,
+                                     spec: Any, forward: Any, device_bytes: int | None) -> Json:
+        from gf_training.hpo_update_execution import final_policy_change
+
+        generation = getattr(rollout, 'generation', self._legacy_update_count) + 1
+        if generation == 1 or generation % 10 == 0:
+            learning.measure_final(final_policy_change, self, rollout, spec, forward, _device_bytes=device_bytes)
+        return learning.payload()
 
     def snapshot_owned(self, *, budget: Any, save_budget_bytes: int = 512*1024**2,
                        code_revision: str | None = None) -> Any:

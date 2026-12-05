@@ -9,6 +9,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
@@ -18,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from gf_common.artifacts import json_bound
 from gf_common.domain import ContractError, Json, canonical, digest
+from gf_common.hpo_progress import finite_number
 from gf_common.rust_ppo_source import source_encoder, source_mode
 from gf_models.config import ordinary_ppo_update
 from gf_models.pt import file_identity, payload_files
@@ -742,6 +744,10 @@ class RustPlayerSource:
             self.state = 'UPDATED'
             pair = local.save(output, **({'save_budget_bytes': registry.config.hpo_spec['operating']['save_budget_bytes']} if registry.hpo else {}))
             pair.require(local)
+            if registry.hpo and 'learning_diagnostics' in metrics:
+                created = registry.state.get('created_unix')
+                if finite_number(created) and (wall := time.time() - created) >= 0.:
+                    metrics['learning_diagnostics']['update']['timing/cumulative_wall_seconds'] = wall
             self.result_pair, self.metrics = pair, canonical(metrics)
             self.state = 'SAVED'
             return metrics, pair

@@ -21,6 +21,7 @@ from gf_models.hpo_config import validate_hpo_model
 from gf_models.structured_binding import input_binding_game_v3
 from gf_models.structured_config import ModelConfigV4, aggregate_recipe
 from gf_training.hpo_config import HPOTrainingConfig, hpo_training_config
+from gf_training.hpo_source_diagnostics import learner_terminal_reward, rollout_diagnostics
 from gf_training.ppo import gae, normalize_advantages
 from gf_training.structured_rollout import (
     EpisodeRecords,
@@ -36,7 +37,8 @@ from gf_training.structured_rollout import (
 class HpoRollout(StructuredRollout):
     def __init__(self, records: tuple[EpisodeRecords, ...], model: ModelConfigV4,
                  training: HPOTrainingConfig, *, actions: ActionConfigV3, rules: CardInstanceRules,
-                 selected_locations: tuple[tuple[int, int], ...], _reserved_bytes: int = 0) -> None:
+                 selected_locations: tuple[tuple[int, int], ...], _reserved_bytes: int = 0,
+                 _generation: int | None = None) -> None:
         self.layout = CORRECTED_CARD_INSTANCE_LAYOUT
         self._context = _RolloutContext(actions, rules)
         validate_hpo_model(model, layout=self.layout)
@@ -98,7 +100,7 @@ class HpoRollout(StructuredRollout):
                 aggregate_window=model.event.aggregate_window, aggregate_recipe=aggregate_recipe(model), layout=self.layout)
                 for frame, table in zip(record.frames, record.tables, strict=True))
             if frames:
-                reward = 0 if record.outcome == "draw" else 1 if record.outcome["win"]["winner"] == record.bank.actor else -1
+                reward = learner_terminal_reward(record.outcome, record.bank.actor)
                 advantage, target = gae([selection.value for selection in record.selections], reward, lam=training.gae_lambda)
                 target = target.astype(np.float32)
             else:
@@ -113,9 +115,18 @@ class HpoRollout(StructuredRollout):
             advantage.flags.writeable = False
             episode.target.flags.writeable = False
             output.append(EpisodeTokens(episode.records, episode.frames, episode.tables, advantage, episode.target))
+        def diagnostic_columns(index: int) -> tuple[Any, Any, Any, int, Any]:
+            episode = episodes[index]
+            record = episode.records
+            return ([selection.value for selection in record.selections], advantages[index], episode.target,
+                    learner_terminal_reward(record.outcome, record.bank.actor), episode.advantage)
+
+        self._diagnostic_source_metrics = rollout_diagnostics(selected_locations, diagnostic_columns, training.gae_lambda)
         self.episodes = tuple(output)
         self.selected_locations = selected_locations
         self.locations = list(selected_locations)
+        if _generation is not None:
+            self.generation = _generation
         self.collected_decisions, self.used_decisions = len(all_locations), len(selected_locations)
         self.policy_version = next(iter(labels))
         self.eligible = True

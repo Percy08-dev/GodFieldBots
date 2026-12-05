@@ -470,6 +470,36 @@ configs/uv/model5-v7/.venv/bin/gf-bots hpo watch \
 勝率とペアスコアを表示します。停止したキャンペーンでも保存済みの履歴を読めます。
 進捗が古い場合は、最後の観測時刻を表示します。
 
+### PPO の学習診断
+
+Model5 v7 compact Eager の `storage.campaign_dir` を開く例です。
+
+```sh
+configs/uv/model5-v7-opponents-v2/.venv/bin/gf-bots hpo watch \
+  --path /mnt/gf_data/ppo-hpo/model5-w8-grouped-v7-compact-eager/parents/campaign
+```
+
+確定した PPO 更新ごとに次の系列を表示します。`epoch/02/approx_kl` と
+`opponent/gen-5/used_decision_ratio` のように、Epoch 番号と相手の役割がタグに入ります。
+横軸は更新番号です。
+
+| タグ | 観測範囲 |
+| --- | --- |
+| `diagnostics/pre_clip_grad_norm_*`, `gradient/*` | Adam step 前の勾配ノルム、クリップ閾値、適用割合・回数・平均縮小係数 |
+| `ppo/approx_kl`, `diagnostics/clip_fraction`, `policy/*` | 旧方策に対する学習中の KL と PPO Clip Fraction、論理 Mini-Batch 間のばらつき、更新完了時の方策差 |
+| `epoch/NN/*` | Epoch 内の損失、Entropy、方策変化、勾配、Optimizer Step、処理サンプル数、時間 |
+| `ppo/entropy`, `entropy/*` | 学習 Forward の Entropy、候補数で正規化した分布、選択済み意思決定の有効候補数 |
+| `ppo/value_mse`, `diagnostics/explained_variance`, `critic/*`, `advantage/*`, `reward/*` | 学習時の MSE、収集時の価値推定と GAE ターゲット、Advantage、学習対象ステップの報酬 |
+| `opponent/<role>/*` | 設定・解決・実収集の割合、各学習席の勝敗、選択済み判断の割合、相手別の学習診断 |
+| `progress/*`, `timing/*`, `resources/*`, `evaluation/<kind>/evaluation_seconds` | 試合・行動・ニューラル推論・学習サンプルの各カウンタ、時間、PyTorch の CUDA allocator ピーク |
+
+`policy/final_approx_kl` と `policy/final_clip_fraction` は最終 Adam step 後に当該ロールアウトを
+評価した値です。更新 1 と 10 の倍数に点が付きます。候補が一つの判断では正規化 Entropy を
+省きます。欠測や定義不能の統計は表示されません。分位点を間引いた大きな更新には対応する
+`*_stride` が付きます。CUDA ピークはその学習プロセスの allocator による観測値です。
+`timing/cumulative_active_seconds` は収集と PPO 更新・保存の時間の合計です。
+[診断の算出方法](design/hpo-learning-diagnostics-expanded.md)
+
 Rust Player のホストが例外を捕捉したときは、起動端末の標準エラーに一次例外の診断を出します。
 例外の型、発生箇所、関連する実行・バッチの番号を照合できます。ホストの後処理に失敗した場合は別行に出ます。
 HPO の一次例外の診断は、`hpo watch --once --json` が読む `telemetry/progress.json` の

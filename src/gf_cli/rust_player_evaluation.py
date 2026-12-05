@@ -845,7 +845,7 @@ async def evaluate_rust_seed(store: CampaignStore, loaded: LoadedHPOConfig, camp
         verify_saved_evaluation,
     )
     from gf_common.domain import clone
-    from gf_common.hpo_progress import observe
+    from gf_common.hpo_progress import finite_number, observe
     from gf_common.rust_player import deadline_seconds
     from gf_training.rust_player_completion import ColdFinalizedRustParent, _capture_failure_graph
     from gf_training.structured_rollout import _owned_bytes
@@ -936,6 +936,9 @@ async def evaluate_rust_seed(store: CampaignStore, loaded: LoadedHPOConfig, camp
         check_evaluation_receipt_runtime(receipt, manifest)
         scope.job.require_confirmed_termination(termination)
         scope.job.close()
+        started = intent.get('started_monotonic')
+        if started is not None and finite_number(started) and (elapsed := time.monotonic() - started) >= 0.:
+            receipt['elapsed_seconds'] = elapsed
         store.put(folder + '/evaluation.json', receipt)
         return receipt
     except BaseException as error:

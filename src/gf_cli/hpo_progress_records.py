@@ -9,8 +9,10 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from gf_common.domain import ContractError, Json, digest, integer
+from gf_common.hpo import checked_learning_diagnostics
 from gf_common.hpo_progress import finite_number
 from gf_common.hpo_storage import safe_storage_path
 from gf_common.rust_player import validate_context
@@ -174,16 +176,34 @@ def _scalars(number: int, generation: Json, update: Json, budget: int) -> Scalar
                        if finite_number(diagnostics.get(name))})
     values.update({f'timing/{name}': update[name] for name in _DURATIONS
                    if finite_number(update.get(name)) and update[name] >= 0})
+    if 'learning_diagnostics' in metrics:
+        expanded = checked_learning_diagnostics(metrics['learning_diagnostics'], epochs=metrics.get('epochs'))
+        for tag, value in expanded['update'].items():
+            values.setdefault(tag, value)
+        for index, row in enumerate(expanded['epochs'], 1):
+            values.update({f'epoch/{index:02}/{name}': value for name, value in row.items()})
+        for role, row in expanded['opponents'].items():
+            segment = quote(role, safe='')
+            values.update({f'opponent/{segment}/{name}': value for name, value in row.items()})
+        values['progress/cumulative_decisions'] = used
+        if 'used_decisions' in update:
+            values['progress/used_decisions_this_update'] = integer(update['used_decisions'], 0, used)
+        if 'optimizer_steps' in generation:
+            values['progress/cumulative_optimizer_steps'] = integer(generation['optimizer_steps'])
     return ScalarUpdate(number, values)
 
 
 class CommittedScalarHistory:
     """An append-only verified suffix for a previously identified parent."""
 
-    def __init__(self, root: Path, *, evaluation_steps: tuple[int, ...] = ()) -> None:
+    def __init__(self, root: Path, *, evaluation_steps: tuple[int, ...] = (),
+                 evaluation_interval: int | None = None) -> None:
         self.root = root.absolute()
         self._head: tuple[str, str, int, str] | None = None
+        self._cumulative_games: int | None = 0
+        self._cumulative_active: float | None = 0.
         self._evaluation_steps = frozenset(evaluation_steps)
+        self._evaluation_interval = evaluation_interval
         self.evaluation_anchors: dict[int, tuple[str, str, int]] = {}
 
     def read(self, state: Json, scan: SealedScan, *, finished: bool = False) -> list[ScalarUpdate] | None:
@@ -208,11 +228,12 @@ class CommittedScalarHistory:
         if prior is not None and (head[:2] != prior[:2] or number <= prior[2]):
             return None
 
-        rows: list[ScalarUpdate] = []
+        entries: list[tuple[ScalarUpdate, int | None, bool]] = []
         anchors: dict[int, tuple[str, str, int]] = {}
 
         def remember(step: int, original_sha: str, generation: Json) -> None:
-            if step in self._evaluation_steps or finished and step == number:
+            periodic = self._evaluation_interval is not None and step % self._evaluation_interval == 0
+            if step in self._evaluation_steps or periodic or finished and step == number:
                 anchors[step] = (original_sha, checksum(generation['inference_sha256']),
                                  integer(generation['used_decisions'], 0, budget))
 
@@ -226,7 +247,8 @@ class CommittedScalarHistory:
             update = _read_update(self.root, state, step, generation, record_scan)
             if update.get('parent_sha256') != sha:
                 return None
-            rows.append(_scalars(step, generation, update, budget))
+            entries.append((_scalars(step, generation, update, budget), update.get('actual_games'),
+                            'learning_diagnostics' in update['metrics']))
             del update
         if prior is None:
             initial = _read_generation(self.root, state, 0, sha, _record_scan())
@@ -235,9 +257,21 @@ class CommittedScalarHistory:
             remember(0, sha, initial)
         elif sha != prior[3]:
             return None
+        rows = []
+        games, active = self._cumulative_games, self._cumulative_active
+        for row, game_delta, expanded in reversed(entries):
+            games = None if games is None or game_delta is None else games + integer(game_delta)
+            collect, update_time = (row.values.get(f'timing/{name}') for name in _DURATIONS)
+            active = None if active is None or collect is None or update_time is None else active + collect + update_time
+            if expanded:
+                if games is not None:
+                    row.values['progress/cumulative_games'] = games
+                if active is not None:
+                    row.values['timing/cumulative_active_seconds'] = active
+            rows.append(row)
+        self._cumulative_games, self._cumulative_active = games, active
         self.evaluation_anchors.update(anchors)
         self._head = head
-        rows.reverse()
         return rows
 
 

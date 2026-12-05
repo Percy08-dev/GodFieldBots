@@ -38,6 +38,11 @@ from gf_models.structured_config import (
 )
 from gf_training.hpo_config import HPOTrainingConfig, hpo_training_config
 from gf_training.hpo_owned_capture import OwnedHpoBatch
+from gf_training.hpo_source_diagnostics import (
+    collection_diagnostics,
+    learner_terminal_reward,
+    rollout_diagnostics,
+)
 from gf_training.ppo import gae, normalize_advantages
 from gf_training.structured_rollout import (
     _array,
@@ -127,7 +132,22 @@ class OwnedNumericBatch:
         self._frames: tuple[Any,...] = ()
         self._tables: tuple[Any,...] = ()
         self._selections: tuple[Any,...] = ()
+        self._diagnostic_opponents: tuple[str, ...] = ()
+        self._diagnostic_sidecar: Json | None = None
+        self._terminal_rewards = tuple(learner_terminal_reward(row['outcome'], row['actor'])
+                                       for row in metadata['episodes'])
         self._prepare_views(metadata)
+
+    @property
+    def _diagnostic_source_metrics(self) -> Json:
+        # A received Wire8 batch has its original predictions and exact targets.
+        if self._diagnostic_sidecar is None:
+            def columns(index: int) -> tuple[Any, Any, Any, int, Any]:
+                return ([row[2] for row in self._selections[index]], self.banks.array(f'e.{index}.advantage'),
+                        self.banks.array(f'e.{index}.target'), self._terminal_rewards[index], None)
+
+            self._diagnostic_sidecar = rollout_diagnostics(self.locations, columns, self.training.gae_lambda)
+        return self._diagnostic_sidecar
 
     @property
     def metadata(self) -> Json:
@@ -286,13 +306,15 @@ def encode_rust_batch(source: Any, *, selected_locations: tuple[tuple[int, int],
         generation=registry.state['updates'], model=registry.local.learner.model,
         training=registry.local.learner.training, actions=registry.config.actions,
         rules=registry.local.learner._context.rules, selected_locations=selected_locations,
-        selection=selection, budget=registry.budget, numeric_budget_bytes=numeric_budget_bytes, started=started)
+        selection=selection, budget=registry.budget, numeric_budget_bytes=numeric_budget_bytes, started=started,
+        collection_manifest=source._manifest)
 
 
 def _encode_record_data(records: tuple[Any, ...], *, snapshot_owner: Any, generation: int,
                         model: Any, training: HPOTrainingConfig, actions: Any, rules: Any,
                         selected_locations: tuple[tuple[int, int], ...], selection: Json,
-                        budget: ArtifactAdmission, numeric_budget_bytes: int, started: float) -> OwnedNumericBatch:
+                        budget: ArtifactAdmission, numeric_budget_bytes: int, started: float,
+                        collection_manifest: Json | None = None) -> OwnedNumericBatch:
     """Unchanged token/GAE/array mathematics over validated records DATA only."""
     token_seconds = 0.0
     validate_model_v4(model, layout=LAYOUT)
@@ -328,15 +350,33 @@ def _encode_record_data(records: tuple[Any, ...], *, snapshot_owner: Any, genera
                 tables.append(tokenize_table(table, frame, model.max_positions,
                     aggregate_window=model.event.aggregate_window, aggregate_recipe=aggregate_recipe(model), layout=LAYOUT))
                 token_seconds += time.perf_counter()-token_started
-            reward = 0 if record.outcome == 'draw' else 1 if record.outcome['win']['winner'] == record.bank.actor else -1
+            reward = learner_terminal_reward(record.outcome, record.bank.actor)
             advantage, target = gae([selection.value for selection in record.selections], reward, lam=training.gae_lambda) if frames else (np.empty(0), np.empty(0))
             episodes.append(SimpleNamespace(records=record, frames=tuple(frames), tables=tuple(tables),
                 advantage=advantage, target=target.astype(np.float32)))
         normalized = normalize_advantages([episodes[e].advantage[p] for e,p in selected_locations])
+        raw_advantages = [episode.advantage for episode in episodes]
         for encoded_episode in episodes:
             encoded_episode.advantage = np.zeros(len(encoded_episode.frames), np.float32)
         for (episode_index, position), value in zip(selected_locations, normalized, strict=True):
             episodes[episode_index].advantage[position] = value
+        def columns(index: int) -> tuple[Any, Any, Any, int, Any]:
+            episode = episodes[index]
+            record = episode.records
+            return ([selection.value for selection in record.selections], episode.advantage, episode.target,
+                    learner_terminal_reward(record.outcome, record.bank.actor), raw_advantages[index])
+
+        opponents: tuple[str, ...] = ()
+        observed: Json = {'update': {}, 'opponents': {}}
+        if collection_manifest is not None:
+            opponents, observed = collection_diagnostics(collection_manifest,
+                [(record.bank.episode, record.bank.actor, len(record.frames)) for record in records],
+                selected_locations, generation)
+        statistics = rollout_diagnostics(selected_locations, columns, training.gae_lambda, opponents)
+        observed['update'].update(statistics['update'])
+        for role, metrics in statistics['opponents'].items():
+            observed['opponents'][role].update(metrics)
+        raw_advantages.clear()
         component = SimpleNamespace(_context=context, episodes=episodes, resident_bytes=0)
         def admit(size: int) -> None:
             if temporary + size > numeric_budget_bytes:
@@ -369,6 +409,8 @@ def _encode_record_data(records: tuple[Any, ...], *, snapshot_owner: Any, genera
                 max_bytes=numeric_budget_bytes-temporary-planned_bytes-metadata_charge)
             output = OwnedNumericBatch(_TOKEN, banks, metadata, model=model, training=training,
                 context=context, budget=budget, generation=generation, metadata_reservation=metadata_reservation)
+            output._diagnostic_opponents = opponents
+            output._diagnostic_sidecar = observed
             output.resident_bytes += metadata_charge
             output._numeric_limit = numeric_budget_bytes
             output._snapshot_owner = snapshot_owner

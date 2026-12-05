@@ -447,6 +447,7 @@ def test_native_eligible_publication_follows_physical_copy_and_positive_job_clos
     if v2:
         loaded.effective['training_opponents'] = {'version': '2'}
     training, source = seed_data(), metadata_data()
+    evaluation_started = native.time.monotonic() - 12.
     proposal = SimpleNamespace(number=0, sha256=training['proposal_sha256'])
     campaign = {'campaign_id': 'campaign', 'conditions_sha256': 'd' * 64}
     events, records = [], {}
@@ -472,7 +473,8 @@ def test_native_eligible_publication_follows_physical_copy_and_positive_job_clos
         if name.endswith('/training-gpu-termination.json'): return {}, 'd' * 64
         if name.endswith('/evaluation.intent.json'):
             return {'config_sha256': '2' * 64, 'training_receipt_sha256': '1' * 64,
-                'evaluation_id': 'evaluation', 'directory': str(tmp_path / 'eval')}, '3' * 64
+                'evaluation_id': 'evaluation', 'directory': str(tmp_path / 'eval'),
+                'started_monotonic': evaluation_started}, '3' * 64
         raise AssertionError(name)
     def put(name, value):
         events.append('physical' if name.endswith('/evaluation-gpu-termination.json') else
@@ -529,6 +531,7 @@ def test_native_eligible_publication_follows_physical_copy_and_positive_job_clos
         receipt = asyncio.run(native.evaluate_rust_seed(store, loaded, campaign, proposal, training, control=object(),
             output=tmp_path / 'eval', soft_finish=100., hard_finish=1000.))
         assert receipt['schema_version'] == 1 and receipt['pin_release_sha256'] == '6' * 64
+        assert 12. <= receipt['elapsed_seconds'] <= native.time.monotonic() - evaluation_started
         assert events.index('physical') < events.index('job-close') < events.index('eligible')
 
 

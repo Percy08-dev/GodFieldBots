@@ -2,15 +2,45 @@
 from __future__ import annotations
 
 import math
+import re
+from typing import Any
 
 from gf_common.domain import ContractError, Json, canonical, closed, digest, integer
+from gf_common.hpo_progress import finite_number
 
 SELECTION_VERSION = 'hpo-endpoint-selection-v1'
 NATIVE_CAPABILITY = 'model4;collection6;proof3;numeric5;selection1;provider1'
 UPDATE_DIAGNOSTICS_CAPABILITY = 'ppo-update-diagnostics-v1'
+LEARNING_DIAGNOSTICS_CAPABILITY = 'ppo-learning-diagnostics-v1'
 CONTEXT_KEYS = {'selection_version', 'decision_budget', 'used_before', 'remaining', 'learning_seed', 'batch'}
 SELECTION_KEYS = {'context', 'derived_seed', 'episode_counts', 'collected_decisions', 'used_decisions', 'indices', 'indices_sha256'}
 PROOF_KINDS = ('card-instance-hpo-original-source-proof', 'card-instance-hpo-packed-original-source-proof')
+_SCALAR_NAME = re.compile(r'[a-z][a-z0-9_]*')
+_SCALAR_TAG = re.compile(r'(gradient|policy|entropy|critic|advantage|reward|progress|timing|resources)/[a-z][a-z0-9_]*')
+
+
+def checked_learning_diagnostics(value: Any, *, epochs: int | None = None) -> Json:
+    """Validate the optional, versioned scalar projection at its data boundary."""
+    raw = closed(value, {'schema_version', 'update', 'epochs', 'opponents'})
+    integer(raw['schema_version'], 1, 1)
+    epoch_rows = raw['epochs']
+    if type(epoch_rows) is not list or epochs is not None and len(epoch_rows) != epochs:
+        raise ContractError('HPO diagnostic Epoch rows differ from the numerical update')
+    opponents = raw['opponents']
+    if type(opponents) is not dict or any(type(role) is not str or not role for role in opponents):
+        raise ContractError('HPO diagnostic opponents must be identified')
+
+    def check(row: Any, pattern: re.Pattern[str]) -> None:
+        if type(row) is not dict or any(type(key) is not str or not pattern.fullmatch(key)
+                or not finite_number(number) for key, number in row.items()):
+            raise ContractError('HPO learning diagnostics require named finite scalars')
+
+    check(raw['update'], _SCALAR_TAG)
+    for row in epoch_rows:
+        check(row, _SCALAR_NAME)
+    for row in opponents.values():
+        check(row, _SCALAR_NAME)
+    return raw
 
 
 def selection_context(*, decision_budget: int, used_before: int, learning_seed: int, batch: int) -> Json:
@@ -79,6 +109,8 @@ def validate_update_diagnostics(metrics: Json, *, required: bool = False) -> Non
     """Validate numerical observations without granting any Source authority."""
     if not isinstance(metrics, dict):
         raise ContractError('HPO update metrics must be an object')
+    if 'learning_diagnostics' in metrics:
+        checked_learning_diagnostics(metrics['learning_diagnostics'], epochs=metrics.get('epochs'))
     if 'diagnostics' not in metrics:
         if required:
             raise ContractError('HPO update diagnostics required')

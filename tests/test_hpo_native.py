@@ -120,6 +120,28 @@ def test_legacy_native_training_refuses_old_reader_before_native_admission(monke
         native_backend.hpo_reader_settings(settings, module, require_update_diagnostics=True)
 
 
+@pytest.mark.parametrize('reader', ['older-native', 'expanded-native', 'python'])
+def test_legacy_publication_preserves_the_installed_update_reader_contract(tmp_path, monkeypatch, reader):
+    from gf_training import hpo_ppo
+
+    operation = object.__new__(hpo_ppo._HpoOperations)
+    operation.native = None if reader == 'python' else SimpleNamespace(build_info=lambda: dict(
+        [('card_instance_hpo_learning_diagnostics', 'ppo-learning-diagnostics-v1')]
+        if reader == 'expanded-native' else [('card_instance_hpo_update_diagnostics', 'ppo-update-diagnostics-v1')]))
+    operation.ownership = operation.projection = None
+    operation.cap = lambda _: 1
+    operation.committed = lambda *_: None
+    monkeypatch.setattr(hpo_ppo, 'commit_hpo_generation', lambda _, __, *, update, **options: update)
+    old = {'schema_version': 1, 'clip_fraction': .3}
+    expanded = {'schema_version': 1, 'update': {'gradient/gradient_clipping_rate': .7},
+                'epochs': [], 'opponents': {}}
+    update = {'schema_version': 5, 'metrics': {'diagnostics': old, 'learning_diagnostics': expanded}}
+    persisted = operation.commit(tmp_path, {}, None, generation=1, update=update,
+        acknowledgement={'artifact': {'files': {}}}, controls={}, deadline=1.)
+    assert persisted['metrics']['diagnostics'] == old
+    assert persisted['metrics'].get('learning_diagnostics') == (None if reader == 'older-native' else expanded)
+
+
 def test_new_hpo_storage_refuses_old_native_reader_before_admission(monkeypatch):
     from gf_common.hpo import NATIVE_CAPABILITY
     from gf_training import native_backend
@@ -241,6 +263,31 @@ def test_actual_native_persisted_reader_validates_optional_update_diagnostics(ca
         rehash_chain(directory)
         with pytest.raises(ValueError):
             _ffi_open(candidate, directory)
+
+
+def test_expanded_native_reader_accepts_sparse_scalars_and_checks_epoch_cardinality(candidate, tmp_path):
+    from gf_models.arrays import atomic_json
+    from gf_models.sharded_arrays import read_json
+    from tests.hpo_lineage_support import rehash_chain
+    from tests.hpo_support import original_hpo_chain
+
+    assert dict(candidate.build_info())['card_instance_hpo_learning_diagnostics'] == 'ppo-learning-diagnostics-v1'
+    directory = tmp_path / 'parent'
+    original_hpo_chain(directory, updates=1)
+    path = directory / 'updates/000001.json'
+    update = read_json(path)
+    diagnostics = {'schema_version': 1, 'update': {'gradient/gradient_clipping_rate': .7},
+        'epochs': [{'approx_kl': .1} for _ in range(update['metrics']['epochs'])],
+        'opponents': {'self': {'used_decisions': 5}}}
+    update['metrics']['learning_diagnostics'] = diagnostics
+    atomic_json(path, update)
+    rehash_chain(directory)
+    _ffi_open(candidate, directory).close()
+    diagnostics['epochs'].pop()
+    atomic_json(path, update)
+    rehash_chain(directory)
+    with pytest.raises(ValueError):
+        _ffi_open(candidate, directory)
 
 
 def test_actual_candidate_oversize_authorization_refuses_before_parse_and_stays_failed(candidate,controlled_parent):

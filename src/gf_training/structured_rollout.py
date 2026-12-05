@@ -1128,7 +1128,8 @@ def _read_rollout(directory: Path, expected_digest: str, model: Any, *,
         locations = replay_selection(_hpo['selection'], tuple(len(record.frames) for record in records))
         rollout = HpoRollout(tuple(records), model, hpo_training_config(_hpo['training_recipe']),
             actions=_context.actions, rules=_context.rules, selected_locations=locations,
-            _reserved_bytes=manifest['data']['tensor_bytes'] + extra_owned_bytes)
+            _reserved_bytes=manifest['data']['tensor_bytes'] + extra_owned_bytes,
+            _generation=_hpo['selection']['context']['batch'])
     else:
         rollout = StructuredRollout(tuple(records), model, manifest["action_config_hash"],
                                     _reserved_bytes=manifest["data"]["tensor_bytes"] + extra_owned_bytes, action_contract=action_contract,

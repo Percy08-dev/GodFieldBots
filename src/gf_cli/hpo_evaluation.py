@@ -47,7 +47,7 @@ from gf_common.hpo_checkpoint_evaluation import (
     checkpoint_native_evaluation,
     scheduled_evaluation_opponent_bindings,
 )
-from gf_common.hpo_progress import observe
+from gf_common.hpo_progress import finite_number, observe
 from gf_common.schedule import serialize_schedule
 from gf_common.shared_inference import evaluation_runtime
 from gf_training.hpo_gpu_lease import GpuJob
@@ -392,7 +392,13 @@ class _HpoEvaluationCleanupObservation:
 def _receipt(value: Json, kind: str, fields: set[str]) -> Json:
     from gf_common.domain import closed, integer
     resident = kind == 'hpo-seed-evaluation' and value.get('schema_version') == 2
-    closed(value, {'schema_version', 'kind'} | fields | ({'execution_runtime_sha256'} if resident else set()))
+    objective = kind == 'hpo-seed-evaluation'
+    closed(value, {'schema_version', 'kind'} | fields | ({'execution_runtime_sha256'} if resident else set()),
+           {'elapsed_seconds'} if objective else set())
+    if objective and 'elapsed_seconds' in value:
+        seconds = value['elapsed_seconds']
+        if not finite_number(seconds) or seconds < 0:
+            raise ContractError('invalid final evaluation elapsed time')
     integer(value['schema_version'], 2 if resident else 1, 2 if resident else 1)
     if value['kind'] != kind:
         raise ContractError('unexpected closed HPO evaluation receipt')
@@ -1985,6 +1991,8 @@ async def evaluate_seed(store: object, loaded: LoadedHPOConfig, campaign: Json, 
                 directory=str(result.directory), acquired=reference, released=released, termination=termination)
         drain_started=True
         _drain_final_owners(job,() if final_data is None else (final_data,))
+        if _checkpoint is None:
+            receipt['elapsed_seconds'] = time.monotonic() - started
         store.put(folder + '/evaluation.json', receipt)
         return receipt
     except BaseException as error:
