@@ -300,6 +300,14 @@ selfは両席、それ以外は現在側だけを学習する。一つの試合�
 学習相手に割り当てた試合数と、評価用のseat-swapパネルは別々に記録する。
 既存のv1 mixed-refresh-16-v1と設定を省略した場合は各runの元の規則を使う。
 
+公開W8のNative HPO6 v2学習をCUDAで実行し、学習側のバッチ幅が32のときは、
+縮小Eagerが自動で有効になる。現在版・過去版とも、先行転送していないEagerグループの
+入力バンクだけを有効行数に合わせて縮める。v2を指定した設定では、縮小Eager専用の環境変数は不要。
+公開プリセット `configs/hpo/model5-w8-grouped-v7.toml` には `[training_opponents]` がないため、
+そのまま起動すると縮小Eagerは無効。縮小Eagerを使う場合は、学習相手v2を指定した設定を使う。
+[縮小Eagerの検証](verification/hpo-w8-optimization-adoption-followup.md#eagerの正式採用と本体での再検証) ·
+[CUDA Graphとの正式比較](verification/hpo-w8-current-only-graph.md)
+
 過去版がGPUに収まりきらない更新では、確定した対戦を必要な版ごとに段階実行する。
 過去版の不変重みはRAMに保持し、段階の切替時に、必要なら保存PTをRAMへ読んでから
 PyTorchで準備済みGPU枠へコピーする。元の試合順・配分で一つの正式Sourceを確定する。

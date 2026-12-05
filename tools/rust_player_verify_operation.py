@@ -9,6 +9,7 @@ import math
 import re
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -213,7 +214,7 @@ def _validate_inference_totals(value: Json) -> None:
 
     row = closed(value, {'recipe', 'batch_width', 'batched_groups', 'useful_rows', 'dummy_rows',
         'scalar_rows', 'useful_size_counts', 'cuda_peak_allocated_bytes', 'cuda_peak_reserved_bytes'},
-        {'graph_replays', 'checkpoints'})
+        {'graph_replays', 'checkpoints', 'physical_banks'})
     groups, useful, dummy = (integer(row[name], 0) for name in ('batched_groups', 'useful_rows', 'dummy_rows'))
     integer(row['scalar_rows'], 0)
     counts = _batch_map(row['useful_size_counts'])
@@ -235,18 +236,40 @@ def _validate_inference_totals(value: Json) -> None:
             raise ContractError('CUDA Graph replay totals require fixed width 32')
     elif 'graph_replays' in row:
         raise ContractError('CUDA Graph replay totals require the graph recipe')
+    physical_counts = None
+    require_compact_eager = False
+    bank_rows = (width or 0) * groups
+    if 'physical_banks' in row:
+        bank = closed(row['physical_banks'], {'strategy', 'width_counts'})
+        physical_counts = _batch_map(bank['width_counts'])
+        require_compact_eager = bank['strategy'] == 'compact' and row.get('graph_replays', 0) == 0
+        if (row['recipe'] != BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE
+                or bank['strategy'] not in ('stock', 'compact')
+                or any(size < 2 or size > width or count == 0
+                       or bank['strategy'] == 'stock' and size != width
+                       for size, count in physical_counts.items())
+                or sum(physical_counts.values()) != groups
+                or (groups or row['scalar_rows']) and 'checkpoints' not in row):
+            raise ContractError('invalid W8 pilot physical-bank histogram')
+        bank_rows = sum(size * count for size, count in physical_counts.items())
     if (sum(counts.values()) != groups or sum(size * count for size, count in counts.items()) != useful
-            or (width or 0) * groups != useful + dummy):
+            or bank_rows != useful + dummy):
         raise ContractError('native inference group totals do not match the useful-size histogram')
     if 'checkpoints' in row:
-        _validate_checkpoint_scoring(row['checkpoints'], width, groups, useful, row['scalar_rows'], row.get('graph_replays', 0))
+        _validate_checkpoint_scoring(row['checkpoints'], width, groups, useful, row['scalar_rows'],
+            row.get('graph_replays', 0), physical_counts=physical_counts, useful_counts=counts,
+            require_compact_eager=require_compact_eager)
 
 
 def _validate_checkpoint_scoring(value: Json, width: int | None, groups: int, rows: int,
-                                 scalar_rows: int, replays: int) -> None:
+                                 scalar_rows: int, replays: int, *,
+                                 physical_counts: dict[int, int] | None,
+                                 useful_counts: dict[int, int], require_compact_eager: bool) -> None:
     if type(value) is not dict or not value:
         raise ContractError('checkpoint scoring requires versions')
     total_groups = total_rows = total_scalars = total_replays = 0
+    widths: Counter[int] = Counter()
+    sizes_across_shapes: Counter[int] = Counter()
     for key, version in value.items():
         if type(key) is not str or re.fullmatch(r'[0-9a-f]{64}', key) is None:
             raise ContractError('invalid scored checkpoint identity')
@@ -254,7 +277,10 @@ def _validate_checkpoint_scoring(value: Json, width: int | None, groups: int, ro
         if type(shapes) is not dict or not shapes:
             raise ContractError('checkpoint scoring requires scored shapes')
         for shape, entry in shapes.items():
-            group = closed(entry, {'groups', 'rows', 'graph_replays', 'seconds', 'useful_size_counts'})
+            required = {'groups', 'rows', 'graph_replays', 'seconds', 'useful_size_counts'}
+            if physical_counts is not None and shape != 'scalar':
+                required.add('staging')
+            group = closed(entry, required)
             n = integer(group['groups'], 1)
             used = integer(group['rows'], n)
             graph = integer(group['graph_replays'], 0, n)
@@ -267,15 +293,39 @@ def _validate_checkpoint_scoring(value: Json, width: int | None, groups: int, ro
                     raise ContractError('scalar checkpoint scoring cannot replay graphs or group rows')
                 total_scalars += used
                 continue
-            if (width is None or type(shape) is not str
-                    or re.fullmatch(fr'{width}x[1-9][0-9]*x(?:0|[1-9][0-9]*)', shape) is None
-                    or max(sizes) > width):
+            match = re.fullmatch(r'([1-9][0-9]*)x[1-9][0-9]*x(?:0|[1-9][0-9]*)', shape) if type(shape) is str else None
+            if width is None or match is None:
                 raise ContractError('invalid checkpoint scoring shape')
+            physical_width = int(match[1])
+            if max(sizes) > physical_width or (
+                    physical_counts is None and physical_width != width):
+                raise ContractError('invalid checkpoint scoring shape')
+            if physical_counts is not None:
+                if (physical_width not in physical_counts or any(count == 0 for count in sizes.values())
+                        or physical_width != width and (
+                            graph or any(max(2, 1 << (size - 1).bit_length()) != physical_width
+                                         for size in sizes))):
+                    raise ContractError('checkpoint scoring shape differs from W8 pilot physical bank')
+                staging = closed(group['staging'], {'useful_size_counts', 'seconds'})
+                staged_sizes = _batch_map(staging['useful_size_counts'])
+                staged_seconds = _number(staging['seconds'])
+                if (staged_sizes and physical_width != width
+                        or any(not count or count > sizes.get(size, 0) for size, count in staged_sizes.items())
+                        or staged_seconds > group['seconds'] or not staged_sizes and staged_seconds):
+                    raise ContractError('invalid W8 pilot staged group population or time')
+                if require_compact_eager and physical_width == width and any(
+                        max(2, 1 << (size - 1).bit_length()) < width
+                        and count != staged_sizes.get(size, 0) for size, count in sizes.items()):
+                    raise ContractError('compact W8 Eager receipt contains an unstaged full-width group')
+                widths[physical_width] += n
+                sizes_across_shapes.update(sizes)
             total_groups += n
             total_rows += used
             total_replays += graph
     if (total_groups, total_rows, total_scalars, total_replays) != (groups, rows, scalar_rows, replays):
         raise ContractError('checkpoint scoring totals differ from collection totals')
+    if physical_counts is not None and (widths != physical_counts or sizes_across_shapes != useful_counts):
+        raise ContractError('checkpoint scoring histograms differ from W8 pilot physical banks or useful rows')
 
 
 def _batch_map(value: Any) -> dict[int, int]:

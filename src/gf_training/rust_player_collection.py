@@ -264,6 +264,8 @@ class RustPlayerCollector:
         partition = {"checkpoint_queues": True} if opponents.get("version") == "2" else {}
         if partition:
             registry.service.reuse_slots = True
+            if registry.hpo and self.mode is not None:
+                registry.service.compact_w8_eager_banks = True
         self.runtime = RustPlayerRuntime({key: self.declaration[key] for key in (
             "scheduler", "player_worker_threads", "game_concurrency", "max_batch_size", "formation_wait_ms")} |
             {"storage_bytes": self.settings.budget_bytes,

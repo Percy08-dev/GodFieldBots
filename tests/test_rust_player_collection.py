@@ -221,6 +221,77 @@ def test_actor_journal_selects_materialized_shared_model5_w8(tmp_path, resume):
     assert collector._uses_actor_owned_journal(native_rollout=True)
 
 
+@pytest.mark.parametrize("curriculum,window,width,device,active", [
+    ("2", 8, 32, "cuda:0", True),
+    ("1", 8, 32, "cuda:0", False),
+    (None, 8, 32, "cuda:0", False),
+    ("2", 4, 32, "cuda:0", False),
+    ("2", 8, 16, "cuda:0", False),
+    ("2", 8, 32, "cpu", False),
+])
+def test_materialized_training_collector_selects_only_cuda_w8_b32_compaction(
+        monkeypatch, curriculum, window, width, device, active):
+    from gf_cli.hpo_config import campaign_config, materialize_hpo_run
+    from gf_common.refresh_heuristic import RefreshOptions
+    from gf_common.rust_player import deadline_bits
+    from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as layout
+    from gf_models.rust_player import RustPlayerInference
+    from gf_models.rust_player_device import CudaCheckpointProfile, RustPlayerDeviceAccount
+    from gf_models.rust_player_sequence import SequenceState
+    from gf_training.hpo_config import effective_settings
+    from gf_training.rust_player_registry import RustRunRegistry
+    from tests.test_rust_player_config import RUN_ID
+    from tools.hpo_selfplay_smoke import W8, read_toml
+
+    raw = read_toml(W8)
+    raw["base_experiment"] = str((W8.parent / raw["base_experiment"]).resolve())
+    raw["runtime"]["max_batch_size"] = width
+    if curriculum == "2":
+        raw["training_opponents"] = {
+            "version": "2", "generation_interval_updates": 2, "weights": {"self": "1"}}
+    elif curriculum == "1":
+        raw["training"]["collection_games"] = 16
+        raw["training_opponents"] = {
+            "version": "1", "preset": "mixed-refresh-16-v1", "refresh": asdict(RefreshOptions())}
+    campaign = campaign_config(raw, origin=W8.parent)
+    selected = effective_settings(campaign.config.model, campaign.config.training, {}, layout=layout)
+    loaded = materialize_hpo_run(campaign, selected, learning_seed=17, run_id=RUN_ID)
+    declaration = loaded.config.hpo_spec["runtime"]
+    model = loaded.config.model.architecture(layout=layout)
+    model = replace(model, temporal=replace(model.temporal, window_size=window))
+    binding = replace(loaded.config.model.inference, device=device)
+    checkpoint = "a" * 64
+    profile = CudaCheckpointProfile(model, binding, layout=layout)
+    # Exercise admission/geometry with CUDA's declared account on CPU. No
+    # tensor allocation, stream creation, or measurement backend is invoked.
+    service = RustPlayerInference.__new__(RustPlayerInference)
+    service.device, service.runtime = device, "test-runtime"
+    service.inference_recipe = declaration["inference_recipe"]
+    service.device_account = None
+    if device != "cpu":
+        service.device_account = RustPlayerDeviceAccount(global_bytes=12 * 1024**3,
+            learner_device="cpu", serving_device=device, learner_profile=profile, admitted_profiles=(profile,))
+        service.device_account.observe_cache(checkpoint, profile, {})
+    service._vacant = {}
+    service._sequence, service._sequence_groups = SequenceState(), {}
+    service.registry = SimpleNamespace(networks={checkpoint: SimpleNamespace(config=model, binding=binding)})
+    registry = RustRunRegistry.__new__(RustRunRegistry)
+    registry.config, registry.hpo, registry.service = loaded.config, True, service
+    registry.state = {"effective_config": loaded.effective,
+        "identity": {"player_runtime": {"runtime": declaration}}}
+    registry.admission = SimpleNamespace(observation={"deadlines": {"term_bits": deadline_bits(1.)}})
+    monkeypatch.setattr(registry, "require", lambda: None)
+    monkeypatch.setattr(collection, "RustPlayerRuntime", lambda *a, **kw: SimpleNamespace(diagnostics=None))
+    monkeypatch.setenv("GF_BOTS_W8_EAGER_BANKS", "stock")
+
+    collection.RustPlayerCollector(registry)
+    assert service.compact_w8_eager_banks == (curriculum == "2")
+    assert not service._compact_eager_active
+    service.bind_collection((checkpoint,), game_concurrency=declaration["game_concurrency"],
+        max_batch_size=declaration["max_batch_size"], scheduled_sequence_seats=64)
+    assert service._compact_eager_active is active
+
+
 def test_resident_waves_preserve_full_fit_order_and_group_one_historical_version():
     original = ((None, 2), ("old-b", 4), ("old-a", 4), ("old-b", 4), ("latest", 4))
     assert collection.resident_waves(original, current="latest", fits=lambda versions, seats: versions <= 3) == (

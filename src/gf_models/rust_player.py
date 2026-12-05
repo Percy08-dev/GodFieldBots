@@ -166,6 +166,8 @@ class RustPlayerInference:
     """
 
     reuse_slots = False
+    compact_w8_eager_banks = False
+    _compact_eager_active = False
 
     def __init__(
         self,
@@ -201,6 +203,8 @@ class RustPlayerInference:
         self._slot_graphs: dict[Any, tuple[CollectionCudaGraph, int]] = {}
         self._slot_captures = self._slot_rebindings = 0
         self._batch_counts: dict[int, int] | None = None
+        self._physical_bank_width_counts: dict[int, int] | None = None
+        self._compact_eager_layouts: dict[tuple[int, int, int, int], BatchInputs] = {}
         self._checkpoint_scoring: dict[str, Any] = {}
         self._scalar_rows = 0
         self._graph_replays = 0
@@ -616,6 +620,7 @@ class RustPlayerInference:
                     pending_bytes=pending + (extra_pending if overlap else 0), transfer_bytes=transfer_bytes)
             self._sequence_groups = plans
             self._sequence_inference_mode = w8
+            self._compact_eager_active = self.compact_w8_eager_banks and w8 and rows == 32
             if bank_sizes is not None:
                 import torch
 
@@ -800,6 +805,9 @@ class RustPlayerInference:
             self.device_account.clear_collection_graph()
             self._collection_graph = None
         self._collection.clear()
+        if self._compact_eager_active:
+            self._compact_eager_layouts.clear()
+            self._compact_eager_active = False
         self._sequence_inference_mode = False
 
     def begin_collection_metrics(self) -> None:
@@ -815,6 +823,7 @@ class RustPlayerInference:
             self._scalar_rows = 0
             self._graph_replays = 0
             self._batch_counts = {}
+            self._physical_bank_width_counts = {} if self._compact_eager_active else None
             self._checkpoint_scoring = {}
 
     def end_collection_metrics(self) -> dict[str, Any] | None:
@@ -825,6 +834,9 @@ class RustPlayerInference:
             groups = sum(counts.values())
             useful = sum(size * count for size, count in counts.items())
             width = self._measurement_batch_width
+            physical, self._physical_bank_width_counts = self._physical_bank_width_counts, None
+            bank_rows = ((width or 0) * groups if physical is None
+                         else sum(size * count for size, count in physical.items()))
             allocated = reserved = None
             if self.device != "cpu":
                 import torch
@@ -832,19 +844,22 @@ class RustPlayerInference:
                 allocated = torch.cuda.max_memory_allocated(self.device)
                 reserved = torch.cuda.max_memory_reserved(self.device)
             recipe = self.inference_recipe if width is not None else "scalar-torch-v1"
-            totals = {"recipe": recipe,
+            totals: dict[str, Any] = {"recipe": recipe,
                     "batch_width": width, "batched_groups": groups, "useful_rows": useful,
-                    "dummy_rows": (width or 0) * groups - useful, "scalar_rows": self._scalar_rows,
+                    "dummy_rows": bank_rows - useful, "scalar_rows": self._scalar_rows,
                     "useful_size_counts": {str(size): count for size, count in counts.items()},
                     "cuda_peak_allocated_bytes": allocated, "cuda_peak_reserved_bytes": reserved}
             if recipe in (RUST_BATCHED_TORCH_GRAPH_RECIPE, BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE):
                 totals["graph_replays"] = self._graph_replays
             if self._checkpoint_scoring:
                 totals["checkpoints"] = self._checkpoint_scoring
+            if physical is not None:
+                totals["physical_banks"] = {"strategy": "compact",
+                    "width_counts": {str(size): count for size, count in physical.items()}}
             return totals
 
     def _record_checkpoint_scoring(self, checkpoint: str, shape: str, rows: int,
-                                   started: float, *, graph: bool = False) -> None:
+                                   started: float, *, graph: bool = False, staged: bool = False) -> None:
         version = self._checkpoint_scoring.setdefault(checkpoint, {"shapes": {}})
         group = version["shapes"].setdefault(shape,
             {"groups": 0, "rows": 0, "graph_replays": 0, "seconds": 0., "useful_size_counts": {}})
@@ -852,8 +867,15 @@ class RustPlayerInference:
         group["groups"] += 1
         group["rows"] += rows
         group["graph_replays"] += graph
-        group["seconds"] += time.perf_counter() - started
+        elapsed = time.perf_counter() - started
+        group["seconds"] += elapsed
         group["useful_size_counts"][key] = group["useful_size_counts"].get(key, 0) + 1
+        if self._physical_bank_width_counts is not None and shape != "scalar":
+            staging = group.setdefault("staging", {"useful_size_counts": {}, "seconds": 0.})
+            if staged:
+                counts = staging["useful_size_counts"]
+                counts[key] = counts.get(key, 0) + 1
+                staging["seconds"] += elapsed
 
     def process_cuda_peaks(self) -> tuple[int, int]:
         """Preserve the cumulative series across opt-in collection peak resets."""
@@ -951,7 +973,7 @@ class RustPlayerInference:
                 scoring_rows = [rows[i] for i in indices]
                 if staged is None:
                     scored = self._evaluate_group(scoring_rows, checkpoint, estimate,
-                        steps=group_steps or None, temporal_bytes=temporal)
+                        steps=group_steps or None, temporal_bytes=temporal, shape=shape)
                 else:
                     if staged.group != (checkpoint, shape) or staged.estimate is not estimate:
                         raise ContractError("prepared Native inputs differ from the first scoring group")
@@ -1072,25 +1094,45 @@ class RustPlayerInference:
             raise
         return answer
 
+    def _compact_eager_layout(self, shape: BatchShape, rows: int, positions: int,
+                              original: BatchInputs) -> BatchInputs:
+        width = max(2, 1 << (rows - 1).bit_length())
+        if width >= shape.rows:
+            return original
+        key = positions, width, shape.candidates, shape.events
+        layout = self._compact_eager_layouts.get(key)
+        if layout is None:
+            from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT
+
+            layout = BatchInputs.compile(BatchShape(width, shape.candidates, shape.events), positions=positions,
+                layout=CORRECTED_CARD_INSTANCE_LAYOUT)
+            self._compact_eager_layouts[key] = layout
+        return layout
+
     def _evaluate_group(self, rows: list[dict[str, Any]], checkpoint: str,
                         estimate: BatchEstimate, *, steps: list[PendingStep] | None = None,
-                        temporal_bytes: int = 0, staged: StagedInputs | None = None) -> list[dict[str, Any]]:
+                        temporal_bytes: int = 0, staged: StagedInputs | None = None,
+                        shape: BatchShape | None = None) -> list[dict[str, Any]]:
         import torch
 
         from gf_models.rust_player_batch import pack_native_rows
 
         measured = time.perf_counter() if self._batch_counts is not None else None
         network = self.registry.networks[checkpoint]
-
-        packed = None
-        if staged is None:
-            at = time.perf_counter()
-            packed = pack_native_rows(rows, estimate.inputs, pooling=uses_padded_event_lengths(network.config))
-            self.timings["cpu_share"] += time.perf_counter() - at
         resident = self._slot_graphs.get(network) if self.reuse_slots else None
         graph = resident[0] if resident is not None else self._collection_graph
         if graph is not None and (graph.checkpoint != checkpoint or graph.estimate is not estimate):
             graph = None
+
+        packed = None
+        input_layout = staged.estimate.inputs if staged is not None else estimate.inputs
+        if staged is None:
+            at = time.perf_counter()
+            if self._compact_eager_active and graph is None and shape is not None:
+                input_layout = self._compact_eager_layout(shape, len(rows), network.config.max_positions,
+                    input_layout)
+            packed = pack_native_rows(rows, input_layout, pooling=uses_padded_event_lengths(network.config))
+            self.timings["cpu_share"] += time.perf_counter() - at
         account = self.device_account if self.device != "cpu" else None
         hold = (account.begin_batch(estimate.peak_bytes + temporal_bytes if graph is None
                                     else graph.replay_peak_bytes, owner=self,
@@ -1170,13 +1212,14 @@ class RustPlayerInference:
             if graph is not None:
                 self._graph_replays += 1
             assert measured is not None
-            packed_fields = estimate.inputs.fields
-            shapes = {field.name: field.shape for field in packed_fields
+            shapes = {field.name: field.shape for field in input_layout.fields
                       if field.name in ("kinds", "interval_numerics")}
             width, candidates = shapes["kinds"]
             events = shapes["interval_numerics"][1]
+            if (physical := self._physical_bank_width_counts) is not None:
+                physical[width] = physical.get(width, 0) + 1
             self._record_checkpoint_scoring(checkpoint, f"{width}x{candidates}x{events}", len(rows), measured,
-                                            graph=graph is not None)
+                                            graph=graph is not None, staged=staged is not None)
         return answers
 
     def serve_next(self, dispatcher: Any, *, deadline: float) -> int:

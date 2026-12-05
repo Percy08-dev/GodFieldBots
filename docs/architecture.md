@@ -2011,6 +2011,14 @@ for both provisional histories, a ready next batch from disjoint games can score
 while a CPU worker returns the previous answer. The scorer still applies Native
 acceptance, releases routes, and acknowledges retirements in order.
 
+Native HPO6 v2 W8 training at CUDA batch width 32 packs unstaged Eager groups
+into the smallest power-of-two input bank that holds all their useful rows,
+with a minimum of two. Staged groups retain their original input banks and
+copy events. The existing forward already slices to the useful rows, and the
+original batch admission, reservations and acceptance orders continue to apply.
+Optional collection diagnostics account for the actual packed widths.
+[Verification](verification/hpo-w8-optimization-adoption-followup.md)
+
 Sequence HPO6 uses `canonical-python` Numeric6 from the sealed Journal6 and
 the existing sequence PPO learner. The run saves at update boundaries and
 new collection games start with empty sequence caches. The effective

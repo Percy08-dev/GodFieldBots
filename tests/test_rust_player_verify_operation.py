@@ -1280,6 +1280,81 @@ def test_graph_collection_inference_metrics_validate_real_replay_population(reci
             metric_data(row | {'native_inference': totals | damage}, **options)
 
 
+def test_w8_physical_bank_and_useful_populations_reconcile():
+    from copy import deepcopy
+
+    from tools.rust_player_verify_operation import metric_data
+
+    row = metric()
+    row['owner']['role'] = 'native-inference'
+    original = {'groups': 1, 'rows': 3, 'graph_replays': 0, 'seconds': 0.1,
+        'useful_size_counts': {'3': 1}, 'staging': {'useful_size_counts': {'3': 1}, 'seconds': 0.1}}
+    narrow = {'groups': 1, 'rows': 1, 'graph_replays': 0, 'seconds': 0.1,
+        'useful_size_counts': {'1': 1}, 'staging': {'useful_size_counts': {}, 'seconds': 0.}}
+    a, b = 'a' * 64, 'b' * 64
+    totals = {'recipe': 'batched-torch-parallel-window-v1', 'batch_width': 32, 'batched_groups': 2,
+        'useful_rows': 4, 'dummy_rows': 30, 'scalar_rows': 0, 'graph_replays': 0,
+        'useful_size_counts': {'1': 1, '3': 1},
+        'cuda_peak_allocated_bytes': 100, 'cuda_peak_reserved_bytes': 120,
+        'physical_banks': {'strategy': 'compact', 'width_counts': {'32': 1, '2': 1}},
+        'checkpoints': {a: {'shapes': {'32x64x16': original}}, b: {'shapes': {'2x64x0': narrow}}}}
+    options = {'observation_id': 'obs', 'boot_id': 'boot', 'run_id': 'run', 'interval': (0, 300)}
+
+    def read(inference):
+        return metric_data(row | {'native_inference': inference}, **options)['native_inference']
+
+    assert read(totals) == totals
+    stock = deepcopy(totals)
+    stock['physical_banks'] = {'strategy': 'stock', 'width_counts': {'32': 2}}
+    stock['checkpoints'][b]['shapes'] = {'32x64x0': narrow}
+    stock['dummy_rows'] = 60
+    assert read(stock) == stock
+    uncompacted = deepcopy(stock)
+    uncompacted['physical_banks']['strategy'] = 'compact'
+    with pytest.raises(ContractError, match='unstaged full-width'):
+        read(uncompacted)
+    full_group = uncompacted['checkpoints'][b]['shapes']['32x64x0']
+    full_group['graph_replays'] = uncompacted['graph_replays'] = 1
+    assert read(uncompacted) == uncompacted
+    full_group['graph_replays'] = uncompacted['graph_replays'] = 0
+    full_group.update(rows=17, useful_size_counts={'17': 1})
+    uncompacted.update(useful_rows=20, dummy_rows=44, useful_size_counts={'3': 1, '17': 1})
+    assert read(uncompacted) == uncompacted
+    historical = {key: value for key, value in deepcopy(stock).items() if key != 'physical_banks'}
+    for checkpoint in historical['checkpoints'].values():
+        for group in checkpoint['shapes'].values():
+            del group['staging']
+    assert read(historical)['dummy_rows'] == 60
+    for damage in (
+        {'dummy_rows': 60},
+        {'useful_size_counts': {'2': 2}},
+        {'physical_banks': {'strategy': 'stock', 'width_counts': {'32': 1, '2': 1}}},
+        {'physical_banks': {'strategy': 'compact', 'width_counts': {'32': 1, '4': 1}}, 'dummy_rows': 32},
+        {'checkpoints': {a: {'shapes': {'32x64x16': original, '32x64x0': narrow}}}},
+        {'checkpoints': {a: {'shapes': {'32x64x16': original}}, b: {'shapes': {'4x64x0': narrow}}},
+            'physical_banks': {'strategy': 'compact', 'width_counts': {'32': 1, '4': 1}}, 'dummy_rows': 32},
+        {'checkpoints': {a: {'shapes': {'32x64x16': original}},
+            b: {'shapes': {'2x64x0': narrow | {'graph_replays': 1}}}}, 'graph_replays': 1},
+        {'checkpoints': {a: {'shapes': {'32x64x16': original}},
+            b: {'shapes': {'2x64x0': narrow | {'staging': {
+                'useful_size_counts': {'1': 1}, 'seconds': 0.01}}}}}},
+    ):
+        with pytest.raises(ContractError):
+            read(totals | damage)
+    for stage in ({'useful_size_counts': {'3': 2}, 'seconds': 0.},
+                  {'useful_size_counts': {'2': 1}, 'seconds': 0.},
+                  {'useful_size_counts': {}, 'seconds': 0.01},
+                  {'useful_size_counts': {'3': 1}, 'seconds': 0.2}):
+        mismatch = deepcopy(totals)
+        mismatch['checkpoints'][a]['shapes']['32x64x16']['staging'] = stage
+        with pytest.raises(ContractError, match='staged group'):
+            read(mismatch)
+    with pytest.raises(ContractError):
+        read(historical | {'checkpoints': {a: {'shapes': {'32x64x16': {
+            key: value for key, value in original.items() if key != 'staging'}}}, b: {'shapes': {
+            '2x64x0': {key: value for key, value in narrow.items() if key != 'staging'}}}}})
+
+
 def test_cli_passes_hash_mode_to_the_audit(monkeypatch, capsys, tmp_path: Path) -> None:
     import os
 

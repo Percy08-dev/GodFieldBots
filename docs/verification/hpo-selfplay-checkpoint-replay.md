@@ -2,6 +2,9 @@
 
 [自己対戦・固定世代の試験計画](../superpowers/plans/2026-12-05-hpo-selfplay-generations.md) · [先行配置の既存検証](model5-cuda-input-lookahead.md)
 
+版別キューの追加負荷、正式収集のGPU待機、端数グループの改善余地は、追加の診断で照合した。
+[複数モデル推論の原因調査](hpo-w8-multimodel-throughput.md)
+
 2026-12-05 JST に RTX 5070 Ti、PyTorch 2.14.1+cu132、Python 3.14.10、Torch CPU 1 スレッドで測定した。公開 W8 の FP32 IEEE Eager 経路、Native 幅32、形成待ち1 msを用いた。入力は公開 HPO6 の旧版で確定した256自然終了試合の2,681判断。学習予算で選んだ1024判断だけでなく、各学習席の完全な系列を再生した。元の候補順、本人の可視数値入力、ゲーム内の順序、チェックポイント、抽選シードを使用した。試合と抽選シードは元の Originals マニフェストと結合した。画面操作、Actor の検索と数値化、HTTP と試合進行、PPO、保存公開は計時区間の外にある。
 
 | 入力・実行物 | 識別 |

@@ -537,6 +537,120 @@ def test_cpu_opt_in_still_uses_original_scalar_recipe(recipe):
         d.close()
 
 
+@pytest.mark.parametrize("diagnostics", [False, True])
+def test_w8_compaction_keeps_order_rng_and_history_across_packed_and_staged_banks(monkeypatch, diagnostics):
+    import torch
+
+    from gf_common.rust_player import BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE
+    from gf_models._rust_player_prefetch import StagedInputs, _BankSet
+    from gf_models.rust_player import RustPlayerInference
+    from gf_models.rust_player_batch import BatchInputs, BatchShape, pack_native_rows
+    from gf_models.shared_numeric import numeric_row, tensor_row
+    from gf_models.structured_config import InferenceBindingV2
+    from gf_models.structured_network import make_network
+    from tests.test_model5_parallel_base import _model as model5
+    from tests.test_model5_parallel_base import _raw_inputs
+
+    base = model5()
+    model = replace(base, temporal=replace(base.temporal, window_size=8))
+    net = make_network(model, 17, InferenceBindingV2(max_candidates=128), layout=LAYOUT)
+    checkpoint = "a" * 64
+    services = []
+    for strategy in ("stock", "compact"):
+        service = RustPlayerInference(device="cpu", cache_entries=1, cache_weight_bytes=1 << 24,
+            inference_recipe=BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE)
+        service.publish(net, checkpoint)
+        service.bind_collection((checkpoint,), game_concurrency=32, max_batch_size=32,
+            scheduled_sequence_seats=3)
+        # Exercise physical CPU operators with the binding result supplied by
+        # the CUDA-only collector selection test.
+        service._compact_eager_active = strategy == "compact"
+        if diagnostics:
+            service.begin_collection_metrics()
+        services.append(service)
+
+    # Use the original staged lease and full-width bank views. Only the CUDA
+    # stream wait differs in this CPU reference.
+    monkeypatch.setattr(StagedInputs, "wait_inputs",
+        lambda item, torch, *, device: item.estimate.inputs.views(item.bank.device))
+    compiled = []
+    compile_inputs = BatchInputs.compile
+
+    def observe_compile(shape, **kwargs):
+        compiled.append(shape)
+        return compile_inputs(shape, **kwargs)
+
+    monkeypatch.setattr(BatchInputs, "compile", observe_compile)
+    frames, candidates = _raw_inputs(model, (0, 2, 1, 0))
+    empty_frames, _ = _raw_inputs(model, (0, 0))
+    streams = [None, None, None]
+    for position, frame in enumerate(frames):
+        count = 3 if position < 2 else 2
+        rows = []
+        for i in range(count):
+            own = empty_frames[1] if position == 1 and i == 2 else frame
+            table = replace(candidates, frame_hash=own.frame_hash)
+            inputs = tensor_row(numeric_row(own, table, model, layout=LAYOUT))
+            rows.append({
+                "identity": canonical({"run": "run", "trial": "trial", "game": f"game-{i}",
+                    "player": i % 2 + 1, "checkpoint": checkpoint, "epoch": 7, "request": position,
+                    "revision": own.revision}).encode(),
+                "inputs": {name: tensor.numpy() for name, tensor in inputs.items()},
+                "event_start": own.event_start, "event_end": own.event_end,
+                "event_length": len(own.interval_numerics), "candidate_count": len(candidates.kinds),
+                "assembly_seconds": 0, "sampling_seed": i + 17, "rng_state": streams[i],
+            })
+        answers_and_steps = []
+        for service in services:
+            geometry, shapes = service._sequence_groups[checkpoint]
+            shape = geometry.shape(rows[0]["candidate_count"], rows[0]["event_length"])
+            estimate, _ = shapes[shape]
+            assert shape.rows == 32
+            work = {"runtime": service.runtime, "rows": rows}
+            if position == 1:
+                packed = pack_native_rows(rows[:2], estimate.inputs, pooling=True)
+                banks = _BankSet(device={dtype: torch.from_numpy(array)
+                                        for dtype, array in packed.banks.items()})
+                work["_staged_inputs"] = StagedInputs((checkpoint, shape), estimate, banks)
+            answers, pending = service.evaluate_sequence(work)
+            assert service._sequence_groups[checkpoint][1][shape][0] is estimate
+            answers_and_steps.append((answers, pending))
+            service.accept_sequence(pending, [True] * count)
+        for i, (stock, compact) in enumerate(zip(answers_and_steps[0][0], answers_and_steps[1][0], strict=True)):
+            assert compact["identity"] == stock["identity"] == rows[i]["identity"]
+            _assert_same(compact, stock)
+            streams[i] = stock["next_state"]
+        for key, reference in services[0]._sequence.seats.items():
+            actual = services[1]._sequence.seats[key]
+            assert (actual.position, actual.revision, actual.event_end) == (
+                reference.position, reference.revision, reference.event_end)
+            for packed, original in zip(actual.projections, reference.projections, strict=True):
+                torch.testing.assert_close(packed, original, rtol=0, atol=0)
+
+    original, narrowed = (service.end_collection_metrics() for service in services)
+    if diagnostics:
+        assert "physical_banks" not in original
+        assert narrowed["physical_banks"] == {
+            "strategy": "compact", "width_counts": {"32": 1, "4": 1, "2": 3}}
+        assert original["batch_width"] == narrowed["batch_width"] == 32
+        assert original["useful_size_counts"] == narrowed["useful_size_counts"] == {"3": 1, "2": 3, "1": 1}
+        assert original["dummy_rows"] == 150 and narrowed["dummy_rows"] == 32
+        assert set(narrowed["checkpoints"][checkpoint]["shapes"]) == {
+            "32x64x16", "4x64x0", "2x64x0", "2x64x16"}
+        staged = narrowed["checkpoints"][checkpoint]["shapes"]["32x64x16"]["staging"]
+        assert staged["useful_size_counts"] == {"2": 1} and staged["seconds"] > 0.
+        assert narrowed["checkpoints"][checkpoint]["shapes"]["2x64x0"]["staging"] == {
+            "useful_size_counts": {}, "seconds": 0.}
+    else:
+        assert original is None and narrowed is None
+    assert compiled == [BatchShape(4, 64, 0), BatchShape(2, 64, 0), BatchShape(2, 64, 16)]
+    for service in services:
+        for i in range(3):
+            service.retire_sequence_game(("run", "trial", f"game-{i}"))
+        service.end_collection()
+        assert not service._compact_eager_layouts
+
+
 def test_cuda_pending_old_checkpoint_completes_across_new_publication():
     scalar, service, _ = _cuda_services(3, publish_next=False)
     a, b = "a" * 64, "b" * 64
