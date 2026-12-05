@@ -304,7 +304,7 @@ selfは両席、それ以外は現在側だけを学習する。一つの試合�
 縮小Eagerが自動で有効になる。現在版・過去版とも、先行転送していないEagerグループの
 入力バンクだけを有効行数に合わせて縮める。v2を指定した設定では、縮小Eager専用の環境変数は不要。
 公開プリセット `configs/hpo/model5-w8-grouped-v7.toml` には `[training_opponents]` がないため、
-そのまま起動すると縮小Eagerは無効。縮小Eagerを使う場合は、学習相手v2を指定した設定を使う。
+そのまま起動すると縮小Eagerは無効。縮小Eagerを使う新規試行には[版7の派生プリセット](#縮小eagerを使うmodel5-v7の新規hpo)を使う。
 [縮小Eagerの検証](verification/hpo-w8-optimization-adoption-followup.md#eagerの正式採用と本体での再検証) ·
 [CUDA Graphとの正式比較](verification/hpo-w8-current-only-graph.md)
 
@@ -723,6 +723,22 @@ configs/uv/model5-v7/.venv/bin/gf-bots hpo watch \
 
 今回の入口統一より前の実行を再現・再開する場合は、記録された設定パス、Git リビジョンと実行環境を使います。
 [過去の起動設定の参照先](adr/0117-model5-v7-canonical-fixed-preset.md)
+
+### 縮小Eagerを使うModel5 v7の新規HPO
+
+[版7プリセット](../configs/hpo/model5-w8-grouped-v7-compact-eager.toml) は版6のモデル・PPO設定に加え、
+1更新256試合、バッチ幅32、100評価seed、各指定評価点で200試合を最大16組ずつ実行する設定を引き継ぎます。
+学習相手v2では、版6のランダム対戦枠を手札更新型へ振り替え、固定世代が揃った後は
+標準64試合、手札更新型64試合、直近5世代と128試合を行います。10更新ごとの世代境界も評価します。
+保存先とNative wheel付きのuv環境は版7専用です。
+
+```sh
+uv sync --locked --project configs/uv/model5-v7-opponents-v2
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  configs/uv/model5-v7-opponents-v2/.venv/bin/gf-bots hpo run \
+  --config configs/hpo/model5-w8-grouped-v7-compact-eager.toml \
+  --mode fresh --progress plain
+```
 
 ### キャンペーンの基本コマンド
 

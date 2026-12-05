@@ -4,8 +4,10 @@
 たとえば `hpo/mlp-convergence` の版1は旧1,000更新設定、版2は Model5 W8・グループ探索 v7、
 版3は同じモデルと評価編成を Rust・共有 CUDA バッチ推論で実行する設定、
 版4はこの構成に Rust での保存済み原本監査を加えた設定、版5は版2のファイル名と保存先で同じ評価設定を使う構成を指す。
-現行の Model5 W8 HPO は [版6](hpo/model5-w8-grouped-v7.toml) に統一し、攻撃順序を修正した Native wheel を
-[configs/uv/model5-v7](uv/model5-v7/pyproject.toml) で固定する。版2〜5の記録と設定は当時の Git リビジョンから参照する。
+従来の対戦構成を使う Model5 W8 HPO は [版6](hpo/model5-w8-grouped-v7.toml) と
+[版6のuv環境](uv/model5-v7/pyproject.toml) を使う。学習相手v2と縮小Eagerを使う新規実行には、
+[版7](hpo/model5-w8-grouped-v7-compact-eager.toml) と[対応wheelを固定したuv環境](uv/model5-v7-opponents-v2/pyproject.toml)を使う。
+版2〜5の記録と設定は当時の Git リビジョンから参照する。
 [入口の統一と過去の設定の参照先](../docs/adr/0117-model5-v7-canonical-fixed-preset.md)
 プリセットの版は TOML の `schema_version`、モデルの版、Simulator リビジョンとは独立している。
 

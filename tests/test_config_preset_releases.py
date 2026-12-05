@@ -22,6 +22,7 @@ TRAIN = "configs/experiments/ppo.toml"
 OLD_HPO = "configs/hpo/mlp-256-convergence-1000-v3-startup-v2.toml"
 V7_HPO = "configs/hpo/model5-w8-grouped-v7-v2.toml"
 MODEL5_DEFAULT = "configs/hpo/model5-w8-grouped-v7.toml"
+MODEL5_COMPACT_EAGER = "configs/hpo/model5-w8-grouped-v7-compact-eager.toml"
 MODEL5_TRANSITION_ADR = "docs/adr/0113-model5-v7-default-entry-transition.md"
 MODEL5_RETIREMENT_ADR = "docs/adr/0117-model5-v7-canonical-fixed-preset.md"
 MODEL5_PRE_RETIREMENT = "612acce3f3248f03c7d50ac390fc9b888023dd15"
@@ -388,7 +389,11 @@ def test_model5_fixed_entry_retires_the_old_launch_paths(model5_legacy_repo: Pat
 
     result = check_catalog(repo)
     active = [row for row in result.releases.values() if row.kind == "hpo" and row.lineage == "mlp-convergence"]
-    assert {row.version: row.entry for row in active} == {1: OLD_HPO, 6: MODEL5_DEFAULT}
+    assert {row.version: row.entry for row in active} == {
+        1: OLD_HPO,
+        6: MODEL5_DEFAULT,
+        7: MODEL5_COMPACT_EAGER,
+    }
 
     catalog = repo / CATALOG
     original = catalog.read_text()
