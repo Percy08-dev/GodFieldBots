@@ -914,7 +914,17 @@ def _require_rust_evaluation_storage(loaded: LoadedConfig, plan: Any, job: Any,
     from gf_common.card_instance_collection import require_original_weighted_evaluation_panel
     from gf_models.card_instance_artifacts import RetainedGameArtifacts
     from gf_training.hpo_gpu_lease import GpuJob
-    from gf_training.rust_player_evaluation import RustEvaluationData
+    from gf_training.rust_player_evaluation import RustEvaluationData, ScopedRustEvaluationData
+    if type(data) is ScopedRustEvaluationData:
+        if (type(plan) is not HpoEvaluationPlan or type(job) is not GpuJob
+                or type(artifacts) is not RetainedGameArtifacts or data.job is not job or data.provider is not artifacts
+                or type(loaded.config) is not HPOExperimentConfig
+                or loaded.config.hpo_spec.get("training_opponents", {}).get("version") != "2"):
+            raise ContractError("actual v2 evaluator plan/provider/job custody required")
+        plan.require(loaded, gpu_job=job)
+        data.require_plan(plan, config_sha256=loaded.sha256)
+        _require_hpo_model4_storage(loaded.config, "evaluate", standalone=False)
+        return
     if (type(data) is not RustEvaluationData or type(plan) is not HpoEvaluationPlan or type(job) is not GpuJob
             or type(artifacts) is not RetainedGameArtifacts or data.job is not job or data.provider is not artifacts):
         raise ContractError('actual SAME Rust evaluation DATA/provider/Fresh plan/job required')
@@ -1038,8 +1048,11 @@ async def _collect_hpo_evaluation(loaded: LoadedConfig,plan: HpoEvaluationPlan,*
     _require_actions(loaded)
     op=config.hpo_spec['operating']
     ledger=gpu_job.ledger
-    if (ledger.global_cuda_bytes!=config.run.global_cuda_budget_bytes or ledger.max_workers!=config.run.max_participant_workers
-            or ledger.global_cuda_bytes!=op['managed_cuda_bytes'] or ledger.max_workers!=op['max_participant_workers']
+    scoped = gpu_job._live_scope is not None
+    cuda_budget_ok = (0 < ledger.global_cuda_bytes <= op['managed_cuda_bytes'] == config.run.global_cuda_budget_bytes
+        if scoped else ledger.global_cuda_bytes == op['managed_cuda_bytes'] == config.run.global_cuda_budget_bytes)
+    if (not cuda_budget_ok or ledger.max_workers!=config.run.max_participant_workers
+            or ledger.max_workers!=op['max_participant_workers']
             or config.storage.budget_mib*1024**2>op['collector_budget_bytes']):
         raise ContractError('evaluation actual resource/storage limits differ from sole HPO spec')
     bindings=plan.bindings

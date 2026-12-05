@@ -150,6 +150,8 @@ class EpisodeSpec:
     sampling_seeds: tuple[int, int]
     pair_id: str
     learner_viewer: int | None = None
+    learner_viewers: tuple[int, ...] | None = None
+    opponent_role: str | None = None
 
 
 @dataclass(frozen=True)

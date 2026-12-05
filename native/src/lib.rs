@@ -13,6 +13,7 @@ pub mod controls;
 mod episode_pool;
 pub mod error;
 pub mod feature;
+pub mod hpo_training_opponents;
 pub mod index;
 pub mod journal;
 pub mod json;
@@ -3814,6 +3815,7 @@ fn build_info() -> Vec<(&'static str, &'static str)> {
         ("card_instance_defense_priority", "owner-defense-priority-v2"),
         ("card_instance_refresh", "baseline1;options1;identity1"),
         ("card_instance_refresh_opponents", "mixed16-v1;ordinary1;hpo2"),
+        ("card_instance_hpo_training_opponents_v2", hpo_training_opponents::CAPABILITY),
         ("card_instance_hpo", structured_controls::hpo::CAPABILITY),
         (
             "card_instance_hpo_model5_parallel_base",

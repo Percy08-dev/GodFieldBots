@@ -61,7 +61,7 @@ def make_registry(*,device: str,cache_entries: int,cache_weight_bytes: int,
             self.networks=torch.nn.ModuleDict()
             self.publications=0
 
-        def load_policy_weights(self,weights: Any) -> None:
+        def load_policy_weights(self,weights: Any, *, reuse: Any = None) -> None:
             metadata=weights.get_non_tensor('publication')
             if metadata.get('command')=='EVICT':
                 closed(metadata,{'command','checkpoint'})
@@ -97,7 +97,9 @@ def make_registry(*,device: str,cache_entries: int,cache_weight_bytes: int,
             live=sum(p.numel()*p.element_size() for network in self.networks.values() for p in network.parameters())
             if len(self.networks)>=cache_entries or live+size>cache_weight_bytes:
                 raise ContractError('shared immutable checkpoint cache capacity exceeded')
-            network=make_network(model,0,binding,layout=layout)
+            if reuse is not None and (reuse.config != model or reuse.binding != binding):
+                raise ContractError("serving slot architecture or inference binding changed")
+            network = make_network(model, 0, binding, layout=layout) if reuse is None else reuse
             with torch.no_grad():
                 for name,target in network.state_dict().items():target.copy_(incoming[name])
             network.eval()

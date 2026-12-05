@@ -411,6 +411,11 @@ def fault_proxy(startup, mode):
             body = self.rfile.read(int(self.headers.get("content-length", 0)))
             state["calls"].append((self.command, self.path, body))
             parsed = urlsplit(self.path)
+            if mode == "delay_act" and self.command == "POST" and parsed.path.endswith("/actions"):
+                state["act_started"].set()
+                if not state["release"].wait(10):
+                    self.send_error(504)
+                    return
             query = parse_qs(parsed.query)
             cursor = query.get("after", [None])[0]
             page = state["pages"].pop(cursor, None)
@@ -698,6 +703,112 @@ def actual_service(device="cpu"):
         )
     service.publish(network, "a" * 64)
     return service, network
+
+
+@pytest.mark.parametrize("baseline", ["heuristic", "refresh"])
+def test_independent_mixed_game_accepts_while_baseline_act_is_held(tmp_path, baseline):
+    import random
+    import socket
+
+    from gf_common.card_instance import sacrifice_card_instance_contract
+    from gf_common.domain import digest
+
+    torch = pytest.importorskip("torch")
+    try:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+    except PermissionError:
+        pytest.skip("local Simulator loopback binding unavailable")
+    simulator = Path(__file__).resolve().parents[1] / "runs/pestle-mirage-compat/simulator"
+    binary = simulator / "target/release/gf-test-server"
+    assert_source_match()
+
+    service, _ = actual_service()
+    evaluate = service.evaluate
+    routed = []
+
+    def record_inference(batch):
+        answers = evaluate(batch)
+        for row, answer in zip(batch["rows"], answers, strict=True):
+            generator = torch.Generator(device="cpu").manual_seed(row["sampling_seed"])
+            sample = torch.multinomial(torch.from_numpy(answer["logs"]).exp(), 1, generator=generator)
+            assert answer["sample"] == sample.item()
+            assert answer["next_state"] == generator.get_state().numpy().tobytes()
+            routed.append((json.loads(row["identity"]), row["sampling_seed"], row["rng_state"],
+                answer["sample"]))
+        return answers
+
+    service.evaluate = record_inference
+    contract = sacrifice_card_instance_contract()
+    with (
+        managed(tmp_path, count=2, source=simulator, binary=binary, contract=contract) as (start, receipt),
+        fault_proxy(start, "delay_act") as (proxied, gate),
+    ):
+        owner = RustPlayerRuntime(runtime_config() | {"runtime_identity": service.runtime,
+            "checkpoint_queues": True}, service=service)
+        checkpoint = "a" * 64
+        plans = [game_spec(proxied, receipt, episode="held"), game_spec(start, receipt, episode="ready")]
+        plans[0]["server"]["request_seconds"] = 15.0
+        plans[0]["policies"] = [{"kind": baseline, "seed": 31},
+            {"kind": "mlp", "checkpoint": checkpoint, "seed": 32, "epoch": 6}]
+        plans[1]["policies"] = [{"kind": "mlp", "checkpoint": checkpoint, "seed": 71, "epoch": 7},
+            {"kind": baseline, "seed": 72}]
+        for plan, learner in zip(plans, (2, 1), strict=True):
+            plan["actions"]["action_contract"] = receipt["action_contract"]
+            plan.update(trial=f"trial-{plan['episode']}", max_decisions=1,
+                native_training=True, learner_viewers=(learner,))
+
+        try:
+            owner.start(plans)
+            pending = {}
+            for _ in plans:
+                bundle = owner.next_storage(time.monotonic() + 10)
+                assert bundle.kind == "pending" and bundle.episode not in pending
+                pending[bundle.episode] = (bundle, json.loads(memoryview(bundle.view()).tobytes()))
+            held, ready = (pending[key][1] for key in ("held", "ready"))
+            assert held["game"] != ready["game"]
+            for decision, plan, seed in zip((held, ready), plans, (31, 71), strict=True):
+                assert (decision["run"], decision["trial"], decision["episode"], decision["actor"]) == (
+                    plan["run"], plan["trial"], plan["episode"], 1)
+                assert decision["sampling_seed"] == seed
+                search_seed = int(digest({"recipe": "structured-search-stream-v1", "sampling_seed": seed})[:16], 16)
+                assert decision["search_rng_before"] == json.loads(json.dumps(random.Random(search_seed).getstate()))
+            assert held["policy"]["kind"] == baseline and held["scores"] is None
+            assert held["policy_state_before"]["rng"] == json.loads(json.dumps(random.Random(31).getstate()))
+            identity = ready["scores"]["identity"]
+            assert (identity["game"], identity["run"], identity["trial"], identity["player"],
+                identity["checkpoint"], identity["epoch"], identity["request"], identity["revision"]) == (
+                ready["game"], ready["run"], ready["trial"], 1, checkpoint, 7, 0,
+                ready["command"]["expected_revision"])
+            assert routed == [(identity, 71, None, ready["selected"])]
+
+            owner.storage_ack(pending["held"][0])
+            assert gate["act_started"].wait(5)
+            owner.storage_ack(pending["ready"][0])
+            ack_bundle = owner.next_storage(time.monotonic() + 5)
+            assert (ack_bundle.kind, ack_bundle.episode, ack_bundle.game) == ("ack", "ready", ready["game"])
+            ack = json.loads(memoryview(ack_bundle.view()).tobytes())
+            assert ack["actor"] == ready["actor"] and ack["command"] == ready["command"]
+            assert ack["acknowledgement"]["command_id"] == ready["command"]["command_id"]
+            assert ack["acknowledgement"]["status"] == "active"
+            owner.storage_ack(ack_bundle)
+            del ack_bundle, bundle, pending
+            assert not gate["release"].is_set()
+
+            gate["release"].set()
+            tail = drain(owner, 2)
+            held_acks = [row for row in tail if row["kind"] == "ack"]
+            assert len(held_acks) == 1
+            assert (held_acks[0]["episode"], held_acks[0]["game"]) == ("held", held["game"])
+            assert held_acks[0]["data"]["command"] == held["command"]
+            report = owner.join()
+            assert {(row["episode"], row["game"]) for row in report["games"]} == {
+                ("held", held["game"]), ("ready", ready["game"])}
+            assert all(row["decisions"] == 1 and row["storage_accepted"] for row in report["games"])
+        finally:
+            gate["release"].set()
+            owner.cancel("mixed progress test cleanup")
+            owner.join()
 
 
 @pytest.mark.parametrize("scheduler", ["tokio", "fixed"])

@@ -31,7 +31,12 @@ from gf_training.hpo_update_storage import (
 )
 from gf_training.lineage import require_hpo_run_owner
 from gf_training.rust_player_completion import _audit_retirement, _audit_update, _read
-from gf_training.rust_player_lineage import validate_completion, validate_record_shape, validate_run
+from gf_training.rust_player_lineage import (
+    validate_completion,
+    validate_generation_pool,
+    validate_record_shape,
+    validate_run,
+)
 from gf_training.rust_player_registry import _backings, _PolicyLease, policy_binding_data
 from gf_training.rust_player_supervision import HostAdmission, HostControl, read_control_record
 
@@ -141,12 +146,15 @@ class RustResumeAudit:
                 validate_record_shape(row, 'generation', hpo=hpo)
                 if row['generation'] != generation or row['parent_sha256'] != parent_sha or row['run_id'] != self.state['run_id']:
                     raise ContractError('actual prior generation chain differs')
+                validate_generation_pool(row, self.state)
                 self.records[generation], self.record_hashes[generation] = row, checksum
                 if generation:
                     mark = len(self._loans)
                     update, _ = _read(ownership.directory / 'updates' / update_name(generation, compressed=compressed),
                         self.budget, self.deadline, row['update_sha256'], loans=self._loans, hpo_update=hpo)
-                    facts = _audit_update(self, ownership, pool, loaded, self.state, previous, row, update, self.deadline, control_loans=self._loans)
+                    facts = _audit_update(self, ownership, pool, loaded, self.state, previous, row, update, self.deadline,
+                        control_loans=self._loans, inference_files={n: self.records[n]['inference_sha256']
+                            for n in (generation - 1, *previous['parent_controls']['snapshot_pool'])})
                     self.last_source_manifest_sha256 = facts['manifest_sha256']
                     del update, facts
                     for loan in self._loans[mark:]:
@@ -200,7 +208,10 @@ class RustResumeAudit:
         self.require()
         if self.phase != 'READY' or local.admission is not self.admission:
             raise ContractError('actual same-admission untouched local restore required')
-        numbers = set(self.current['parent_controls']['snapshot_pool']) | {self.state['updates']}
+        descriptor = self.state['effective_config'].get('hpo_spec', {}).get('training_opponents', {})
+        numbers = {self.state['updates']}
+        if descriptor.get('version') != '2':
+            numbers.update(self.current['parent_controls']['snapshot_pool'])
         try:
             for generation in sorted(numbers):
                 policy = RustRestoredPolicy.__new__(RustRestoredPolicy)

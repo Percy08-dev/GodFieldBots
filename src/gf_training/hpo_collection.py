@@ -19,6 +19,59 @@ from gf_common.hpo import checked_selection, selected_locations, selection_conte
 HPO_TRAIN_NAMESPACE = uuid.UUID('2de8b1c1-6db1-5cc9-a2e7-933ce3d10003')
 
 
+def training_groups_hpo_generations(seed: int, batch: int, learner: str, snapshots: dict[int, str],
+                                    *, collection_games: int, training_opponents: Json,
+                                    baselines: dict[str, str]) -> tuple[EpisodeGroup, ...]:
+    """Schedule the exact resolved quota and rotate the unpaired game by update."""
+    from gf_common.training_opponents import allocate_training_opponents, opponent_generation_update
+
+    grouped: list[tuple[int, EpisodeGroup]] = []
+    for role, count in allocate_training_opponents(training_opponents, collection_games=collection_games,
+                                                   completed_updates=batch):
+        if role == 'self':
+            opponent = learner
+        elif role in baselines:
+            opponent = baselines[role]
+        else:
+            update = opponent_generation_update(role, completed_updates=batch,
+                generation_interval_updates=training_opponents['generation_interval_updates'])
+            if update is None or update not in snapshots:
+                raise ContractError(f'committed training opponent missing for {role} at update {batch}')
+            opponent = snapshots[update]
+        for pair, begin in enumerate(range(0, count, 2)):
+            game_seed = str(uuid.uuid5(HPO_TRAIN_NAMESPACE, f'hpo-ppo-train-v2/{seed}/{batch}/{role}/{pair}'))
+            name = f'b{batch:06}-{role}-p{pair}'
+            streams = tuple(int(digest({'recipe': 'hpo-ppo-policy-stream-v2', 'seed': seed,
+                'batch': batch, 'opponent_role': role, 'pair': pair, 'stream': stream})[:16], 16)
+                for stream in (0, 1))
+            episodes = []
+            for ordinal in range(min(2, count - begin)):
+                swap = (batch + ordinal) % 2
+                policies = (opponent, learner) if swap else (learner, opponent)
+                sampling = (streams[1], streams[0]) if swap else (streams[0], streams[1])
+                viewers = (1, 2) if role == 'self' else (swap + 1,)
+                episodes.append(EpisodeSpec(f'{name}-seat{swap}', policies, sampling, name,
+                    learner_viewers=viewers, opponent_role=role))
+            grouped.append((pair, EpisodeGroup(game_seed, tuple(episodes))))
+    # Stable order within a round follows the canonical opponent order. Even
+    # pools smaller than the whole batch see mixed matchups from the first wave.
+    grouped.sort(key=lambda item: item[0])
+    return tuple(group for _, group in grouped)
+
+
+def generation_pool(descriptor: Json, completed_updates: int) -> list[int]:
+    """Retain the committed boundaries needed by the configured generation distances."""
+    from gf_common.training_opponents import opponent_generation_update
+
+    interval = descriptor['generation_interval_updates']
+    longest = max((role for role, weight in descriptor['weights'].items() if role.startswith('gen-') and weight != '0'),
+        key=lambda role: (len(role), role), default=None)
+    if longest is None:
+        return []
+    first = opponent_generation_update(longest, completed_updates=completed_updates, generation_interval_updates=interval)
+    return list(range(first if first is not None else interval, completed_updates + 1, interval))
+
+
 def training_groups_hpo(seed: int, batch: int, learner: str, snapshots: tuple[str, ...],
                         rng: object, *, collection_games: int) -> tuple[EpisodeGroup, ...]:
     integer(seed, 0, 2**63 - 1)

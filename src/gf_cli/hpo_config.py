@@ -11,6 +11,7 @@ import re
 import tomllib
 import uuid
 from dataclasses import asdict, dataclass, field, replace
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -60,7 +61,11 @@ from gf_common.rust_player import (
 )
 from gf_common.shared_inference import shared_runtime
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT, StructuredLayout
-from gf_common.training_opponents import parse_training_opponents
+from gf_common.training_opponents import (
+    CURRICULUM_HPO_RECIPE,
+    LEGACY_HPO_RECIPE,
+    parse_training_opponents,
+)
 from gf_models.config import ModelConfig
 from gf_models.hpo_config import (
     hpo_model_config,
@@ -280,7 +285,7 @@ class RustPlayerRefreshHPOCampaignConfig(RustPlayerHPOCampaignConfig):
     @property
     def study_identity(self) -> str:
         return digest({'base': super().study_identity,
-            'training_opponents': parse_training_opponents(self.training_opponents)})
+            'training_opponents': parse_training_opponents(self.training_opponents, hpo6=True)})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -359,6 +364,8 @@ def materialize_hpo_run(loaded_campaign: LoadedHPOConfig, settings: Any, *, lear
     if (settings.model.model_id != campaign.model_id or settings.model.version != campaign.model.version
             or campaign.model.version == "5" and settings.model != campaign.model):
         raise ContractError('effective model settings belong to a different HPO model study')
+    if settings.training.version != campaign.training.version:
+        raise ContractError('effective HPO training recipe version differs from its campaign')
     if learning_seed not in campaign.learning_seeds or type(learning_seed) is not int:
         raise ContractError('run learning seed is outside declared campaign')
     try:
@@ -433,8 +440,10 @@ def materialize_hpo_run(loaded_campaign: LoadedHPOConfig, settings: Any, *, lear
         spec['operating']['checkpoint_evaluation'] = asdict(checkpoint) | {
             'evaluation_game_seeds_sha256': digest(campaign.evaluation_game_seeds)}
     if isinstance(campaign, (RefreshOpponentsHPOCampaignConfig, ResidentRefreshHPOCampaignConfig, OwnedRefreshHPOCampaignConfig,SharedRefreshHPOCampaignConfig,RustPlayerRefreshHPOCampaignConfig)):
-        _mixed_collection_games(campaign)
-        spec.update(schema_version=2, training_opponents=parse_training_opponents(campaign.training_opponents))
+        descriptor = parse_training_opponents(campaign.training_opponents, hpo6=rust_player)
+        if descriptor['version'] == '1':
+            _mixed_collection_games(proposal)
+        spec.update(schema_version=2, training_opponents=descriptor)
     if isinstance(campaign, ResidentHPOCampaignConfig):
         spec.update(schema_version=3, runtime=(shared_runtime(campaign.runtime,game_concurrency=operating.game_concurrency) if isinstance(campaign,SharedHPOCampaignConfig) else resident_runtime(campaign.runtime)))
     if isinstance(campaign, OwnedHPOCampaignConfig):
@@ -673,7 +682,8 @@ def campaign_config(value: Json, *, origin: Path, _pinned_base: LoadedConfig | N
         validate_sequence_numeric_budget(runtime, operating.numeric_budget_bytes)
     else:
         runtime = (shared_runtime(value["runtime"],game_concurrency=operating.game_concurrency) if shared else resident_runtime(value["runtime"])) if resident else None
-    descriptor = parse_training_opponents(value["training_opponents"]) if mixed else None
+    descriptor = parse_training_opponents(value["training_opponents"], hpo6=rust_player) if mixed else None
+    curriculum = descriptor is not None and descriptor['version'] == '2'
     if type(value["kind"]) is not str or value["kind"] != "ppo-hpo":
         raise ContractError("explicit ppo-hpo campaign kind required")
     model_fields = value.get("model", {})
@@ -714,8 +724,11 @@ def campaign_config(value: Json, *, origin: Path, _pinned_base: LoadedConfig | N
         assert runtime is not None
         validate_player_model(runtime, model.model_id, hpo=True, encoder=encoder,
                               model_version=model.version, temporal_kind=model.temporal.kind)
-    recipe = normalize_training_for_model(model.model_id,
-        hpo_training_config(_merge(asdict(HPOTrainingConfig()), value.get("training", {}))))
+    recipe_version = CURRICULUM_HPO_RECIPE if curriculum else LEGACY_HPO_RECIPE
+    recipe = normalize_training_for_model(model.model_id, hpo_training_config(
+        _merge(asdict(HPOTrainingConfig(version=recipe_version)), value.get("training", {}))))
+    if recipe.version != recipe_version:
+        raise ContractError('HPO training recipe version differs from its training_opponents declaration')
     space = search_space(value["space"], model_id=model.model_id, model=model, training=recipe)
     if model5 and (any(not parameter.path.startswith("training.") for parameter in space.parameters)
             or any(not path.startswith("training.") for group in space.coupled for path in group.paths)):
@@ -796,7 +809,7 @@ def campaign_config(value: Json, *, origin: Path, _pinned_base: LoadedConfig | N
         **({'training_opponents': descriptor} if mixed else {}), **({'runtime': runtime} if resident or rust_player else {}),
         **({'origin':value['origin'],'encoder':value['encoder']} if owned else {}),
         **({'ppo_source': mode} if mode is not None else {}))
-    if mixed:
+    if mixed and not curriculum:
         _mixed_collection_games(config)
     if hasattr(base.config, 'training_opponents'):
         raise ContractError('HPO requires an ordinary base without training_opponents; declare it in campaign2')
@@ -833,12 +846,47 @@ def joint_resource_admission(config: HPOCampaignConfig, *, layout: StructuredLay
     return hpo_training_admission(model,config.inference,recipe.tbptt_length,asdict(limits),layout=layout)
 
 
+@dataclass(frozen=True, slots=True)
+class _TomlFloat:
+    literal: str
+
+
+def _hpo_toml(text: str) -> Json:
+    value = tomllib.loads(text, parse_float=_TomlFloat)
+    descriptor = value.get('training_opponents')
+    weights = (descriptor.get('weights')
+               if type(descriptor) is dict and descriptor.get('version') == '2' else None)
+
+    def materialize(node: Any) -> Any:
+        if type(node) is _TomlFloat:
+            return float(node.literal)
+        if type(node) is dict:
+            if type(weights) is dict and node is weights:
+                for name, weight in weights.items():
+                    if type(weight) is _TomlFloat:
+                        try:
+                            weights[name] = Decimal(weight.literal)
+                        except InvalidOperation as error:
+                            raise ContractError('invalid decimal training opponent weight') from error
+                    elif type(weight) is not int:
+                        raise ContractError('training opponent weights require TOML numbers')
+            else:
+                for name, item in node.items():
+                    node[name] = materialize(item)
+        if type(node) is list:
+            for index, item in enumerate(node):
+                node[index] = materialize(item)
+        return node
+
+    return materialize(value)
+
+
 def load_hpo_config(path: str | Path, *, expected_sha256: str | None = None,
                     _new_storage_defaults: bool = True) -> LoadedHPOConfig:
     source = Path(path).resolve()
     raw = source.read_bytes()
     try:
-        value = tomllib.loads(raw.decode())
+        value = _hpo_toml(raw.decode())
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ContractError("invalid HPO TOML") from exc
     loaded = campaign_config(value, origin=source.parent,

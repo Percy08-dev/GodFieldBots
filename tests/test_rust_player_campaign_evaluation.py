@@ -431,7 +431,8 @@ def test_native_aggregate_forwards_same_current_control_one_seed_at_a_time(tmp_p
 
 @pytest.mark.parametrize('collector_fails', [False, True])
 @pytest.mark.parametrize('close_fails', [False, True])
-def test_native_eligible_publication_follows_physical_copy_and_positive_job_close(tmp_path, monkeypatch, close_fails, collector_fails):
+@pytest.mark.parametrize('v2', [False, True])
+def test_native_eligible_publication_follows_physical_copy_and_positive_job_close(tmp_path, monkeypatch, close_fails, collector_fails, v2):
     """Public ordering with explicit admission/Source boundary spies, not authority."""
     from types import SimpleNamespace
 
@@ -443,6 +444,8 @@ def test_native_eligible_publication_follows_physical_copy_and_positive_job_clos
     from gf_training.hpo_retention import HpoReferenceReceipt
     from tests.test_rust_player_evaluation import metadata_data, seed_data
     loaded, _, _, _, _ = campaign_inputs(tmp_path)
+    if v2:
+        loaded.effective['training_opponents'] = {'version': '2'}
     training, source = seed_data(), metadata_data()
     proposal = SimpleNamespace(number=0, sha256=training['proposal_sha256'])
     campaign = {'campaign_id': 'campaign', 'conditions_sha256': 'd' * 64}
@@ -504,6 +507,8 @@ def test_native_eligible_publication_follows_physical_copy_and_positive_job_clos
         return {'run_id': 'evaluation', 'config_hash': '2' * 64, 'linkage': actual_link, 'episodes': episodes}, {
             'manifest_sha256': '7' * 64, 'source_set_sha256': '8' * 64}
     monkeypatch.setattr(native, '_current_context', lambda *args: {})
+    if v2:
+        monkeypatch.setattr(native, '_live_objective', lambda *args, **kwargs: pytest.fail('exact final-D cannot promote a live panel'))
     monkeypatch.setattr(native, '_actual_campaign_clock', lambda control: {
         'soft_dispatch_finish_bits': deadline_bits(100.), 'hard_session_finish_bits': deadline_bits(1000.)})
     monkeypatch.setattr(native, '_run_rust_evaluation', run)
@@ -736,3 +741,278 @@ def test_config_then_binding_coupons_have_exact_original_total(tmp_path):
             if coupon is not None: coupon.close()
         assert phase.used == 0
         pool.close()
+def test_live_generation_and_explicit_checkpoint_schedule_coalesce():
+    from gf_cli.hpo_evaluation import live_checkpoint_due
+
+    descriptor = {'version': '2', 'generation_interval_updates': 2}
+    assert [update for update in range(7) if live_checkpoint_due(descriptor, (0, 2, 3), update)] == [0, 2, 3, 4, 6]
+    assert live_checkpoint_due(descriptor, (), 5, terminal=True)
+    assert not live_checkpoint_due({'version': '1'}, (0, 2), 2, terminal=True)
+
+
+def test_live_panel_identity_preserves_seed_order_and_multiplicity():
+    from gf_cli.hpo_evaluation import live_panel_identity
+
+    args = ('campaign', 'checkpoint', 'runtime', 'sampler')
+    assert live_panel_identity(*args, [('a', 'h'), ('b', 'r')]) != live_panel_identity(*args, [('b', 'r'), ('a', 'h')])
+    assert live_panel_identity(*args, [('a', 'h')]) != live_panel_identity(*args, [('a', 'h'), ('a', 'h')])
+
+
+@pytest.fixture
+def fresh_live_child(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    import time
+    from contextlib import suppress
+
+    from gf_cli.hpo_config import materialize_hpo_run
+    from gf_cli.hpo_evaluation import _checkpoint_projection_config
+    from gf_cli.rust_player_eval_child import _FreshChild
+    from gf_cli.rust_player_evaluation import _fresh_evaluation_plan
+    from gf_common.rust_player import deadline_bits
+    from gf_training import hpo_gpu_lease
+
+    loaded, settings, training, parent, binding = campaign_inputs(tmp_path, pair_count=1)
+    base = materialize_hpo_run(loaded, settings, learning_seed=17, run_id=training['run_id'])
+    campaign_dir = tmp_path / 'campaign'
+    campaign_dir.mkdir()
+    evaluation_id = str(uuid.UUID(int=2))
+    output = campaign_dir / 'evaluations' / evaluation_id
+    frozen = output.parent / f'.{evaluation_id}.inference'
+    parent['checkpoint_receipt_sha256'] = parent.pop('source_receipt_sha256')
+    binding = replace(binding, policy_options={**binding.policy_options, 'checkpoint': str(frozen)})
+    projected = _checkpoint_projection_config(base, loaded,
+        output=output, evaluation_id=evaluation_id, wall_seconds=loaded.config.run_wall_seconds)
+    started = time.monotonic()
+    plan = _fresh_evaluation_plan(loaded, {'campaign_id': 'campaign', 'conditions_sha256': 'd' * 64},
+        parent, binding, projected, output=output, evaluation_id=evaluation_id, ticket='e' * 32, started=started)
+    immutable_inputs = {'inference.json': b'inference', 'weights.pt': b'weights'}
+    originals = {}
+    monkeypatch.setattr(hpo_gpu_lease, 'borrow_live_evaluation_gpu_job', lambda *args, **kwargs: None)
+
+    try:
+        for name, content in immutable_inputs.items():
+            path = tmp_path / name
+            path.write_bytes(content)
+            originals[name] = {'fd': os.open(path, os.O_RDONLY), 'size': len(content),
+                'sha256': hashlib.sha256(content).hexdigest()}
+        child = _FreshChild({'base_config': base.effective, 'config': projected.effective,
+            'config_sha256': projected.sha256, 'inputs': projected.inputs, 'output': str(output),
+            'linkage': plan.linkage, 'bindings': {name: asdict(value) for name, value in plan.bindings.items()},
+            'started_bits': deadline_bits(started), 'live_deadlines': {
+                f'{key}_bits': deadline_bits(getattr(plan, f'{key}_deadline'))
+                for key in ('admission', 'execution', 'work', 'wall')}}, originals, None)
+        yield child, output, frozen, immutable_inputs
+    finally:
+        for original in originals.values():
+            with suppress(OSError):
+                os.close(original['fd'])
+
+
+@pytest.mark.parametrize('existing_evaluations', (False, True))
+def test_fresh_live_child_copies_inputs_before_the_collector_creates_its_output(fresh_live_child, monkeypatch, existing_evaluations):
+    from gf_models.card_instance_artifacts import RetainedGameArtifacts
+
+    child, output, frozen, immutable_inputs = fresh_live_child
+    if existing_evaluations:
+        output.parent.mkdir()
+
+    class ReachedArtifactProvider(Exception):
+        pass
+
+    def check_frozen_files(*args, **kwargs):
+        assert {name: (frozen / name).read_bytes() for name in immutable_inputs} == immutable_inputs
+        assert not output.exists()
+        raise ReachedArtifactProvider
+
+    monkeypatch.setattr(RetainedGameArtifacts, 'for_hpo_registry', check_frozen_files)
+    try:
+        with pytest.raises(ReachedArtifactProvider):
+            asyncio.run(child.collect())
+    finally:
+        asyncio.run(child.cleanup(failed=True))
+    assert output.parent.is_dir()
+    assert not frozen.exists()
+
+
+def test_fresh_live_child_preserves_a_preexisting_staging_directory(fresh_live_child):
+    child, _output, frozen, _immutable_inputs = fresh_live_child
+    frozen.mkdir(parents=True)
+    marker = frozen / 'foreign'
+    marker.write_bytes(b'preserve')
+    with pytest.raises(FileExistsError):
+        asyncio.run(child.collect())
+    asyncio.run(child.cleanup(failed=True))
+    assert marker.read_bytes() == b'preserve'
+
+
+@pytest.mark.parametrize('symlink', (False, True))
+def test_fresh_live_child_preserves_a_replaced_staging_directory(fresh_live_child, monkeypatch, symlink):
+    from gf_models.card_instance_artifacts import RetainedGameArtifacts
+
+    child, _output, frozen, immutable_inputs = fresh_live_child
+    original = frozen.with_name('moved-original')
+    target = frozen.with_name('foreign-target') if symlink else frozen
+
+    def replace_workspace(*args, **kwargs):
+        frozen.rename(original)
+        target.mkdir()
+        (target / 'foreign').write_bytes(b'preserve')
+        if symlink:
+            frozen.symlink_to(target, target_is_directory=True)
+        raise RuntimeError('staging path replaced before retirement')
+
+    monkeypatch.setattr(RetainedGameArtifacts, 'for_hpo_registry', replace_workspace)
+    with pytest.raises(RuntimeError, match='staging path replaced'):
+        asyncio.run(child.collect())
+    with pytest.raises(ContractError, match='Fresh evaluation workspace identity changed'):
+        asyncio.run(child.cleanup(failed=True))
+    assert (target / 'foreign').read_bytes() == b'preserve'
+    assert {name: (original / name).read_bytes() for name in immutable_inputs} == immutable_inputs
+
+
+def test_live_checkpoint_history_rejects_missing_and_dispatched_skips(tmp_path):
+    from types import SimpleNamespace
+
+    from gf_cli.hpo_storage import CampaignStore
+    from gf_cli.rust_player_evaluation import _live_checkpoint_history
+
+    config = SimpleNamespace(checkpoint_evaluation=SimpleNamespace(updates=(3,)))
+    loaded = SimpleNamespace(config=config, effective={"training_opponents": {
+        "version": "2", "generation_interval_updates": 2}})
+    proposal = SimpleNamespace(number=0)
+    prefix = "proposals/000000/seeds/17/live-validations"
+    with CampaignStore(tmp_path / "campaign", mode="fresh", max_owned_bytes=16 * 1024**2) as store:
+        for generation in (0, 2, 3):
+            store.put(f"{prefix}/{generation}/status.json", {
+                "schema_version": 2, "kind": "hpo-live-validation-status-v2",
+                "generation": generation, "run_id": "run", "status": "skipped",
+                "reason": "configured panel width exceeds the co-resident CUDA grant", "attempted": False,
+            })
+        assert _live_checkpoint_history(store, loaded, {}, proposal, 17, 3,
+            deadline=0., qualified_terminal=False) == ([], "run")
+        with pytest.raises(ContractError, match="due live validation"):
+            _live_checkpoint_history(store, loaded, {}, proposal, 17, 4,
+                deadline=0., qualified_terminal=False)
+        with pytest.raises(ContractError, match="due live validation"):
+            _live_checkpoint_history(store, loaded, {}, proposal, 17, 3,
+                deadline=0., qualified_terminal=True)
+        store.put(f"{prefix}/2/intent.json", {"dispatch": "started"})
+        with pytest.raises(ContractError, match="due live validation"):
+            _live_checkpoint_history(store, loaded, {}, proposal, 17, 3,
+                deadline=0., qualified_terminal=False)
+
+
+def test_exact_d_never_parks_the_trainer_even_when_both_live_triggers_are_due(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from gf_cli.hpo_storage import CampaignStore
+    from gf_cli.rust_player_evaluation import LiveRustValidation
+
+    descriptor = {'version': '2', 'generation_interval_updates': 2}
+    loaded = SimpleNamespace(config=SimpleNamespace(checkpoint_evaluation=SimpleNamespace(updates=(4,))))
+    ops = SimpleNamespace(config=SimpleNamespace(hpo_spec={'training_opponents': descriptor, 'decision_budget': 11}))
+    state = {'updates': 4, 'used_decisions': 11, 'generation_sha256': 'a' * 64, 'seed': 17, 'run_id': 'run'}
+    calls = []
+
+    async def evaluate(ops, state):
+        calls.append(state['used_decisions'])
+
+    with CampaignStore(tmp_path / 'campaign', mode='fresh', max_owned_bytes=16 * 1024**2) as store:
+        validate = LiveRustValidation(store, loaded, {}, SimpleNamespace(number=0))
+        monkeypatch.setattr(validate, '_evaluate', evaluate)
+        asyncio.run(validate(ops, state, terminal=False))
+        assert calls == []
+        asyncio.run(validate(ops, state | {'used_decisions': 9}, terminal=False))
+        assert calls == [9]
+
+
+def test_cold_final_d_ranked_once_even_between_scheduled_generations(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from gf_cli import hpo_evaluation, rust_player_evaluation
+    from gf_cli.hpo_storage import CampaignStore
+
+    config = SimpleNamespace(checkpoint_evaluation=SimpleNamespace(updates=(4,)), learning_seeds=(17,),
+        evaluation_game_seeds=('seed',), decision_budget=11)
+    loaded = SimpleNamespace(config=config, effective={'training_opponents': {'version': '2', 'generation_interval_updates': 2}})
+    campaign = {'campaign_id': 'campaign', 'conditions_sha256': 'a' * 64}
+    proposal = SimpleNamespace(number=0, sha256='b' * 64)
+    folder = 'proposals/000000/seeds/17'
+    panel = {'wins': 1, 'draws': 0, 'losses': 1, 'games': 2, 'win_rate': .5, 'score': .5}
+    training = {'run_id': 'run', 'run_path': '/run/path', 'training_seed': 17,
+        'generation': 3, 'generation_sha256': 'c' * 64, 'inference_sha256': 'd' * 64,
+        'source_receipt_sha256': 'e' * 64, 'used_decisions': 11, 'proposal_sha256': proposal.sha256}
+    live_calls = []
+
+    def read_live(store, loaded, campaign, proposal, seed, version, *, deadline, full_archive):
+        assert not full_archive
+        live_calls.append(version)
+        return training | {'generation': version, 'used_decisions': version}, {'panel': panel}, 'f' * 64, {}
+
+    monkeypatch.setattr(rust_player_evaluation, '_read_live_validation', read_live)
+    monkeypatch.setattr(hpo_evaluation, '_read_checkpoint_panel', lambda loaded, receipt, *, deadline: (panel, {}))
+    with CampaignStore(tmp_path / 'campaign', mode='fresh', max_owned_bytes=16 * 1024**2) as store:
+        for generation in (0, 2):
+            store.put(f'{folder}/live-validations/{generation}/evaluation.json', {'generation': generation})
+        training_sha = store.put(folder + '/training.json', training)
+        evaluation = {'schema_version': 1, 'training_receipt_sha256': training_sha,
+            'linkage': {'purpose': 'objective', **campaign, 'game_seeds': ['seed'], 'left_parent': training}}
+        evaluation_sha = store.put(folder + '/evaluation.json', evaluation)
+        output = hpo_evaluation.persist_best_checkpoint(store, loaded, campaign, proposal, 17, terminal_generation=3,
+            deadline=200., final_training=training, final_evaluation=evaluation)
+        assert live_calls == [0, 2]
+        assert [row['generation'] for row in output['evaluated']] == [0, 2, 3]
+        assert output['evaluated'][-1]['evaluation_receipt_sha256'] == evaluation_sha
+        assert output['evaluated'][-1]['evaluation_receipt'] == folder + '/evaluation.json'
+        assert output['best']['generation'] == 0
+        store.put(folder + '/live-validations/3/evaluation.json', {'unexpected': 'duplicate final panel'})
+        with pytest.raises(ContractError, match='undeclared boundary'):
+            hpo_evaluation.persist_best_checkpoint(store, loaded, campaign, proposal, 17, terminal_generation=3,
+                deadline=200., final_training=training, final_evaluation=evaluation)
+
+
+@pytest.mark.parametrize(('soft', 'hard'), [(5., 20.), (6., 14.99)])
+def test_fresh_objective_guard_refuses_to_open_intent_at_soft_or_insufficient_hard_budget(tmp_path, monkeypatch, soft, hard):
+    import time
+    from types import SimpleNamespace
+
+    from gf_cli.hpo_storage import CampaignStore
+    from gf_cli.rust_player_evaluation import _run_rust_evaluation, _RustEvaluationAttempt
+
+    loaded = SimpleNamespace(config=SimpleNamespace(run_wall_seconds=10.))
+    scope = _RustEvaluationAttempt()
+    monkeypatch.setattr(time, 'monotonic', lambda: 5.)
+    with CampaignStore(tmp_path / 'campaign', mode='fresh', max_owned_bytes=16 * 1024**2) as store:
+        outcome, error = asyncio.run(_run_rust_evaluation(scope, store, loaded, {}, SimpleNamespace(number=0),
+            {'training_seed': 17}, output=tmp_path / 'eval', soft_finish=soft, hard_finish=hard, progress=None))
+        assert outcome is None and isinstance(error, TimeoutError)
+        assert not scope.admission_requested and not store.exists('proposals/000000/seeds/17/evaluation.intent.json')
+
+
+@pytest.mark.parametrize('after_intent', (False, True))
+def test_v2_soft_cutoff_defers_only_before_durable_final_intent(tmp_path, monkeypatch, after_intent):
+    from types import SimpleNamespace
+
+    from gf_cli import hpo_evaluation
+    from gf_cli import rust_player_evaluation as native
+    from gf_cli.hpo_storage import CampaignStore
+
+    clock = iter((5., 9., 10.) if after_intent else (5., 10.))
+    monkeypatch.setattr(native, 'time', SimpleNamespace(monotonic=lambda: next(clock), time=lambda: 100.))
+    monkeypatch.setattr(native, '_project_fresh_config', lambda *args, **kwargs: SimpleNamespace(
+        config=SimpleNamespace(run=object()), sha256='a' * 64))
+    monkeypatch.setattr(hpo_evaluation, '_check_live_evaluation_storage', lambda *args: None)
+    loaded = SimpleNamespace(effective={'training_opponents': {'version': '2'}},
+        config=SimpleNamespace(run_wall_seconds=10., checkpoint_evaluation=None),
+        base=SimpleNamespace(config=SimpleNamespace(actions=object())))
+    scope = native._RustEvaluationAttempt()
+    with CampaignStore(tmp_path / 'campaign', mode='fresh', max_owned_bytes=16 * 1024**2) as store:
+        folder = 'proposals/000000/seeds/17'
+        store.put(folder + '/training.json', {'training_seed': 17})
+        result, error = asyncio.run(native._run_rust_evaluation(scope, store, loaded, {}, SimpleNamespace(number=0, settings=None),
+            {'training_seed': 17}, output=tmp_path / 'eval', soft_finish=10., hard_finish=60., progress=None))
+        assert result is None and not scope.admission_requested
+        expected = TimeoutError if after_intent else native._FinalEvaluationDeferred
+        assert type(error) is expected
+        assert store.exists(folder + '/evaluation.intent.json') == after_intent

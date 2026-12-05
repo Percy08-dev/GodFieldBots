@@ -17,7 +17,7 @@ from gf_training.group_pack_source import OriginalFile
 from gf_training.rust_ppo_pack import verify_numeric_files, verify_saved_pack
 
 
-def seal(directory, content):
+def seal(directory, content, *, controls=None):
     database = directory / 'collection.sqlite3'
     seal_id = str(uuid4())
     with closing(sqlite3.connect(database)) as connection, connection:
@@ -30,12 +30,16 @@ def seal(directory, content):
         ])
         connection.execute('CREATE TABLE evidence (value TEXT)')
         connection.execute('INSERT INTO evidence VALUES (?)', (content,))
-    manifest = 'a' * 64
+        if controls is not None:
+            connection.execute('CREATE TABLE controls (name TEXT PRIMARY KEY, data BLOB)')
+            connection.executemany('INSERT INTO controls VALUES (?, ?)', controls.items())
+    index = [{'name': 'manifest.json', 'bytes': 8, 'sha256': 'a' * 64}] if controls is None else [
+        {'name': name, 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()} for name, raw in sorted(controls.items())]
     physical = {'database_sha256': hashlib.sha256(database.read_bytes()).hexdigest(),
         'database_bytes': database.stat().st_size, 'seal_id': seal_id}
     descriptor = {'format': 'sqlite-group-pack-v1', 'schema_version': 1, 'run_id': 'run',
         **physical, 'database': database.name, 'publication': 'pending',
-        'controls': [{'name': 'manifest.json', 'bytes': 8, 'sha256': manifest}]}
+        'controls': index}
     path = directory / 'collection.pending.json'
     data = canonical_json(descriptor)
     path.write_bytes(data)
@@ -79,6 +83,32 @@ def test_swapping_valid_sealed_collection_is_rejected(tmp_path):
     with pytest.raises(ContractError, match='descriptor checksum'):
         verify_saved_pack(path, expected, run_id='run', manifest_sha256='a' * 64,
             deadline=deadline, budget=budget)
+
+
+def test_large_in_pack_controls_use_original_source_limit_and_shared_budget(tmp_path):
+    mib = 1024**2
+    episode = {'episode_id': 'game', 'result': 'draw'}
+    report = canonical_json({'schema_version': 1, 'healthy': True, 'comparison_valid': True, 'planned_games': 1,
+        'recorded_games': 1, 'natural_denominator': 1, 'episodes': [episode], 'details': 'r' * mib})
+    manifest = canonical_json({'resident_waves': [{}], 'report_sha256': hashlib.sha256(report).hexdigest(),
+        'episodes': [episode], 'details': 'm' * mib})
+    path, evidence = seal(tmp_path, 'original collection', controls={'manifest.json': manifest, 'report.json': report})
+    deadline = time.monotonic() + 10
+    budget = StorageBudget(StorageSettings(), deadline)
+    audited = []
+    options = {'run_id': 'run', 'manifest_sha256': hashlib.sha256(manifest).hexdigest(), 'deadline': deadline,
+        'budget': budget, 'audit_manifest': lambda row: audited.append(row['episodes'])}
+
+    assert verify_saved_pack(path, evidence, **options, max_source_file_bytes=2 * mib) == evidence
+    assert audited == [[episode]]
+    with pytest.raises(ContractError, match='manifest exceeds'):
+        verify_saved_pack(path, evidence, **options, max_source_file_bytes=mib)
+    assert len(manifest) < len(report)
+    with pytest.raises(ContractError, match='report exceeds'):
+        verify_saved_pack(path, evidence, **options, max_source_file_bytes=len(manifest))
+    with budget.reserve(budget.limit - 48 * mib), pytest.raises(ValueError, match='budget exhausted'):
+        verify_saved_pack(path, evidence, **options, max_source_file_bytes=2 * mib)
+    assert audited == [[episode]] and budget.used == 0
 
 
 @pytest.mark.parametrize('name', ['rollout.pt', 'rollout.pt.zst'])

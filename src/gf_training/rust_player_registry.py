@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
+import time
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -80,6 +83,7 @@ class RustSavedPolicy:
     _pair: Any
     _budget: Any
     _learner: Any
+    directory: Path
     generation: int
     run_id: str
     runtime_binding_sha256: str
@@ -101,6 +105,7 @@ class RustSavedPolicy:
         self._charges: list[Any] = []
         self._consumers: set[_PolicyLease] = set()
         self._snapshot: Any = None
+        self._generation_original: OriginalFile | None = None
         self.inference: ReadonlyRamBankSet | None = None
         self._resume_retired = False
 
@@ -115,6 +120,7 @@ class RustSavedPolicy:
         pair.require(pair._owner)
         output = cls(_ISSUER)
         output._pair, output._budget = pair, budget
+        output.directory = pair.directory
         output.generation, output.run_id = generation, run_id
         output.runtime_binding_sha256 = runtime_binding_sha256
         output.actions, output.rules, output.binding = actions, rules, inference
@@ -173,6 +179,78 @@ class RustSavedPolicy:
             retain_cleanup(output, error)
             raise
 
+    @classmethod
+    def reopen_history(cls, registry: RustRunRegistry, generation: int, *, deadline: float) -> RustSavedPolicy:
+        """Load only the original protected inference pair for this committed update."""
+        from gf_common.artifacts import ArtifactPhaseAdmission
+        from gf_common.group_pack import MAX_JSON
+        from gf_models.hpo_owned_inference import _validate_inference_content
+        from gf_models.pt import pt_descriptor
+        from gf_training.group_pack_resources import retain_cleanup
+        from gf_training.hpo_owned_restore import _ColdScan, _decode_banks_data
+
+        row = registry.records[generation]
+        output = cls(_ISSUER)
+        output._budget, output._learner = registry.budget, registry.local.learner
+        output.directory = registry.directory / 'artifacts' / f'{generation:06}'
+        output.generation, output.run_id = generation, registry.state['run_id']
+        output.identity, output.optimizer_steps = row['snapshot_identity'], row['optimizer_steps']
+        output.files = row['artifact_files']
+        output.generation_sha256 = registry.record_hashes[generation]
+        output.runtime_binding_sha256 = registry.state['runtime_binding_sha256']
+        output.model, output.binding = output._learner.model, registry.config.model.inference
+        output.actions, output.rules = registry.config.actions, output._learner._context.rules
+        partial_banks: list[Any] = []
+        decodes: list[Any] = []
+        scan = _ColdScan(registry.ownership, ArtifactPhaseAdmission(registry.budget,
+            registry.config.hpo_spec['operating']['save_budget_bytes']), deadline)
+        try:
+            output._generation_original = OriginalFile(registry.directory / 'generations' / f'{generation:06}.json',
+                deadline, expected_sha256=output.generation_sha256)
+            output._generation_original.verify_contents()
+            original = OriginalFile(output.directory / 'inference.json', deadline,
+                expected_sha256=output.files['inference.json'], max_bytes=MAX_JSON)
+            output._held['inference.json'] = original
+            registry._make_history_room(32 * original.identity.st_size + 65536)
+            output._charges.append(registry.budget.reserve(32 * original.identity.st_size + 65536))
+            output._manifest_bytes = original.read(MAX_JSON)
+            original.verify_contents()
+            manifest = output.manifest
+            weights = pt_descriptor(manifest['weights'], 'weights', max_bytes=output.model.resources.max_owned_bytes)
+            for name, checksum in payload_files(weights, 'weights').items():
+                if output.files.get(name) != checksum:
+                    raise ContractError('restored history weights differ from the committed generation')
+                output._held[name] = OriginalFile(output.directory / name, deadline, expected_sha256=checksum)
+            metadata = weights['size'] - weights['tensor_bytes']
+            registry._make_history_room(min(weights['size'], 1024**2))
+            # Spilling releases the old inode pins. Authenticate
+            # the reopened payload once before decoder/serving ownership starts.
+            scan.pt(output.directory, 'weights', weights, verify_hashes=True)
+            registry._make_history_room(weights['tensor_bytes'] + 8 * metadata + 65536 + registry.current.inference.admitted_bytes)
+            with serialized_torch():
+                output.inference = _decode_banks_data(output.directory, weights, model=output.model,
+                    maximum=MAX_BANK_BYTES, budget=registry.budget, scan=scan, partial_banks=partial_banks, decodes=decodes)
+                _validate_inference_content(output.inference, {key: value for key, value in manifest.items() if key != 'weights'},
+                    model=output.model, binding=output.binding, actions=output.actions, rules=output.rules)
+            for name, original in output._held.items():
+                original.check_identity()
+                if name.endswith('.pt') and file_identity(original.identity) != scan.payloads[original.path][0]:
+                    raise ContractError('history PT inode differs from the actual decoded original')
+            output._inference_backings = _backings(output.inference)
+            output._resume_retired = True
+            output._state = 'COMMITTED'
+            return output
+        except BaseException as error:
+            retain_cleanup(output, error)
+            try:
+                output.close()
+            except BaseException as cleanup:  # noqa: BLE001 -- preserve the initiating restore failure.
+                retain_cleanup(output, cleanup)
+                error.add_note(f'historical policy cleanup remains owned ({type(cleanup).__name__})')
+            raise
+        finally:
+            scan.close()
+
     @property
     def manifest(self) -> Json:
         return json.loads(self._manifest_bytes)
@@ -201,7 +279,10 @@ class RustSavedPolicy:
     def require(self) -> None:
         if self._state != "COMMITTED":
             raise ContractError("original committed inference policy required")
-        self._commit_receipt.require(self._commit_writer, self._commit_path, self.generation_sha256)
+        if self._generation_original is None:
+            self._commit_receipt.require(self._commit_writer, self._commit_path, self.generation_sha256)
+        else:
+            self._generation_original.check_identity()
         assert self.inference is not None
         if _backings(self.inference) != self._inference_backings:
             raise ContractError("actual inference backing differs from original saved policy")
@@ -223,7 +304,7 @@ class RustSavedPolicy:
 
     def policy_binding(self) -> tuple[str, Any]:
         self.require()
-        return policy_binding_data(model=self.model, binding=self.binding, directory=self._pair.directory,
+        return policy_binding_data(model=self.model, binding=self.binding, directory=self.directory,
             manifest_digest=self.files['inference.json'], actions=self.actions, rules=self.rules)
 
     def journal_metadata(self) -> Json:
@@ -246,6 +327,8 @@ class RustSavedPolicy:
             self.inference.close()
         from gf_training.group_pack_resources import close_resources
         close_resources(self, list(self._held.values()))
+        if self._generation_original is not None:
+            self._generation_original.close()
         self._held.clear()
         self._manifest_bytes = b""
         for charge in self._charges:
@@ -279,9 +362,12 @@ class RustRunRegistry:
         self.admission, self.pool, self.budget = admission, pool, pool.budget
         self.writer, self.local, self.service = writer, local, service
         self.hpo = getattr(config, "hpo_spec", {}).get("schema_version") == 6
+        descriptor = state['effective_config'].get('hpo_spec', {}).get('training_opponents', {})
+        self.curriculum = descriptor if descriptor.get('version') == '2' else None
         self.service_id = os.urandom(16).hex()
         self.policies: dict[int, Any] = {}
         self.records: dict[int, Json] = {}
+        self.record_hashes: dict[int, str] = {}
         self.cache: dict[int, Any] = {}
         self.released_references: Json = {}
         self.pending: Any = None
@@ -318,6 +404,8 @@ class RustRunRegistry:
     def _adopt_restored_metadata(self, audit: Any) -> None:
         """Transfer existing DATA loans after adopt_restored's live-owner checks."""
         self.records = dict(audit.records)
+        if getattr(self, 'curriculum', None) is not None:
+            self.record_hashes = dict(audit.record_hashes)
         self.registry = audit.registry
         self._restored_metadata_loans, audit._loans = audit._loans, []
 
@@ -332,6 +420,7 @@ class RustRunRegistry:
         """Terminal last-use cleanup, including aliases created before adoption."""
         self.state.clear()
         self.records.clear()
+        self.record_hashes = {}
         self.registry.clear()
 
     def commit(self, pair: Any, *, controls: Json, update: Json | None, deadline: float) -> Json:
@@ -389,6 +478,8 @@ class RustRunRegistry:
                     self.directory / "updates" / update_name(generation, compressed=compressed),
                     update, deadline=deadline, immutable=True,
                     update_compression=compressed if self.hpo else None)
+            from gf_training.rust_player_lineage import validate_generation_pool
+            validate_generation_pool(row, self.state)
             validate_record_shape(row, "generation", hpo=self.hpo)
             path = self.directory / "generations" / f"{generation:06}.json"
             checksum = self.writer.write(path, row, deadline=deadline, immutable=True)
@@ -403,6 +494,8 @@ class RustRunRegistry:
             policy.commit(self.writer, path, checksum)
             policy.retire_resume()
             self.current, self.records[generation] = policy, clone(row)
+            if self.curriculum is not None:
+                self.record_hashes[generation] = checksum
             if self.pending is not None:
                 self.pending.commit_completed(policy)
                 self.pending = None
@@ -413,9 +506,65 @@ class RustRunRegistry:
 
     def binding(self, generation: int) -> tuple[str, Any]:
         self.require()
-        return self.policies[generation].policy_binding()
+        if generation in self.policies:
+            label, binding = self.policies[generation].policy_binding()
+        else:
+            row = self._retained_history(generation)
+            label, binding = policy_binding_data(model=self.local.learner.model, binding=self.config.model.inference,
+                directory=self.directory / 'artifacts' / f'{generation:06}', manifest_digest=row['inference_sha256'],
+                actions=self.config.actions, rules=self.local.learner._context.rules)
+        if self.curriculum is not None:
+            from gf_common.card_instance_collection import training_policy_label
+            label = training_policy_label(label, run_id=self.state['run_id'], checkpoint=binding.policy_options['checkpoint'])
+        return label, binding
 
-    def journal_inputs(self, bindings: Any) -> Json:
+    def _retained_history(self, generation: int) -> Json:
+        pool = self.records[self.state['updates']]['parent_controls']['snapshot_pool']
+        if self.curriculum is None or generation not in pool:
+            raise ContractError('historical policy leaves the committed opponent inventory')
+        row = self.records[generation]
+        files = self.registry['generations'][str(generation)]['files']
+        if any(files[name]['status'] != 'retained' or files[name]['sha256'] != row['artifact_files'][name]
+                for name in ('inference.json', 'weights.pt')):
+            raise ContractError('committed training opponent is no longer durably retained')
+        return row
+
+    def _make_history_room(self, demand: int) -> None:
+        """Keep current and GPU-owned inputs pinned while spilling unused RAM banks."""
+        limit = min(self.budget.limit, self.admission.observation['budget']['managed_ram_bytes'])
+        for generation, policy in sorted(self.policies.items()):
+            if self.budget.used + demand <= limit:
+                return
+            if policy is not self.current and not policy._consumers:
+                policy.close()
+                del self.policies[generation]
+        if self.budget.used + demand > limit:
+            raise ContractError('managed RAM cannot admit the required committed history bank')
+
+    def _load_policy(self, generation: int, *, deadline: float) -> Any:
+        self.require()
+        if generation not in self.policies:
+            self._retained_history(generation)
+            self.policies[generation] = RustSavedPolicy.reopen_history(self, generation, deadline=deadline)
+        return self.policies[generation]
+
+    def _execution_generations(self) -> set[int]:
+        from gf_common.training_opponents import (
+            allocate_training_opponents,
+            opponent_generation_update,
+        )
+
+        generation = self.state['updates']
+        if self.curriculum is None:
+            return set(self.records[generation]['parent_controls']['snapshot_pool']) | {generation}
+        descriptor = self.curriculum
+        quotas = allocate_training_opponents(descriptor, collection_games=self.config.hpo_spec['training_recipe']['collection_games'],
+            completed_updates=generation)
+        return {generation, *(update for role, _ in quotas if role.startswith('gen-')
+            and (update := opponent_generation_update(role, completed_updates=generation,
+                generation_interval_updates=descriptor['generation_interval_updates'])) is not None)}
+
+    def journal_inputs(self, bindings: Any, *, deadline: float | None = None) -> Json:
         from gf_models.card_instance_artifacts import EXTERNAL_INPUT_CONTRACT
         self.require()
         policies = {}
@@ -425,16 +574,43 @@ class RustRunRegistry:
             generation = int(Path(binding.policy_options["checkpoint"]).name)
             if (label, binding) != self.binding(generation):
                 raise ContractError("inference differs from actual committed policy")
-            policies[label] = self.policies[generation].journal_metadata()
+            if generation in self.policies or deadline is None:
+                policies[label] = self.policies[generation].journal_metadata()
+                continue
+            from gf_common.group_pack import MAX_JSON
+
+            # Reserve the original Journal binding without loading a distant
+            # checkpoint's tensors into RAM before its wave.
+            original = self._retained_history(generation)
+            directory = Path(binding.policy_options["checkpoint"])
+            files = []
+            with ExitStack() as stack:
+                for name in ("inference.json", "weights.pt"):
+                    file = OriginalFile(directory / name, deadline,
+                        expected_sha256=original["artifact_files"][name])
+                    stack.callback(file.close)
+                    files.append({"path": name, "sha256": file.sha256, "identity": [
+                        getattr(file.identity, field) for field in
+                        ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")]})
+                    if name == "inference.json":
+                        content = file.read(MAX_JSON)
+                        if hashlib.sha256(content).hexdigest() != file.sha256:
+                            raise ContractError("committed historical inference manifest differs")
+                        manifest = json.loads(content)
+                policies[label] = {"input_contract": EXTERNAL_INPUT_CONTRACT,
+                    "policy_options": binding.policy_options, "inference_manifest": manifest, "files": files}
         return {"input_contract": EXTERNAL_INPUT_CONTRACT, "policies": policies}
 
     def publish(self, generation: int, *, deadline: float) -> Json:
         self.require()
         if generation in self.cache:
             return clone(self.cache[generation]["publication"])
-        policy = self.policies[generation]
+        from_storage = generation not in self.policies
+        load_start = time.monotonic() if self.curriculum is not None else 0.
+        policy = self._load_policy(generation, deadline=deadline)
+        load_seconds = time.monotonic() - load_start if from_storage else 0.
         policy.require()
-        label, binding = policy.policy_binding()
+        label, binding = self.binding(generation)
         actual, token = self.admission.observation, os.urandom(16).hex()
         data = {"run_id": self.state["run_id"], "token": token, "generation": generation,
             "inference_sha256": policy.files["inference.json"], "generation_sha256": policy.generation_sha256,
@@ -451,11 +627,27 @@ class RustRunRegistry:
         acquired = self.writer.write(directory / "acquisition.json",
             {"schema_version": 1, "kind": "rust-player-cache-acquisition-v1", "binding": data},
             deadline=deadline, immutable=True)
+        owner.update(directory=directory, acquisition_sha256=acquired, publication_sha256=None)
         self.registry["service_references"][token] = {"binding": clone(data), "acquisition_sha256": acquired,
             "publication_sha256": None, "release_sha256": None, "status": "acquired"}
         self.writer.write(self.directory / "artifact-registry.json", self.registry, deadline=deadline)
         try:
-            self.service.publish_banks(policy.model, policy.binding, policy.inference, policy.files["inference.json"])
+            checkpoint = policy.files["inference.json"]
+            placement = "loaded"
+            copy_start = time.monotonic() if self.curriculum is not None else 0.
+            if self.curriculum is not None and checkpoint in self.service.references:
+                if not any(other is not owner and other["publication"] is not None
+                           and other["binding"]["inference_sha256"] == checkpoint for other in self.cache.values()):
+                    raise ContractError("resident checkpoint has no published logical owner")
+                placement = "shared-resident"
+            elif self.curriculum is not None and self.service.reattach_parked_checkpoint(checkpoint):
+                placement = "parked-resident"
+            else:
+                rebindings = self.service._slot_rebindings if self.curriculum is not None else 0
+                self.service.publish_banks(policy.model, policy.binding, policy.inference, checkpoint)
+                if self.curriculum is not None and self.service._slot_rebindings > rebindings:
+                    placement = "copied-in-place"
+            serving_seconds = time.monotonic() - copy_start if self.curriculum is not None else 0.
             assert policy.inference is not None
             ack = {"schema_version": 1, "kind": "rust-player-cache-publication-ack-v1",
                 "invocation_id": actual["invocation_id"], "service_id": self.service_id,
@@ -463,6 +655,11 @@ class RustRunRegistry:
                 "ordinal": self.service.registry.publications, "cache_identity": data["cache_identity"],
                 "source_binding_sha256": digest(data),
                 "weights_bytes": sum(policy.inference.array(name).nbytes for name in policy.inference.names)}
+            if self.curriculum is not None:
+                ack.update(placement=placement, source_tier="storage" if from_storage else "ram",
+                    checkpoint_read_bytes=policy.manifest["weights"]["size"] if from_storage else 0,
+                    load_seconds=load_seconds, serving_seconds=serving_seconds,
+                    copied_tensor_bytes=ack["weights_bytes"] if placement in ("copied-in-place", "loaded") else 0)
             publication = {"schema_version": 1, "kind": "rust-player-cache-publication-v1",
                 "acquisition_sha256": acquired, "ordinal": ack["ordinal"], "checkpoint": ack["checkpoint"],
                 "generation": generation, "source_binding_sha256": digest(data), "ack": ack, "ack_sha256": digest(ack)}
@@ -498,6 +695,24 @@ class RustRunRegistry:
                     torch.cuda.synchronize(self.service.device)
             if checkpoint in self.service.registry.networks or checkpoint in self.service.references:
                 raise ContractError('actual immutable cache entry remains present')
+            if owner["publication"] is None:
+                # Failed acquisitions can release actual memory but never attest a
+                # successful publication. Cold qualification rejects abandoned rows.
+                if not self.failed or self.curriculum is None:
+                    raise ContractError("cache retirement has no completed publication")
+                if owner.get("acquisition_sha256") is None:
+                    raise ContractError("uncertain original cache acquisition")
+                evidence = {"schema_version": 2, "kind": "rust-player-aborted-cache-publication-v2",
+                    "binding": data, "acquisition_sha256": owner["acquisition_sha256"],
+                    "service_retirement_sha256": service_retirement_sha256,
+                    "consumer_settlement_sha256": consumer_settlement_sha256, "gpu_fenced": True}
+                checksum = self.writer.write(owner["directory"] / "release.json", evidence,
+                    deadline=deadline, immutable=True)
+                self.registry["service_references"][data["token"]].update(status="abandoned", release_sha256=checksum)
+                self.writer.write(self.directory / "artifact-registry.json", self.registry, deadline=deadline)
+                owner["lease"].close(owner)
+                releases[data["token"]] = checksum
+                continue
             evidence = {'schema_version': 1, 'kind': 'rust-player-cache-retirement-ack-v1',
                 'invocation_id': actual['invocation_id'], 'service_id': self.service_id,
                 'checkpoint': checkpoint, 'cache_identity': data['cache_identity'],
@@ -515,6 +730,8 @@ class RustRunRegistry:
             self.writer.write(self.directory / 'artifact-registry.json', self.registry, deadline=deadline)
             owner['lease'].close(owner)
             releases[data['token']] = checksum
+        if getattr(self.service, "reuse_slots", False):
+            self.service.release_vacant_slots()
         if any(owner.phase != 'complete' for owner in self._retirement_owners):
             raise ContractError('artifact retirement remains quarantined')
         for policy in self.policies.values():
@@ -540,10 +757,15 @@ class RustRunRegistry:
             raise ContractError('HPO retention requires its exact spec6 recipe')
         self._retain_inference_cache(runtime, consumer_settlement_sha256=consumer_settlement_sha256, deadline=deadline)
         self._retain_artifact_files(deadline=deadline)
+        if self.curriculum is not None:
+            self._make_history_room(0)
 
-    def _retain_inference_cache(self, runtime: Any, *, consumer_settlement_sha256: str, deadline: float) -> None:
+    def _retain_inference_cache(self, runtime: Any, *, consumer_settlement_sha256: str, deadline: float,
+                                keep: set[int] | None = None,
+                                resident_wave_path: str | None = None) -> None:
         generation = self.state['updates']
-        keep = set(self.records[generation]['parent_controls']['snapshot_pool']) | {generation}
+        if keep is None:
+            keep = self._execution_generations()
         for number in tuple(self.cache):
             if number in keep:
                 continue
@@ -552,18 +774,25 @@ class RustRunRegistry:
             if policy._consumers != {owner['lease']}:
                 raise ContractError('actual Source/snapshot consumers remain before cache eviction')
             checkpoint = data['inference_sha256']
-            self.service.evict(checkpoint, dispatcher=runtime.dispatcher)
-            with serialized_torch():
-                if self.service.device != 'cpu':
-                    import torch
-                    torch.cuda.synchronize(self.service.device)
-            if checkpoint in self.service.registry.networks:
-                raise ContractError('actual evicted inference cache entry remains present')
+            alias = next((item['binding']['token'] for other, item in self.cache.items()
+                if other != number and item['binding']['inference_sha256'] == checkpoint), None)
+            if alias is None:
+                self.service.evict(checkpoint, dispatcher=runtime.dispatcher,
+                    **({"keep_slot": True} if getattr(self.service, "reuse_slots", False) else {}))
+                if checkpoint in self.service.registry.networks:
+                    raise ContractError('actual evicted inference cache entry remains present')
+            elif self.curriculum is None or checkpoint not in self.service.registry.networks:
+                raise ContractError("invalid shared snapshot residency")
             evidence = {'schema_version': 1, 'kind': 'rust-player-cache-eviction-ack-v1',
                 'invocation_id': self.admission.observation['invocation_id'], 'service_id': self.service_id,
                 'checkpoint': checkpoint, 'cache_identity': data['cache_identity'],
                 'active_policy_references': 0, 'native_pending': 0, 'started_producers': 0,
                 'consumer_settlement_sha256': consumer_settlement_sha256, 'entry_absent': True}
+            if alias is not None:
+                evidence.update(schema_version=2, kind="rust-player-cache-alias-release-v2",
+                    entry_absent=False, remaining_reference=alias)
+            if resident_wave_path is not None:
+                evidence["resident_wave_path"] = resident_wave_path
             release = {'schema_version': 1, 'kind': 'rust-player-cache-release-v1', 'binding': data,
                 'acquisition_sha256': owner['acquisition_sha256'], 'publication_sha256': owner['publication_sha256'],
                 'evidence': evidence, 'evidence_sha256': digest(evidence)}
@@ -573,8 +802,10 @@ class RustRunRegistry:
             self.writer.write(self.directory / 'artifact-registry.json', self.registry, deadline=deadline)
             self.released_references[data['token']] = checksum
             owner['lease'].close(owner)
-            policy.close()
-            del self.cache[number], self.policies[number]
+            del self.cache[number]
+            if self.curriculum is None or number not in self.records[generation]['parent_controls']['snapshot_pool']:
+                policy.close()
+                del self.policies[number]
 
 
     def _retain_artifact_files(self, *, deadline: float) -> None:
@@ -582,10 +813,14 @@ class RustRunRegistry:
         self.require()
         pending = [self.pending.parent.generation] if self.pending is not None else []
         protected = protected_files(self.records, self.registry, generation=self.state['updates'],
-            operating=self.config.hpo_spec['operating'] if self.hpo else None, pending=pending)
+            operating=self.config.hpo_spec['operating'] if self.hpo else None, pending=pending,
+            curriculum=self.curriculum)
+        logical_pool = (set(self.records[self.state['updates']]['parent_controls']['snapshot_pool']) | {self.state['updates']}
+            if self.curriculum is not None else None)
         for generation, policy in tuple(self.policies.items()):
             policy.retire_resume()
-            if not (set(payload_files(policy.manifest['weights'], 'weights')) | {'inference.json'}) <= protected[generation]:
+            if (logical_pool is not None and generation not in logical_pool
+                    or not (set(payload_files(policy.manifest['weights'], 'weights')) | {'inference.json'}) <= protected[generation]):
                 if policy._consumers:
                     protected[generation].update(self.records[generation]['artifact_files'])
                 else:

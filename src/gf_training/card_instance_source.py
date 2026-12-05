@@ -367,23 +367,30 @@ PROJECTION_KEYS = {'recipe', 'parent_run_id', 'batch_id', 'collection_generation
                    'numeric_files_sha256', 'source_correspondence'}
 
 
-def frozen_linkage(state: Json, directory: Path, generation: int, groups: Any, registry: Any) -> Json:
+def frozen_linkage(state: Json, directory: Path, generation: int, groups: Any, registry: Any,
+                   *, schedule_schema: int = 4) -> Json:
+    from gf_common.schedule import episode_seats
+
+    schedule = serialize_schedule(groups, schedule_schema)
     return {'parent_run_id': state['run_id'], 'parent_run_path': str(directory),
         'batch_id': f'batch-{generation:06}', 'collection_generation': generation,
-        'learner_seats': {spec.episode_id: spec.learner_viewer for group in groups for spec in group.episodes},
-        'schedule_digest': digest(serialize_schedule(groups, 4)),
+        'learner_seats': {spec['episode_id']: episode_seats(spec, schema=schedule_schema)
+                          for group in schedule for spec in group['episodes']},
+        'schedule_digest': digest(schedule),
         'policy_registry_digest': digest({key: asdict(value) for key, value in registry.items()})}
 
 
 def _game_header(header: Json, manifest: Json, episode: Json, spec: Json,
                  actions: ActionConfigV3, viewer: int) -> None:
+    schedule_label = spec['policies'][viewer - 1]
+    explicit = manifest.get('schedule_schema_version') == 5
     if (header.get('run_id') != manifest['run_id'] or header.get('episode_id') != spec['episode_id']
             or header.get('viewer') != viewer or header.get('game_id') != episode['game_id']
-            or header.get('policy') != spec['policies'][viewer - 1]
             or header.get('sampling_seed') != spec['sampling_seeds'][viewer - 1]):
         raise ContractError('original game participant identity/stream mismatch')
-    binding = closed(manifest['policy_bindings'][header['policy']], {'model_id', 'policy_options'})
-    if header['model_id'] != binding['model_id']:
+    binding = closed(manifest['policy_bindings'][schedule_label], {'model_id', 'policy_options'})
+    if (header['model_id'] != binding['model_id']
+            or (not explicit or binding['model_id'] not in ('mlp', 'gru', 'transformer')) and header['policy'] != schedule_label):
         raise ContractError('original game model identity mismatch')
     index = next(index for index, group in enumerate(manifest['schedule']) if any(row['episode_id'] == spec['episode_id'] for row in group['episodes']))
     if canonical(header.get('runtime_evidence')) != canonical(manifest['runtime_evidence'][index]):
@@ -399,8 +406,12 @@ def _game_header(header: Json, manifest: Json, episode: Json, spec: Json,
         if header['model_version'] != '1' or header['policy'] != binding['model_id'] + '-card-instance-v2':
             raise ContractError('original baseline identity mismatch')
     else:
-        raw = manifest['neural_inputs']['policies'][header['policy']]
+        raw = manifest['neural_inputs']['policies'][schedule_label]
         safe, label = validate_neural_metadata(raw, actions=actions, rules=card_instance_rules())
+        if explicit:
+            from gf_common.card_instance_collection import training_policy_label
+            if schedule_label != training_policy_label(label, run_id=manifest['run_id'], checkpoint=safe['checkpoint']):
+                raise ContractError('original training schedule policy differs from the committed update alias')
         model4 = manifest['schema_version'] in (6, 7, 8, 9, 11, 13)
         if model4:
             # Inference5 is written by atomic_json's canonical UTF-8+newline
@@ -617,11 +628,16 @@ def validate_owned_collection(plan: CollectionPlan, ledger: Any, *, max_owned_by
 
 
 def _check_collection_parent(manifest: Json, state: Json, plan: CollectionPlan) -> None:
+    from gf_common.training_opponents import training_opponents
+
+    descriptor = training_opponents(state['effective_config'])
+    schema = 5 if descriptor is not None and descriptor['version'] == '2' else 4
     if (canonical(manifest['config']) != canonical(state['effective_config']) or manifest['config_hash'] != state['config_sha256']
             or canonical(manifest.get('inputs')) != canonical(state['config_inputs'])
             or canonical(manifest.get('code')) != canonical(state['identity']['code'])
             or canonical(manifest['linkage']) != canonical(plan.linkage)
-            or canonical(manifest['schedule']) != canonical(serialize_schedule(plan.groups, 4))
+            or manifest.get('schedule_schema_version', 4) != schema
+            or canonical(manifest['schedule']) != canonical(serialize_schedule(plan.groups, schema))
             or canonical(manifest['policy_bindings']) != canonical({key: asdict(value) for key, value in plan.bindings.items()})):
         raise ContractError('original game collection differs from frozen parent/plan')
     integration = state['identity']['integration']
@@ -1231,11 +1247,11 @@ def _open_batch(plan: CollectionPlan, state: Json, records: list[Json], controls
             else:
                 original = _SourceOwner(plan.output, settings, deadline, extra_owned_bytes=controls.retained + extra_owned_bytes,
                                         max_owned_bytes=max_owned_bytes)
-            role_options = {}
+            role = None
             if hpo:
                 from gf_common.card_instance_collection import hpo_batch_role
-                role_options['_game_role'] = hpo_batch_role(hpo_spec(state)['training_recipe']['collection_games'])
-            collection = _inspect_component_collection(original, actions, 'train', _game=True, **role_options)
+                role = hpo_batch_role(hpo_spec(state)['training_recipe']['collection_games'])
+            collection = _inspect_component_collection(original, actions, 'train', _game=True, _game_role=role)
             snapshot = _SourceSnapshot(collection, original, _owned_bytes((collection.episodes, collection._manifest, collection._proof, original.files, original.inventories)))
             _check_collection_parent(collection.manifest, state, plan)
             seats = plan.linkage['learner_seats']

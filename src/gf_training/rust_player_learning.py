@@ -674,10 +674,15 @@ class RustGameOperations:
             local = LocalGameLearner(config.model.architecture(layout=layout), config.training.seeds[0],
                 binding, state['resume_identity'], actions=config.actions, rules=card_instance_rules(),
                 admission=self.admission, device_account=self.device_account)
-        # Five fixed normal pool policies + current + the newly prepared next
-        # generation. This is cache occupancy, not per-thread/process memory.
+        cache_entries = config.hpo_spec['operating']['opponent_pool_size'] + 2 if self._is_hpo else 7
+        opponents = config.hpo_spec.get("training_opponents", {}) if self._is_hpo else {}
+        if opponents.get("version") == "2":
+            # Each selected distance can serve one distinct history, irrespective
+            # of its age. Current and newly published policies overlap at commit.
+            cache_entries = 2 + sum(name.startswith("gen-") and weight != "0"
+                for name, weight in opponents["weights"].items())
         service = RustPlayerInference(device=config.model.inference.device,
-            cache_entries=config.hpo_spec['operating']['opponent_pool_size'] + 2 if self._is_hpo else 7,
+            cache_entries=cache_entries,
             cache_weight_bytes=self.admission.observation['budget']['managed_ram_bytes']
                 if config.model.inference.device == 'cpu' else self.admission.observation['budget']['managed_cuda_bytes'],
             visibility=config.model.cuda_visible_devices, device_account=self.device_account,
@@ -1133,11 +1138,12 @@ def run_ordinary(control: Any, operation: Json, *, loaded: Any) -> Json:
 def run_hpo(control: Any, operation: Json, *, loaded: Any,
             _campaign_parent_scope: Any = None, _campaign_owner: Any = None,
             _campaign_admitted: Any = None,
+            _live_checkpoint: Any = None,
             _progress_factory: Callable[[Any], ProgressCallback] | None = None) -> Json:
     """Fixed internal Model4 entry under actual global HPO admission."""
     return _run_local(control, operation, loaded=loaded, hpo=True,
         _campaign_parent_scope=_campaign_parent_scope, _campaign_owner=_campaign_owner,
-        _campaign_admitted=_campaign_admitted, _progress_factory=_progress_factory)
+        _campaign_admitted=_campaign_admitted, _live_checkpoint=_live_checkpoint, _progress_factory=_progress_factory)
 
 
 @contextmanager
@@ -1203,6 +1209,7 @@ def _configure_device_environment(config: Any) -> bool:
 def _run_local(control: Any, operation: Json, *, loaded: Any, hpo: bool,
                _campaign_parent_scope: Any = None, _campaign_owner: Any = None,
                _campaign_admitted: Any = None,
+               _live_checkpoint: Any = None,
                _progress_factory: Callable[[Any], ProgressCallback] | None = None) -> Json:
     from gf_simulator_client.performance_diagnostics import host_diagnostics, transition_phase
     performance = host_diagnostics()
@@ -1262,7 +1269,6 @@ def _run_local(control: Any, operation: Json, *, loaded: Any, hpo: bool,
         scope = nullcontext(None) if inherited else run_lock(parent)
     ops: Any = None
     admission: Any = None
-    admitted_sequence: int | None = None
     application_error: BaseException | None = None
     application_clean = False
     prepare_attempted = cleanup_attempted = False
@@ -1274,10 +1280,11 @@ def _run_local(control: Any, operation: Json, *, loaded: Any, hpo: bool,
             if campaign_mode:
                 admission.require()
                 _campaign_admitted(admission)  # Actual ACK only; callback cannot create admission.
-            admitted_sequence = control._next_sequence
             ops = RustHpoOperations(control, loaded, admission) if hpo else RustGameOperations(control, loaded, admission)
             ops._outgoing_owner = outgoing
             ops._progress_factory = _progress_factory
+            if hpo:
+                ops.live_checkpoint = _live_checkpoint
             try:
                 report = asyncio.run(_run_ppo(loaded, ops.collect, parent,
                     mode=request['mode'], pause_after_update=request['pause_after_update'], _game_ops=ops))
@@ -1308,11 +1315,11 @@ def _run_local(control: Any, operation: Json, *, loaded: Any, hpo: bool,
         if (campaign_mode and application_error is error and application_clean and not prepare_attempted
                 and cleanup_attempted and admission is not None and not control._prepared and not control._terminal
                 and not control._closed and control._phase == 'training' and not control._parent_borrowers
-                and control._next_sequence == admitted_sequence and not ops.writer.failed and not ops.writer._uncertain_closes):
+                and not ops.writer.failed and not ops.writer._uncertain_closes):
             try:
-                admission.require()
-                checksum = control.training_failed(admission, 'Training application error; no Source or retirement qualification')
-                vars(primary)['rust_player_training_failure_sha256'] = checksum
+                if control.training_failure_is_settled(admission):
+                    checksum = control.training_failed(admission, 'Training application error; no Source or retirement qualification')
+                    vars(primary)['rust_player_training_failure_sha256'] = checksum
             except BaseException as report_error:  # noqa: BLE001 -- unknown ACK cannot replace/retry the original error
                 vars(primary)['rust_player_failure_report_error'] = report_error
         if primary is error:
@@ -1425,12 +1432,24 @@ class RustHpoOperations(RustGameOperations):
         if self._progress is not None:
             observe(self._progress, {'phase': phase, **facts})
 
-    def groups(self, config: Any, generation: int, label: str, snapshots: tuple[str, ...], rng: Any) -> Any:
+    def groups(self, config: Any, generation: int, label: str,
+               snapshots: tuple[str, ...] | dict[int, str], rng: Any) -> Any:
         from dataclasses import asdict
 
-        from gf_common.training_opponents import training_opponents
-        from gf_training.hpo_collection import training_groups_hpo, training_groups_hpo_refresh
+        from gf_common.training_opponents import refresh_opponent, training_opponents
+        from gf_training.hpo_collection import (
+            training_groups_hpo,
+            training_groups_hpo_generations,
+            training_groups_hpo_refresh,
+        )
         mixed = training_opponents(asdict(config))
+        if mixed is not None and mixed['version'] == '2':
+            assert isinstance(snapshots, dict)
+            refresh_label, _ = refresh_opponent(config.actions, mixed)
+            return training_groups_hpo_generations(config.training.seeds[0], generation, label, snapshots,
+                collection_games=config.hpo_spec['training_recipe']['collection_games'], training_opponents=mixed,
+                baselines={'heuristic': 'heuristic-card-instance-v2', 'heuristic_refresh': refresh_label})
+        assert isinstance(snapshots, tuple)
         if mixed is not None:
             return training_groups_hpo_refresh(config.training.seeds[0], generation, label, snapshots, rng,
                 collection_games=config.hpo_spec['training_recipe']['collection_games'],
@@ -1439,8 +1458,11 @@ class RustHpoOperations(RustGameOperations):
             collection_games=config.hpo_spec['training_recipe']['collection_games'])
 
     def linkage(self, state: Json, directory: Path, generation: int, groups: Any, bindings: Any) -> Json:
+        from gf_common.card_instance_collection import hpo_recipe_role
         from gf_common.hpo import selection_context
-        link = super().linkage(state, directory, generation, groups, bindings)
+        from gf_training.card_instance_source import frozen_linkage
+        schema = hpo_recipe_role(self.config.hpo_spec['training_recipe']).schedule_schema
+        link = frozen_linkage(state, directory, generation, groups, bindings, schedule_schema=schema)
         link['selection_context'] = selection_context(decision_budget=self.config.hpo_spec['decision_budget'],
             used_before=state['used_decisions'], learning_seed=state['seed'], batch=generation)
         return link

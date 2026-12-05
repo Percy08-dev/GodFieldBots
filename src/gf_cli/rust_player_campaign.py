@@ -402,6 +402,7 @@ def prepare_campaign(loaded: LoadedHPOConfig, directory: Path, *, mode: str,
         _capture_clock,
         check_native_collection_storage,
         require_native_hpo_action_profile,
+        require_native_hpo_curriculum,
         require_native_hpo_model,
         require_native_hpo_storage,
     )
@@ -436,6 +437,7 @@ def prepare_campaign(loaded: LoadedHPOConfig, directory: Path, *, mode: str,
         native = binary_identity()
     require_native_hpo_action_profile(loaded.base.config.actions, native['build'])
     require_native_hpo_model(config.model, native['build'])
+    require_native_hpo_curriculum(loaded.effective.get('training_opponents'), native['build'])
     require_native_hpo_storage(config.storage, native)
     if (config.checkpoint_evaluation is not None
             and native['build'].get('card_instance_hpo_checkpoint_evaluation') != 'hpo-checkpoint-evaluation-v1'):
@@ -702,6 +704,9 @@ def dispatch_campaign_training(control: Any, store: Any, study: Any, proposal: A
     if time.monotonic() >= soft:
         raise TimeoutError('original soft campaign dispatch boundary reached')
     checkpoint = study.loaded.config.checkpoint_evaluation
+    live_validation = materialized.config.hpo_spec.get('training_opponents', {}).get('version') == '2'
+    if live_validation and resume:
+        raise ContractError('live v2 validation stays in the original training invocation')
     if resume and (checkpoint is None or not checkpoint.enabled):
         raise ContractError('campaign seed resume requires its scheduled checkpoint program')
     companion = SimpleNamespace(manifest={'executable_sha256': hashlib.sha256(
@@ -733,7 +738,7 @@ def dispatch_campaign_training(control: Any, store: Any, study: Any, proposal: A
             original_deadlines, binding = origin['deadlines'], clock['clock_binding']
             current = paused['updates']
         milestone = (next((g for g in checkpoint.updates if g > current), None)
-            if checkpoint is not None and checkpoint.enabled else None)
+            if checkpoint is not None and checkpoint.enabled and not live_validation else None)
         packet = _publish_campaign_training(store, owner, materialized=materialized, context=context,
             proposal_no=actual.number, learning_seed=learning_seed, session=session,
             clock_binding=binding, runtime_binding_sha256=digest(bound), pause_after_update=milestone,
@@ -745,9 +750,16 @@ def dispatch_campaign_training(control: Any, store: Any, study: Any, proposal: A
             raise ContractError('actual bound operation ACK differs from published training')
         _observe_campaign_run(progress, study.loaded.config, run_id=context['run_id'], seed=learning_seed,
             proposal_no=actual.number, state=paused, phase='startup', run_status='running')
+        if live_validation:
+            from gf_cli.rust_player_evaluation import LiveRustValidation
+
+            live_checkpoint = LiveRustValidation(store, study.loaded, study.manifest, actual, progress=progress)
+        else:
+            live_checkpoint = None
         return run_hpo(control, control.operation, loaded=packet['loaded'],
             _campaign_parent_scope=scope, _campaign_owner=owner,
             _campaign_admitted=lambda admission: _admission_cursor(control, store, packet, admission),
+            **({} if live_checkpoint is None else {'_live_checkpoint': live_checkpoint}),
             _progress_factory=None if progress is None else lambda _ownership: progress)
     except BaseException as error:
         try:
@@ -1128,6 +1140,7 @@ def _verify_campaign_history(control: Any, store: Any, study: Any, *, hard_finis
     from gf_training.rust_player_supervision import read_control_record
     _campaign_context(control, store, study)
     loaded, campaign = study.loaded, study.manifest
+    live_validation = loaded.effective.get('training_opponents', {}).get('version') == '2'
     checked: set[tuple[int, int]] = set()
     paused_seeds: set[tuple[int, int]] = set()
     terminal_seeds: set[tuple[int, int]] = set()
@@ -1154,9 +1167,9 @@ def _verify_campaign_history(control: Any, store: Any, study: Any, *, hard_finis
             terminal_seeds.add(seed_key)
             checkpoint = loaded.config.checkpoint_evaluation
             folder = f'proposals/{seed_key[0]:06}/seeds/{seed_key[1]}'
-            if (checkpoint is not None and checkpoint.enabled
+            if ((live_validation or checkpoint is not None and checkpoint.enabled)
                     and disposition['classification'] == 'healthy_incomplete'
-                    and not store.exists(folder + '/best-checkpoint.json')):
+                    and (live_validation or not store.exists(folder + '/best-checkpoint.json'))):
                 from gf_cli.hpo_evaluation import persist_best_checkpoint
                 from gf_training.rust_player_lineage import validate_completion
 
@@ -1232,8 +1245,8 @@ def _verify_campaign_history(control: Any, store: Any, study: Any, *, hard_finis
                 verify_rust_evaluation_history(store, loaded, campaign, proposal, seed, control=control,
                     deadline=_audit_deadline(loaded, hard_finish))
                 checkpoint = loaded.config.checkpoint_evaluation
-                if (checkpoint is not None and checkpoint.enabled
-                        and not store.exists(folder + '/best-checkpoint.json')):
+                if ((live_validation or checkpoint is not None and checkpoint.enabled)
+                        and (live_validation or not store.exists(folder + '/best-checkpoint.json'))):
                     _index_final_checkpoint(store, loaded, campaign, proposal,
                         store.get(folder + '/training.json')[0], store.get(name)[0], hard_finish=hard_finish)
         elif parts[4] in ('source-validation.json', 'training-gpu-termination.json') and not store.exists(folder + '/training.json'):
@@ -1287,7 +1300,12 @@ def _drive_campaign(control: Any, store: Any, study: Any, imports: tuple[Any, ..
     from gf_cli.hpo_campaign import campaign_requests
     from gf_cli.hpo_config import materialize_hpo_run
     from gf_cli.hpo_evaluation import aggregate_trial_evaluation
-    from gf_cli.rust_player_evaluation import evaluate_rust_seed, verify_rust_training_history
+    from gf_cli.rust_player_evaluation import (
+        _FinalEvaluationDeferred,
+        evaluate_rust_seed,
+        final_evaluation_fits,
+        verify_rust_training_history,
+    )
     loaded, campaign = study.loaded, study.manifest
     for number, (slot, kind, requested) in enumerate(campaign_requests(loaded.config, imports)):
         if time.monotonic() >= soft_finish:
@@ -1330,15 +1348,22 @@ def _drive_campaign(control: Any, store: Any, study: Any, imports: tuple[Any, ..
                 return None  # Prepared: only Native reap followed by a NEW cold host may continue.
             training = verify_rust_training_history(store, loaded, campaign, proposal, seed, control=control,
                 deadline=_audit_deadline(loaded, hard_finish))
-            if time.monotonic() >= soft_finish:
+            started = time.monotonic()
+            live_validation = loaded.effective.get('training_opponents', {}).get('version') == '2'
+            if started >= soft_finish or live_validation and not final_evaluation_fits(
+                    started=started, wall_seconds=loaded.config.run_wall_seconds,
+                    soft_finish=soft_finish, hard_finish=hard_finish):
                 return _finish_campaign_result(control, store, study, status='session_boundary')
             if progress is not None:
                 _observe_campaign_run(progress, loaded.config, run_id=training['run_id'], seed=seed,
                     proposal_no=proposal.number, state=training, phase='evaluate', run_status='complete',
                     generation=training['generation'], evaluation_kind='final')
-            evaluation = asyncio.run(evaluate_rust_seed(store, loaded, campaign, proposal, training, control=control,
-                output=store.directory / 'evaluations' / str(uuid.uuid4()), soft_finish=soft_finish, hard_finish=hard_finish,
-                **_evaluation_progress_args(progress)))
+            try:
+                evaluation = asyncio.run(evaluate_rust_seed(store, loaded, campaign, proposal, training, control=control,
+                    output=store.directory / 'evaluations' / str(uuid.uuid4()), soft_finish=soft_finish, hard_finish=hard_finish,
+                    **_evaluation_progress_args(progress)))
+            except _FinalEvaluationDeferred:
+                return _finish_campaign_result(control, store, study, status='session_boundary')
             _index_final_checkpoint(store, loaded, campaign, proposal, training, evaluation, hard_finish=hard_finish)
         aggregate = aggregate_trial_evaluation(store, loaded, campaign, proposal,
             deadline=_audit_deadline(loaded, hard_finish), control=control)
@@ -1350,7 +1375,8 @@ def _drive_campaign(control: Any, store: Any, study: Any, imports: tuple[Any, ..
 def _index_final_checkpoint(store: Any, loaded: LoadedHPOConfig, campaign: Json, proposal: Any,
                             training: Json, evaluation: Json, *, hard_finish: float) -> None:
     checkpoint = loaded.config.checkpoint_evaluation
-    if checkpoint is not None and checkpoint.enabled:
+    if (checkpoint is not None and checkpoint.enabled
+            or loaded.effective.get('training_opponents', {}).get('version') == '2'):
         from gf_cli.hpo_evaluation import persist_best_checkpoint
 
         persist_best_checkpoint(store, loaded, campaign, proposal, training['training_seed'],
@@ -1393,7 +1419,12 @@ def _continue_cold_campaign(control: Any, store: Any, study: Any, *, soft_finish
     import asyncio
 
     from gf_cli.config import load_rust_player_effective
-    from gf_cli.rust_player_evaluation import evaluate_rust_seed, persist_rust_training_receipt
+    from gf_cli.rust_player_evaluation import (
+        _FinalEvaluationDeferred,
+        evaluate_rust_seed,
+        final_evaluation_fits,
+        persist_rust_training_receipt,
+    )
     from gf_common.rust_player import deadline_seconds
     from gf_training.rust_player_completion import (
         ColdFinalizedRustInvocation,
@@ -1406,6 +1437,7 @@ def _continue_cold_campaign(control: Any, store: Any, study: Any, *, soft_finish
     loaded = load_rust_player_effective(Path(control.operation['config_path']), expected_sha256=control.operation['config_sha256'])
     result = finalize_cold(control, control.cold, loaded=loaded)
     try:
+        live_validation = study.loaded.effective.get('training_opponents', {}).get('version') == '2'
         if type(result) is ColdFinalizedRustInvocation:
             checkpoint = study.loaded.config.checkpoint_evaluation
             generation = result.completion['committed_update']
@@ -1448,11 +1480,11 @@ def _continue_cold_campaign(control: Any, store: Any, study: Any, *, soft_finish
                     seed=awaiting['learning_seed'], proposal_no=proposal.number, state=result._validated_state,
                     phase='cleanup', run_status=result.completion['state'])
             after_ack = None
-            if checkpoint is not None and checkpoint.enabled:
+            if live_validation or checkpoint is not None and checkpoint.enabled:
                 from gf_cli.hpo_evaluation import persist_best_checkpoint
 
                 def report_cap() -> None:
-                    if (generation in checkpoint.updates
+                    if (not live_validation and checkpoint is not None and generation in checkpoint.updates
                             and result._validated_state is not None
                             and result._validated_state['stop_reason'] == 'update_cap'):
                         _evaluate_closed_checkpoint(control, store, study, proposal, result, awaiting,
@@ -1472,15 +1504,25 @@ def _continue_cold_campaign(control: Any, store: Any, study: Any, *, soft_finish
         training = persist_rust_training_receipt(store, study.loaded, study.manifest, proposal,
             training_seed=awaiting['learning_seed'], run_id=awaiting['run_id'], directory=Path(awaiting['run_path']),
             termination=control.cold.physical_termination, deadline=_audit_deadline(study.loaded, hard_finish), completion=result)
-        if time.monotonic() < soft_finish:
+        started = time.monotonic()
+        if started < soft_finish and (not live_validation or final_evaluation_fits(
+                started=started, wall_seconds=study.loaded.config.run_wall_seconds,
+                soft_finish=soft_finish, hard_finish=hard_finish)):
             if progress is not None:
                 _observe_campaign_run(progress, study.loaded.config, run_id=training['run_id'],
                     seed=training['training_seed'], proposal_no=proposal.number, state=training,
                     phase='evaluate', run_status='complete', generation=training['generation'], evaluation_kind='final')
-            evaluation = asyncio.run(evaluate_rust_seed(store, study.loaded, study.manifest, proposal, training, control=control,
-                output=store.directory / 'evaluations' / str(uuid.uuid4()), soft_finish=soft_finish,
-                hard_finish=hard_finish, completion=result, **_evaluation_progress_args(progress)))
-            _index_final_checkpoint(store, study.loaded, study.manifest, proposal, training, evaluation, hard_finish=hard_finish)
+            try:
+                evaluation = asyncio.run(evaluate_rust_seed(store, study.loaded, study.manifest, proposal, training, control=control,
+                    output=store.directory / 'evaluations' / str(uuid.uuid4()), soft_finish=soft_finish,
+                    hard_finish=hard_finish, completion=result, **_evaluation_progress_args(progress)))
+            except _FinalEvaluationDeferred:
+                if progress is not None:
+                    _observe_campaign_run(progress, study.loaded.config, run_id=training['run_id'],
+                        seed=training['training_seed'], proposal_no=proposal.number, state=training,
+                        phase='cleanup', run_status='complete')
+            else:
+                _index_final_checkpoint(store, study.loaded, study.manifest, proposal, training, evaluation, hard_finish=hard_finish)
         else:
             if progress is not None:
                 _observe_campaign_run(progress, study.loaded.config, run_id=training['run_id'],

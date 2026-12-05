@@ -358,6 +358,20 @@ impl Namespace {
             .join(text(&admission["ticket"])?)
             .join("termination.json"))
     }
+    pub fn live_admission(&self, local: &Value) -> Result<&Value> {
+        let admission = self.admission.as_ref().ok_or_else(|| invalid("global admission missing"))?;
+        let ticket = text(&admission["ticket"])?;
+        let path = self.root.join("jobs").join(ticket);
+        let (original, _) = read_owned(&path.join("admission.json"), None)?;
+        let (current, _) = read_owned(&self.root.join("current.json"), None)?;
+        if &original != admission || &admission["host_admission"] != local
+            || current != json!({"schema_version":1,"ticket":ticket,"admission_sha256":digest(admission)})
+            || path.join("termination.json").exists()
+        {
+            return Err(invalid("original live global admission changed"));
+        }
+        Ok(admission)
+    }
     pub fn confirm(&self, exit_record: &Value, actual: &Retirement) -> Result<Value> {
         let a = self
             .admission

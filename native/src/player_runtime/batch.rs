@@ -54,16 +54,91 @@ struct Pending {
     batch: Option<u64>,
     handle: RequestHandle,
 }
+#[derive(Default)]
+struct FormationQueue {
+    tokens: VecDeque<u64>,
+    deadline: Option<f64>,
+}
+
+struct RequestQueues {
+    partitioned: bool,
+    lanes: Vec<FormationQueue>,
+}
+impl RequestQueues {
+    fn new(partitioned: bool) -> Self {
+        Self { partitioned, lanes: vec![FormationQueue::default()] }
+    }
+
+    fn push(&mut self, token: u64, pending: &HashMap<u64, Pending>, wait: f64) -> usize {
+        let request = &pending[&token];
+        let index = if self.partitioned {
+            let id = &request.identity;
+            let matching = self.lanes.iter().position(|lane| lane.tokens.front().is_some_and(|k| {
+                let head = &pending[k].identity;
+                head.epoch == id.epoch && head.checkpoint == id.checkpoint
+                    && head.run == id.run && head.trial == id.trial
+            }));
+            matching.or_else(|| self.lanes.iter().position(|lane| lane.tokens.is_empty()))
+                .unwrap_or(self.lanes.len())
+        } else {
+            0
+        };
+        if index == self.lanes.len() {
+            self.lanes.push(FormationQueue::default());
+        }
+        let lane = &mut self.lanes[index];
+        if lane.tokens.is_empty() {
+            lane.deadline = Some(request.received + wait);
+        }
+        lane.tokens.push_back(token);
+        lane.tokens.len()
+    }
+
+    fn retain_pending(&mut self, pending: &HashMap<u64, Pending>, wait: f64) {
+        for lane in &mut self.lanes {
+            lane.tokens.retain(|k| pending.contains_key(k));
+            if self.partitioned || lane.tokens.is_empty() {
+                lane.deadline = lane.tokens.front().map(|k| pending[k].received + wait);
+            }
+        }
+    }
+
+    // The oldest ready head wins. Requests in a sparse version get their own
+    // formation deadline even while another version supplies full batches.
+    fn ready(&self, max_batch: usize, demand: bool, now: f64) -> Option<usize> {
+        // A prefetch exporter normally waits for a full batch while scoring.
+        // Once another version is already full, an overdue oldest tail gets
+        // the next export even if the scorer never needs to signal demand.
+        let serve_tail = demand || (self.partitioned && self.full(max_batch));
+        self.lanes.iter().enumerate()
+            .filter(|(_, lane)| lane.tokens.len() >= max_batch
+                || (serve_tail && lane.deadline.is_some_and(|at| now >= at)))
+            .filter_map(|(index, lane)| lane.tokens.front().map(|token| (*token, index)))
+            .min().map(|(_, index)| index)
+    }
+
+    fn next_deadline(&self, demand: bool, fallback: f64) -> f64 {
+        if demand {
+            self.lanes.iter().filter_map(|lane| lane.deadline).fold(fallback, f64::min)
+        } else {
+            fallback
+        }
+    }
+
+    fn full(&self, width: usize) -> bool {
+        self.lanes.iter().any(|lane| lane.tokens.len() >= width)
+    }
+}
+
 struct State {
     closed: Option<Error>,
-    queue: VecDeque<u64>,
+    queue: RequestQueues,
     pending: HashMap<u64, Pending>,
     participants: HashMap<ParticipantKey, Participant>,
     producers: HashMap<ParticipantKey, usize>,
     next: u64,
     next_batch: u64,
     forming: bool,
-    formation_deadline: Option<f64>,
     prefetch_demand: bool,
     retirements: Option<Retirements>,
 }
@@ -109,7 +184,7 @@ impl Dispatcher {
         formation_wait_ms: f64,
         runtime: String,
     ) -> Result<Arc<Self>> {
-        Self::with_sequence(capacity, max_batch, formation_wait_ms, runtime, false)
+        Self::configured(capacity, max_batch, formation_wait_ms, runtime, false, false)
     }
     pub fn new_sequence(
         capacity: usize,
@@ -117,14 +192,15 @@ impl Dispatcher {
         formation_wait_ms: f64,
         runtime: String,
     ) -> Result<Arc<Self>> {
-        Self::with_sequence(capacity, max_batch, formation_wait_ms, runtime, true)
+        Self::configured(capacity, max_batch, formation_wait_ms, runtime, true, false)
     }
-    fn with_sequence(
+    pub(super) fn configured(
         capacity: usize,
         max_batch: usize,
         formation_wait_ms: f64,
         runtime: String,
         sequence: bool,
+        partitioned: bool,
     ) -> Result<Arc<Self>> {
         ensure(
             capacity > 0
@@ -144,14 +220,13 @@ impl Dispatcher {
             sequence,
             state: Mutex::new(State {
                 closed: None,
-                queue: VecDeque::new(),
+                queue: RequestQueues::new(partitioned),
                 pending: HashMap::new(),
                 participants: HashMap::new(),
                 producers: HashMap::new(),
                 next: 0,
                 next_batch: 0,
                 forming: false,
-                formation_deadline: None,
                 prefetch_demand: false,
                 retirements: sequence.then(Retirements::default),
             }),
@@ -200,17 +275,19 @@ impl Dispatcher {
             row.actor == identity.player && row.revision == identity.revision,
             "request own frame identity mismatch",
         )?;
-        Self::expire(s, now);
+        self.expire(s, now);
         ensure(
             !s.pending
                 .values()
                 .any(|p| p.identity.game_key() == identity.game_key()),
             "game already has outstanding inference",
         )?;
+        let partitioned = s.queue.partitioned;
         let p = s
             .participants
             .entry(identity.participant())
-            .or_insert(Participant {
+            .or_insert_with(|| Participant {
+                checkpoint: partitioned.then(|| identity.checkpoint.clone()),
                 epoch: identity.epoch,
                 last_request: None,
                 seed,
@@ -218,6 +295,7 @@ impl Dispatcher {
                 retired: false,
             });
         if identity.epoch > p.epoch {
+            p.checkpoint = partitioned.then(|| identity.checkpoint.clone());
             p.epoch = identity.epoch;
             p.seed = seed;
             p.last_request = None;
@@ -225,7 +303,8 @@ impl Dispatcher {
             p.retired = false;
         }
         ensure(
-            p.epoch == identity.epoch && !p.retired && p.seed == seed,
+            p.epoch == identity.epoch && !p.retired && p.seed == seed
+                && p.checkpoint.as_ref().is_none_or(|bound| bound == &identity.checkpoint),
             "participant epoch or sampling seed mismatch",
         )?;
         ensure(
@@ -235,12 +314,6 @@ impl Dispatcher {
         if s.pending.len() >= self.capacity {
             return Ok(None);
         }
-        let formation = if s.queue.is_empty() {
-            checked_duration(self.wait)?;
-            Some(now + self.wait)
-        } else {
-            s.formation_deadline
-        };
         s.participants
             .get_mut(&identity.participant())
             .unwrap()
@@ -261,8 +334,8 @@ impl Dispatcher {
                 handle: handle.clone(),
             },
         );
-        s.formation_deadline = formation;
-        s.queue.push_back(token);
+        let depth = s.queue.push(token, &s.pending, self.wait);
+        self.metrics.inference_queue_depth(&identity.checkpoint, partitioned, depth);
         self.notify();
         Ok(Some((token, handle)))
     }
@@ -318,7 +391,7 @@ impl Dispatcher {
             let _ = tokio::time::timeout(wait_duration(expiry)?, notified).await;
         }
     }
-    fn expire(s: &mut State, now: f64) {
+    fn expire(&self, s: &mut State, now: f64) {
         // Exported work retains its original lease slot/identity until the service
         // settles it. Only queued (unexported) allocation custody can end here.
         s.pending.retain(|_, p| {
@@ -330,10 +403,7 @@ impl Dispatcher {
             p.batch.is_some()
         });
         let State { pending, queue, .. } = &mut *s;
-        queue.retain(|k| pending.contains_key(k));
-        if s.queue.is_empty() {
-            s.formation_deadline = None;
-        }
+        queue.retain_pending(pending, self.wait);
     }
     pub fn next_batch(&self, deadline: f64) -> Result<Batch> {
         ensure(!self.sequence, "sequence dispatcher requires next_work")?;
@@ -376,7 +446,7 @@ impl Dispatcher {
             // A busy scorer cannot use a partial. No need to scan pending on
             // each admission wake when neither a full batch nor a retirement
             // could be exported. The idle scorer will signal demand.
-            if !demand && s.queue.len() < self.max_batch
+            if !demand && !s.queue.full(self.max_batch)
                 && s.retirements.as_ref().is_none_or(|pending| pending.queue.is_empty())
             {
                 if now >= deadline {
@@ -389,7 +459,7 @@ impl Dispatcher {
                 s = self.wake.wait_timeout(s, duration).unwrap().0;
                 continue;
             }
-            Self::expire(&mut s, now);
+            self.expire(&mut s, now);
             self.notify();
             if now >= deadline {
                 break Err(Error::Deadline);
@@ -400,20 +470,23 @@ impl Dispatcher {
                 retirements.tickets.get_mut(&ticket).unwrap().1 = TicketState::Exported;
                 break Ok(Work::Retirement(ticket, key));
             }
-            let formation = if demand { s.formation_deadline } else { None };
-            if !s.queue.is_empty()
-                && (s.queue.len() >= self.max_batch || formation.is_some_and(|at| now >= at))
-            {
+            if let Some(index) = s.queue.ready(self.max_batch, demand, now) {
                 let id = s.next_batch;
                 s.next_batch += 1;
-                let mut rows = vec![];
-                for _ in 0..self.max_batch {
-                    let Some(k) = s.queue.pop_front() else { break };
-                    let p = s.pending.get_mut(&k).unwrap();
+                let State { pending, queue, participants, .. } = &mut *s;
+                let lane = &mut queue.lanes[index];
+                let count = lane.tokens.len().min(self.max_batch);
+                self.metrics.inference_batch(count, now, lane.tokens.iter().take(count).map(|token| {
+                    let request = &pending[token];
+                    (request.identity.checkpoint.as_str(), request.received)
+                }));
+                let mut rows = Vec::with_capacity(count);
+                for k in lane.tokens.drain(..count) {
+                    let p = pending.get_mut(&k).unwrap();
                     p.batch = Some(id);
                     let identity = p.identity.clone();
                     let inputs = p.inputs.take().unwrap();
-                    let participant = &s.participants[&identity.participant()];
+                    let participant = &participants[&identity.participant()];
                     rows.push(DispatchRow {
                         identity,
                         inputs,
@@ -421,8 +494,7 @@ impl Dispatcher {
                         rng_state: participant.state.clone(),
                     });
                 }
-                s.formation_deadline = s.queue.front().map(|k| s.pending[k].received + self.wait);
-                self.metrics.batch(rows.len());
+                lane.deadline = lane.tokens.front().map(|k| pending[k].received + self.wait);
                 break Ok(Work::Batch(Batch {
                     id,
                     rows,
@@ -435,7 +507,7 @@ impl Dispatcher {
                 .map(|p| p.identity.deadline)
                 .filter(|d| *d > now)
                 .fold(deadline, f64::min);
-            let until = formation.unwrap_or(deadline).min(deadline).min(expiry);
+            let until = s.queue.next_deadline(demand, expiry);
             let duration = match wait_duration(until) {
                 Ok(d) => d,
                 Err(e) => break Err(e),
@@ -530,6 +602,12 @@ impl Dispatcher {
     /// Epoch retirement is actor-owned; stale result never restores the prior stream.
     pub fn retire(&self, identity: &Identity) -> Result<()> {
         let mut s = self.state.lock().unwrap();
+        if let Some(p) = s.participants.get(&identity.participant())
+            && p.epoch == identity.epoch
+        {
+            ensure(p.checkpoint.as_ref().is_none_or(|bound| bound == &identity.checkpoint),
+                "retirement checkpoint differs from participant epoch")?;
+        }
         let keys: Vec<_> = s
             .pending
             .iter()
@@ -548,14 +626,13 @@ impl Dispatcher {
             }
         }
         let State { pending, queue, .. } = &mut *s;
-        queue.retain(|k| pending.contains_key(k));
-        if s.queue.is_empty() {
-            s.formation_deadline = None;
-        }
+        queue.retain_pending(pending, self.wait);
+        let partitioned = s.queue.partitioned;
         let p = s
             .participants
             .entry(identity.participant())
-            .or_insert(Participant {
+            .or_insert_with(|| Participant {
+                checkpoint: partitioned.then(|| identity.checkpoint.clone()),
                 epoch: identity.epoch,
                 last_request: None,
                 seed: 0,
@@ -705,7 +782,7 @@ impl Dispatcher {
         for (_, p) in s.pending.drain() {
             p.handle.complete(Err(reason.clone()));
         }
-        s.queue.clear();
+        s.queue.lanes.clear();
         s.participants.clear();
         if let Some(retirements) = s.retirements.as_mut() {
             retirements.queue.clear();
@@ -721,7 +798,7 @@ impl Drop for Dispatcher {
 }
 
 // Compact control/owned-array Python boundary. The later actors call Dispatcher directly.
-use numpy::PyReadonlyArray1;
+use numpy::{PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::{
     prelude::*,
     types::{PyBytes, PyDict, PyList},
@@ -730,6 +807,7 @@ use pyo3::{
 pub struct PlayerInferenceDispatcher {
     core: Arc<Dispatcher>,
     handles: Mutex<HashMap<u64, RequestHandle>>,
+    numeric_replay: bool,
 }
 impl PlayerInferenceDispatcher {
     /// Host runtime shares the original actor dispatcher, never constructs a second queue.
@@ -737,6 +815,7 @@ impl PlayerInferenceDispatcher {
         Self {
             core,
             handles: Mutex::new(HashMap::new()),
+            numeric_replay: false,
         }
     }
     fn export_work(&self, py: Python<'_>, work: Work) -> PyResult<Py<PyDict>> {
@@ -855,7 +934,75 @@ impl PlayerInferenceDispatcher {
             )
             .map_err(crate::python_error)?,
             handles: Mutex::new(HashMap::new()),
+            numeric_replay: false,
         })
+    }
+    #[staticmethod]
+    fn _new_numeric_replay(
+        capacity: usize,
+        max_batch_size: usize,
+        formation_wait_ms: f64,
+        runtime_identity: String,
+        checkpoint_queues: bool,
+    ) -> PyResult<Self> {
+        let core = Dispatcher::configured(
+            capacity, max_batch_size, formation_wait_ms, runtime_identity, true, checkpoint_queues,
+        )
+        .map_err(crate::python_error)?;
+        Ok(Self { numeric_replay: true, ..Self::from_core(core) })
+    }
+    /// Offline diagnostic only. Neither a live Actor nor its PyO3 wrapper
+    /// accepts constructed numeric rows; their input is the actor-owned row.
+    fn _enqueue_numeric_replay(
+        &self,
+        py: Python<'_>,
+        encoded_identity: &[u8],
+        fields: &Bound<'_, PyDict>,
+        event_start: usize,
+        event_end: usize,
+        candidate_offsets: Vec<i64>,
+        sampling_seed: u64,
+    ) -> PyResult<u64> {
+        use super::numeric::Buffer;
+        use pyo3::exceptions::PyValueError;
+        ensure(self.numeric_replay, "constructed numeric rows require an isolated replay dispatcher")
+            .map_err(crate::python_error)?;
+        let identity: Identity = serde_json::from_slice(encoded_identity)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let mut operands = std::collections::BTreeMap::new();
+        for (name, value) in fields.iter() {
+            let name: String = name.extract()?;
+            let buffer = if let Ok(value) = value.extract::<PyReadonlyArrayDyn<'_, f32>>() {
+                Buffer::Float(value.as_slice()?.to_vec(), value.shape().to_vec())
+            } else if let Ok(value) = value.extract::<PyReadonlyArrayDyn<'_, i64>>() {
+                Buffer::Long(value.as_slice()?.to_vec(), value.shape().to_vec())
+            } else if let Ok(value) = value.extract::<PyReadonlyArrayDyn<'_, bool>>() {
+                Buffer::Bool(value.as_slice()?.to_vec(), value.shape().to_vec())
+            } else {
+                return Err(PyValueError::new_err("unsupported replay operand dtype"));
+            };
+            operands.insert(name, buffer);
+        }
+        let rows = |name: &str| -> PyResult<usize> {
+            operands.get(name).and_then(|field| field.shape().first().copied())
+                .ok_or_else(|| PyValueError::new_err(format!("missing replay row dimension: {name}")))
+        };
+        let candidates = rows("kinds")?;
+        let events = rows("interval_numerics")?;
+        ensure(
+            candidates > 0 && event_start <= event_end && candidate_offsets.len() == candidates + 1
+                && candidate_offsets.first() == Some(&0)
+                && candidate_offsets.windows(2).all(|pair| pair[0] <= pair[1]),
+            "invalid replay row geometry",
+        ).map_err(crate::python_error)?;
+        let row = ServingRow {
+            actor: identity.player, revision: identity.revision, fields: operands,
+            candidates, events, event_start, event_end, candidate_offsets, assembly_seconds: 0.,
+        };
+        let (token, handle) = py.detach(|| self.core.enqueue(identity, row, sampling_seed))
+            .map_err(crate::python_error)?;
+        self.handles.lock().unwrap().insert(token, handle);
+        Ok(token)
     }
     fn measurement_begin(&self, encoded: &[u8]) -> PyResult<()> {
         self.core.metrics.increment("pyo3_other", 1);
@@ -1069,6 +1216,68 @@ mod tests {
             next_state: vec![1, 2, 3],
             runtime: "test".into(),
         }
+    }
+
+    #[test]
+    fn versioned_seat_rejects_checkpoint_substitution_before_rng_reuse() {
+        let d = Dispatcher::configured(2, 2, 0., "test".into(), false, true).unwrap();
+        let deadline = monotonic() + 2.;
+        let (id, inputs) = row("own", deadline);
+        let (_, handle) = d.enqueue(id.clone(), inputs, 17).unwrap();
+        let first = d.next_batch(deadline).unwrap();
+        d.submit_results(first.id, vec![response(id)]).unwrap();
+        handle.wait(deadline).unwrap();
+        let (mut replacement, inputs) = row("own", deadline);
+        replacement.request += 1;
+        replacement.checkpoint = "b".repeat(64);
+        assert!(d.enqueue(replacement.clone(), inputs, 17).is_err());
+        assert!(d.retire(&replacement).is_err());
+        let (_, inputs) = row("own", deadline);
+        replacement.epoch += 1;
+        d.enqueue(replacement, inputs, 17).unwrap();
+        assert!(d.next_batch(deadline).unwrap().rows[0].rng_state.is_none());
+    }
+
+    #[test]
+    fn checkpoint_queues_combine_self_rows_and_serve_an_older_one_row_tail() {
+        let d = Dispatcher::configured(8, 2, 0., "test".into(), false, true).unwrap();
+        let deadline = monotonic() + 2.;
+        let mut handles = Vec::new();
+        for (game, checkpoint) in [("old", "b"), ("self-a", "a"), ("self-b", "a")] {
+            let (mut id, inputs) = row(game, deadline);
+            id.checkpoint = checkpoint.repeat(64);
+            handles.push(d.enqueue(id, inputs, 17).unwrap().1);
+        }
+        let old = d.next_batch(deadline).unwrap();
+        assert_eq!(old.rows.len(), 1);
+        assert_eq!(old.rows[0].identity.game, "old");
+        let current = d.next_batch(deadline).unwrap();
+        assert_eq!(current.rows.len(), 2);
+        assert!(current.rows.iter().all(|row| row.identity.checkpoint == "a".repeat(64)));
+        for batch in [current, old] {
+            let responses = batch.rows.into_iter().map(|row| response(row.identity)).collect();
+            d.submit_results(batch.id, responses).unwrap();
+        }
+        for handle in handles {
+            assert!(handle.wait(deadline).is_ok());
+        }
+        assert!(d.checkpoint_references().is_empty());
+    }
+
+    #[test]
+    fn prefetch_serves_expired_version_tail_ahead_of_newer_full_queue() {
+        let d = Dispatcher::configured(4, 2, 0., "test".into(), true, true).unwrap();
+        let deadline = monotonic() + 2.;
+        for (game, checkpoint) in [("sparse", "b"), ("new-1", "a"), ("new-2", "a")] {
+            let (mut id, inputs) = row(game, deadline);
+            id.checkpoint = checkpoint.repeat(64);
+            d.enqueue(id, inputs, 17).unwrap();
+        }
+        let Work::Batch(tail) = d.next_prefetch_work(deadline).unwrap() else { panic!("expected a batch") };
+        assert_eq!(tail.rows.len(), 1);
+        assert_eq!(tail.rows[0].identity.game, "sparse");
+        let Work::Batch(full) = d.next_prefetch_work(deadline).unwrap() else { panic!("expected a batch") };
+        assert_eq!(full.rows.len(), 2);
     }
 
     #[test]

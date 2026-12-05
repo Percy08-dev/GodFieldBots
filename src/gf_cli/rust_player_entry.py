@@ -504,6 +504,12 @@ def require_native_hpo_model(model: Any, build: Json) -> None:
             raise ContractError('parallel Model5 requires the matching native runtime wheel')
 
 
+def require_native_hpo_curriculum(descriptor: Json | None, build: Json) -> None:
+    if (descriptor is not None and descriptor['version'] == '2'
+            and build.get('card_instance_hpo_training_opponents_v2') != 'hpo6;decimal-weights1;count-quota1'):
+        raise ContractError('HPO6 training opponents version 2 requires the matching native runtime wheel')
+
+
 def require_native_hpo_action_profile(actions: object, build: Json) -> None:
     from gf_common.card_instance import (
         DREAM_COMPAT_PROFILE,
@@ -580,6 +586,7 @@ def prepare_hpo_operation(loaded: LoadedConfig, context: Any, namespace: Path, *
     native = binary_identity()
     require_native_hpo_action_profile(cfg.actions, native['build'])
     require_native_hpo_model(cfg.model, native['build'])
+    require_native_hpo_curriculum(cfg.hpo_spec.get('training_opponents'), native['build'])
     require_native_hpo_storage(storage, native)
     companion = discover_companion(native)
     producer = runtime_producer(companion, sampling_runtime_sha256=sampling_runtime_identity())

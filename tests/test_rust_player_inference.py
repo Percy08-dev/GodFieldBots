@@ -519,6 +519,43 @@ def test_real_registry_scoring_matches_original_and_pending_g0_survives_g1():
     dispatcher.close()
 
 
+def test_settled_serving_slot_keeps_storage_when_binding_new_weights():
+    from types import SimpleNamespace
+
+    import torch
+
+    from gf_models.shared_numeric import score_numeric_row, tensor_row
+
+    service, learner = inference_service()
+    service.reuse_slots = True
+    dispatcher = SimpleNamespace(checkpoint_references=dict)
+    checkpoint = "a" * 64
+    slot = service.registry.networks[checkpoint]
+    pointers = {name: t.data_ptr() for name, t in slot.state_dict().items()}
+    saved = {name: t.clone() for name, t in learner.state_dict().items()}
+    episode = json.loads(FIXTURE.read_text())["episodes"][2]
+    inputs = tensor_row(expected_numeric(episode, episode["decisions"][0], []))
+    for next_checkpoint, restore in [("b" * 64, False), ("c" * 64, True)]:
+        service.evict(checkpoint, dispatcher=dispatcher, keep_slot=True)
+        assert checkpoint not in service.registry.networks
+        with torch.no_grad():
+            if restore:
+                learner.load_state_dict(saved)
+            else:
+                next(learner.parameters()).fill_(0.25)
+        service.publish(learner, next_checkpoint)
+        assert service.registry.networks[next_checkpoint] is slot
+        assert {name: t.data_ptr() for name, t in slot.state_dict().items()} == pointers
+        with torch.no_grad():
+            expected = score_numeric_row(learner, inputs)
+            actual = score_numeric_row(slot, inputs)
+        for left, right in zip(expected, actual, strict=True):
+            torch.testing.assert_close(left, right)
+        checkpoint = next_checkpoint
+    service.evict(checkpoint, dispatcher=dispatcher)
+    assert not service.registry.networks
+
+
 def test_publication_preserves_global_cpu_rng_and_serialization_keeps_intentional_learner_draws():
     import torch
 

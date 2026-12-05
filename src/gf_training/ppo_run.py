@@ -530,6 +530,7 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
             formal.preflight(loaded)
         model, training = ops.validate_config(config) if ops else config.model, config.training
         scheduled = config.hpo_spec['operating'].get('checkpoint_evaluation', {}).get('updates', ()) if hpo else ()
+        live_checkpoint = getattr(ops, 'live_checkpoint', None) if rust and hpo else None
         initial_pause = (mode == 'fresh' and type(pause_after_update) is int
             and pause_after_update == 0 and 0 in scheduled)
         ordinary_games = ordinary_ppo_update(training).collection_games if rust and not hpo else 16
@@ -608,7 +609,8 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                     atomic_json(directory / 'artifact-registry.json', {})
                     atomic_json(directory / 'run.json', state)
                 rng = np.random.Generator(np.random.PCG64(training.seeds[0]))
-                pool = [0]
+                descriptor = loaded.effective.get('hpo_spec', {}).get('training_opponents', {})
+                pool = [] if descriptor.get('version') == '2' else [0]
             else:
                 state, records = ((initial_state,cold_records) if owned or rust else ops.validate_parent(directory, config, identity_deadline,
                     extra_owned_bytes=initial_scan.retained if initial_scan is not None else 0)
@@ -726,6 +728,8 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                         ops.commit(directory, state, config, generation=0, update=None, controls=ops.controls(rng,pool,0) if hpo else _controls(rng, pool, 0), acknowledgement=initial, deadline=execution)
                     else:
                         commit_generation(directory, state, generation=0, update=None, controls=_controls(rng, pool, 0), deadline=execution)
+                    if live_checkpoint is not None:
+                        await live_checkpoint(ops, state, terminal=False)
                 elif initial['hardware'] != state['hardware']:
                     raise ContractError('resume hardware identity mismatch')
                 if initial_pause:
@@ -769,18 +773,26 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                             if mixed is not None:
                                 refresh_label, refresh_binding = refresh_opponent(config.actions, mixed)
                                 registry[refresh_label] = refresh_binding
+                        generations = mixed is not None and mixed['version'] == '2'
                         snapshots = []
+                        snapshot_labels: dict[int, str] = {}
                         for snapshot in pool:
                             label, binding = ops.binding(directory, snapshot, config, execution) if ops else owned_binding(directory, snapshot)
                             prepare_weights(snapshot, binding)
                             registry[label] = binding
                             snapshots.append(label)
+                            snapshot_labels[snapshot] = label
                         if game and not hpo and mixed is not None:
                             from gf_training.collection import training_groups_refresh
                             groups = training_groups_refresh(training.seeds[0], generation, learner_label,
                                 tuple(snapshots), rng, actions=config.actions, training_opponents=mixed)
                         elif hpo:
-                            groups = ops.groups(config,generation,learner_label,tuple(snapshots),rng)
+                            if generations:
+                                groups = ops.groups(config, generation, learner_label, snapshot_labels, rng)
+                                used_labels = {label for group in groups for episode in group.episodes for label in episode.policies}
+                                registry = {label: binding for label, binding in registry.items() if label in used_labels}
+                            else:
+                                groups = ops.groups(config,generation,learner_label,tuple(snapshots),rng)
                         elif rust:
                             groups = ordinary_rust_training_groups(training.seeds[0], generation, learner_label,
                                 tuple(snapshots), rng, collection_games=ordinary_games)
@@ -843,7 +855,7 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                         expected_bindings = {key: asdict(value) for key, value in registry.items()}
                         bindings_match = (canonical(collection_manifest.get('policy_bindings')) == canonical(expected_bindings)
                                           if ops else collection_manifest.get('policy_bindings') == expected_bindings)
-                        if collection_manifest.get('schedule') != serialize_schedule(groups, 4) or not bindings_match:
+                        if collection_manifest.get('schedule') != serialize_schedule(groups, 5 if generations else 4) or not bindings_match:
                             raise ContractError('collection callback changed frozen schedule/policies')
                         collection_seconds = time.monotonic() - collection_started
                         if hpo: ops.phase('source')
@@ -948,10 +960,15 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                         state['collection_seconds'] += collection_seconds
                         state['update_seconds'] += update_seconds
                         if hpo:
-                            operating=config.hpo_spec['operating']
-                            interval=operating['pool_every_decisions']
-                            if state['used_decisions']//interval>previous_used//interval:
-                                pool=(pool+[next_generation])[-operating['opponent_pool_size']:]
+                            if generations:
+                                from gf_training.hpo_collection import generation_pool
+                                assert mixed is not None
+                                pool = generation_pool(mixed, next_generation)
+                            else:
+                                operating=config.hpo_spec['operating']
+                                interval=operating['pool_every_decisions']
+                                if state['used_decisions']//interval>previous_used//interval:
+                                    pool=(pool+[next_generation])[-operating['opponent_pool_size']:]
                         elif next_generation % 10 == 0:
                             pool = (pool + [next_generation])[-5:]
                         update = {'schema_version': 1, 'status': 'complete', 'run_id': state['run_id'], 'generation': next_generation,
@@ -992,6 +1009,9 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                         else:
                             commit_generation(directory, state, generation=next_generation, update=update, controls=_controls(rng, pool, next_generation), deadline=execution)
                             retain(directory, next_generation, deadline=execution)
+                    final_d = live_checkpoint is not None and state['used_decisions'] == config.hpo_spec['decision_budget']
+                    if live_checkpoint is not None and not final_d:
+                        await live_checkpoint(ops, state, terminal=False)
                     if weights_mirror is not None:
                         weights_mirror.retain({next_generation, *pool})
                     check_clock()
@@ -1001,7 +1021,9 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                     if usage > training.max_owned_bytes:
                         raise RuntimeError('PPO commit/retention execution/storage overrun')
                     if pause_after_update == next_generation:
-                        if scheduled and ops.stop(state,config,usage,time.monotonic(),execution,admission):
+                        if final_d:
+                            final_status = 'complete'
+                        elif scheduled and ops.stop(state,config,usage,time.monotonic(),execution,admission):
                             final_status = 'complete' if state['used_decisions'] == config.hpo_spec['decision_budget'] else 'incomplete'
                         else:
                             final_status = 'paused'

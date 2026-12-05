@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import time
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +12,8 @@ from typing import TYPE_CHECKING, Any
 
 from gf_common.domain import ContractError, Json, RuntimePolicyBinding, canonical, digest, integer
 from gf_common.hpo_checkpoint_evaluation import (
+    NATIVE_BATCHED_EVALUATION,
+    checkpoint_evaluation_concurrency,
     checkpoint_evaluation_opponent,
     checkpoint_native_evaluation,
     scheduled_evaluation_opponent_bindings,
@@ -442,7 +447,6 @@ def _verified_rust_history(store: Any, loaded: Any, campaign: Json, proposal: An
     from gf_training.rust_player_completion import _capture_failure_graph
     _current_context(store, loaded, campaign, proposal, seed, control)
     import math
-    import time
 
     from gf_common.rust_player import deadline_seconds
     from gf_training.group_pack_resources import remaining
@@ -604,7 +608,6 @@ def _actual_campaign_clock(control: HostControl) -> Json:
 def _closed_rust_checkpoint(store: CampaignStore, loaded: LoadedHPOConfig, campaign: Json, proposal: Proposal, *,
                             directory: Path, generation: int, invocation: ColdFinalizedRustInvocation,
                             control: HostControl, deadline: float) -> tuple[Any, ...]:
-    import time
 
     from gf_cli.hpo_evaluation import _checkpoint_state_facts
     from gf_common.rust_player import deadline_seconds, safe_component, validate_campaign_awaiting
@@ -671,11 +674,18 @@ def _expected_fresh_linkage(loaded: LoadedHPOConfig, facts: tuple[Any, ...], *, 
     return link
 
 
+def final_evaluation_fits(*, started: float, wall_seconds: float, soft_finish: float, hard_finish: float) -> bool:
+    return started < soft_finish and started + wall_seconds <= hard_finish
+
+
+class _FinalEvaluationDeferred(TimeoutError):
+    """The current session ended before any final evaluation intent or admission."""
+
+
 async def _run_rust_evaluation(scope: _RustEvaluationAttempt, store: Any, loaded: Any, campaign: Json,
                                proposal: Any, training: Json, *, output: Path, soft_finish: float,
                                hard_finish: float, progress: Any,
                                checkpoint: _CheckpointRequest | None = None) -> tuple[Any, BaseException | None]:
-    import time
     import uuid
 
     from gf_cli.hpo_evaluation import (
@@ -697,12 +707,15 @@ async def _run_rust_evaluation(scope: _RustEvaluationAttempt, store: Any, loaded
     try:
         seed = training['training_seed']
         folder = f'proposals/{proposal.number:06}/seeds/{seed}' if checkpoint is None else checkpoint.folder
+        v2_final = checkpoint is None and getattr(loaded, 'effective', {}).get('training_opponents', {}).get('version') == '2'
+        cutoff = _FinalEvaluationDeferred if v2_final else TimeoutError
         if store.exists(folder + '/evaluation.intent.json'):
             raise ContractError('interrupted evaluation cannot be restarted or requalified')
         if checkpoint is None:
             started = time.monotonic()
-            if started >= soft_finish or started + loaded.config.run_wall_seconds > hard_finish:
-                raise TimeoutError('original session cannot dispatch this full Fresh evaluation')
+            if not final_evaluation_fits(started=started, wall_seconds=loaded.config.run_wall_seconds,
+                    soft_finish=soft_finish, hard_finish=hard_finish):
+                raise cutoff('original session cannot dispatch this full Fresh evaluation')
             evaluation_id = str(uuid.uuid4())
             # Materialize ONCE; the same graph backs the original intent and plan.
             projected = _project_fresh_config(loaded, proposal.settings, training, output=output,
@@ -720,7 +733,7 @@ async def _run_rust_evaluation(scope: _RustEvaluationAttempt, store: Any, loaded
         run, config_sha = projected.config.run, projected.sha256
         _check_live_evaluation_storage(output, projected)
         if time.monotonic() >= soft_finish:
-            raise TimeoutError('original soft dispatch finish before evaluation intent')
+            raise cutoff('original soft dispatch finish before evaluation intent')
         store.put(folder + '/evaluation.intent.json', {'schema_version': 1, 'kind': 'hpo-evaluation-intent',
             'evaluation_id': evaluation_id, 'directory': str(output), 'config_sha256': config_sha,
             'started_unix': time.time(), 'started_monotonic': started, **intent_fields})
@@ -870,10 +883,17 @@ async def evaluate_rust_seed(store: CampaignStore, loaded: LoadedHPOConfig, camp
         scope.retire_inputs(marker)
     except BaseException as cleanup:
         _capture_failure_graph(scope, cleanup)
-        if original is None:
+        if original is None or isinstance(original, _FinalEvaluationDeferred):
             raise
         original.add_note('actual Rust evaluation cleanup remains owned: ' + type(cleanup).__name__)
         vars(original)['cleanup_owner'] = scope
+        raise original
+    if isinstance(original, _FinalEvaluationDeferred):
+        if (scope.admission_requested or scope.job is not None or store.exists(folder + '/evaluation.intent.json')
+                or completion is not None and not scope.parent_released):
+            raise ContractError('evaluation deferral requires positive retirement before durable intent') from original
+        if vars(original).get('cleanup_owner') is scope:
+            vars(original).pop('cleanup_owner')
         raise original
     if original is not None:
         if scope.termination is not None:
@@ -1002,3 +1022,553 @@ async def _evaluate_rust_checkpoint(store: CampaignStore, loaded: LoadedHPOConfi
                 if vars(error).get('cleanup_owner') is scope:
                     vars(error).pop('cleanup_owner')
         raise
+
+
+class _LiveValidationPrestart(ContractError):
+    """A bounded panel was denied before any park request or subprocess effect."""
+
+
+def _park_tensor(value: Any) -> Json:
+    import torch
+
+    # One tensor transfer at a time, only at opted-in verification boundaries.
+    data = value.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy()
+    storage = value.untyped_storage()
+    return {"content": hashlib.sha256(data).hexdigest(), "dtype": str(value.dtype),
+        "shape": list(value.shape), "stride": list(value.stride()), "offset": value.storage_offset(),
+        "storage": [str(value.device), storage.data_ptr(), storage.nbytes()]}
+
+
+def _parked_trainer_state(ops: Any) -> Json:
+    """Observe the original quiescent trainer without retaining tensor storage."""
+    import os
+
+    import numpy as np
+    import torch
+
+    from gf_models.rust_player import serialized_torch
+
+    registry, runtime = ops.registry, ops.collector.runtime
+    learner, service = registry.local.learner, registry.service
+    admission = ops.admission.observation
+    if (os.getpid() != admission["host"]["pid"] or runtime.dispatcher.checkpoint_references()
+            or runtime._active_routes or runtime._holds or any(service.references.values())):
+        raise ContractError("continuation verification requires the original retired participant scopes")
+
+    def network(module: Any) -> Json:
+        return {"owner": id(module), "modes": {name: child.training for name, child in module.named_modules()},
+            "parameters": {name: _park_tensor(value) for name, value in module.named_parameters()},
+            "buffers": {name: _park_tensor(value) for name, value in module.named_buffers()}}
+
+    def graph(value: Any) -> Json:
+        return {"owner": id(value), "graph": id(value.graph), "stream": id(value.stream),
+            "pool": value.pool, "checkpoint": value.checkpoint,
+            "root_storage": {str(dtype): tensor.untyped_storage().data_ptr()
+                for dtype, tensor in value.roots.items()}}
+
+    with serialized_torch():
+        rng_name, rng_keys, rng_pos, rng_gauss, rng_cached = np.random.get_state()
+        adam = learner.optimizer
+        return {"host": dict(admission["host"]), "service": registry.service_id, "optimizer_owner": id(adam),
+            "network": network(learner.network),
+            "adam_groups": adam.state_dict()["param_groups"], "optimizer_steps": learner.steps,
+            "adam": {name: {key: _park_tensor(value) for key, value in adam.state.get(parameter, {}).items()}
+                for name, parameter in learner.network.named_parameters()},
+            "torch_cpu_rng": torch.get_rng_state().tolist(),
+            "torch_cuda_rng": [state.tolist() for state in torch.cuda.get_rng_state_all()]
+                if torch.cuda.is_initialized() else [],
+            "numpy_global_rng": [rng_name, rng_keys.tolist(), rng_pos, rng_gauss, rng_cached],
+            "shuffle_rng": learner.shuffle.bit_generator.state,
+            "parent_controls": json.loads(canonical(registry.records[registry.state["updates"]]["parent_controls"])),
+            "counters": {key: registry.state[key] for key in ("updates", "used_decisions", "collected_decisions",
+                "accepted_decisions", "optimizer_steps")},
+            "resident": {key: network(module) for key, module in service.registry.networks.items()},
+            "vacant": {key: network(module) for key, module in service._vacant.items()},
+            "inference_banks": {str(key): [[stat.st_dev, stat.st_ino, stat.st_size]
+                for stat in (os.fstat(bank.fileno()) for bank in policy.inference.banks)]
+                for key, policy in registry.policies.items()},
+            "slot_graphs": {str(id(module)): graph(value) for module, (value, _) in service._slot_graphs.items()},
+            "collection_graph": None if service._collection_graph is None else graph(service._collection_graph),
+            "graph_counters": [service._slot_captures, service._slot_rebindings, service._graph_replays],
+            "source_settlement": getattr(ops, "last_consumer_settlement_sha256", None),
+            "live_participant_references": 0}
+
+
+class LiveRustValidation:
+    """Evaluate committed v2 generations while the original trainer stays parked."""
+
+    def __init__(self, store: CampaignStore, loaded: LoadedHPOConfig, campaign: Json,
+                 proposal: Proposal, *, progress: Any = None) -> None:
+        self.store, self.loaded, self.campaign, self.proposal = store, loaded, campaign, proposal
+        self.progress = progress
+        self._last: tuple[int, str] | None = None
+        self._skipped: tuple[int, str] | None = None
+
+    async def __call__(self, ops: Any, state: Json, *, terminal: bool) -> None:
+        from gf_cli.hpo_evaluation import live_checkpoint_due
+
+        if state["used_decisions"] == ops.config.hpo_spec["decision_budget"]:
+            return
+        schedule = self.loaded.config.checkpoint_evaluation
+        generation = state["updates"]
+        if not live_checkpoint_due(ops.config.hpo_spec["training_opponents"],
+                () if schedule is None else schedule.updates, generation, terminal=terminal):
+            return
+        if self._last == (generation, state["generation_sha256"]):
+            return  # One successful panel for the coincident schedule triggers.
+        if self._skipped is not None and self._skipped[0] == generation:
+            if terminal:
+                raise _LiveValidationPrestart(self._skipped[1])
+            return
+        folder = _live_evaluation_folder(self.proposal, state["seed"], generation)
+        try:
+            await self._evaluate(ops, state)
+        except _LiveValidationPrestart as error:
+            reason = str(error)
+            self.store.put(folder + "/status.json", {"schema_version": 2,
+                "kind": "hpo-live-validation-status-v2", "generation": generation, "run_id": state["run_id"],
+                "status": "skipped", "reason": reason, "attempted": False})
+            self._skipped = generation, reason
+            if terminal:
+                raise
+            return
+        except Exception as error:
+            self.store.put(folder + "/status.json", {"schema_version": 2,
+                "kind": "hpo-live-validation-status-v2", "generation": generation, "run_id": state["run_id"],
+                "status": "failed", "reason": type(error).__name__,
+                "attempted": self.store.exists(folder + "/intent.json")})
+            raise
+        self._last = generation, state["generation_sha256"]
+
+    async def _evaluate(self, ops: Any, state: Json) -> None:
+        import fcntl
+        import os
+        import tempfile
+
+        import torch
+
+        from gf_cli.hpo_evaluation import (
+            _check_live_evaluation_storage,
+            _checkpoint_projection_config,
+            campaign_evaluation_runtime,
+            checkpoint_panel_projection,
+            verify_saved_evaluation,
+        )
+        from gf_common.card_instance_collection import checked_hpo_checkpoint_parent
+        from gf_common.hpo_progress import observe
+        from gf_common.rust_player import (
+            LINUX_F_ADD_SEALS,
+            LINUX_REQUIRED_LAUNCH_SEALS,
+            deadline_bits,
+        )
+        from gf_models.card_instance_artifacts import EXTERNAL_INPUT_CONTRACT
+        from gf_models.rust_player import serialized_torch
+        from gf_training.hpo_gpu_lease import _GLOBAL_ROOT
+        from gf_training.rust_player_supervision import read_control_record
+
+        invocation = ops.admission.observation
+        ops.registry.require()
+        registry, policy = ops.registry, ops.registry.current
+        policy.require()
+        runtime = ops.collector.runtime
+        account = ops.device_account
+        if (state is not registry.state or state["generation_sha256"] != policy.generation_sha256
+                or registry.pending is not None or any(registry.service.references.values())
+                or runtime.dispatcher.checkpoint_references() or runtime._active_routes or runtime._holds
+                or account._active is not None or account._poisoned):
+            raise ContractError("live panel requires the actual committed, quiescent training owners")
+        # Done once per admitting boundary. The allocator's reservation includes
+        # its live tensors, so charge the larger envelope plus the external context.
+        with serialized_torch():
+            torch.cuda.synchronize(0)
+            allocated = torch.cuda.memory_allocated(0)
+            reserved = torch.cuda.memory_reserved(0)
+            free, total = torch.cuda.mem_get_info(0)
+        retained = account.context_bytes + max(reserved,
+            account.workspace_bytes + account.learner_tensor_bytes + account.retained_serving_bytes)
+        available = min(free, invocation["budget"]["managed_cuda_bytes"] - retained)
+        if available <= 0:
+            raise _LiveValidationPrestart("resident trainer leaves no co-resident CUDA grant")
+
+        started = time.monotonic()
+        training_deadlines = ops.deadlines()
+        schedule = self.loaded.config.checkpoint_evaluation
+        max_wall = ops.config.run.wall_seconds if schedule is None else schedule.wall_seconds
+        window = min(max_wall, training_deadlines["execution_bits"] - started)
+        identifier = str(uuid.uuid4())
+        output = self.store.directory / "evaluations" / identifier
+        try:
+            projected = _checkpoint_projection_config(ops.loaded, self.loaded,
+                output=output, evaluation_id=identifier, wall_seconds=window)
+        except TimeoutError as error:
+            raise _LiveValidationPrestart("original execution cannot fit the panel finalization reserve") from error
+        _check_live_evaluation_storage(output, projected)
+        label, binding = policy.policy_binding()
+        runtime_name = NATIVE_BATCHED_EVALUATION if checkpoint_native_evaluation(schedule) else "fresh"
+        parent = {"run_id": state["run_id"], "run_path": str(registry.directory), "training_seed": state["seed"],
+            "generation": state["updates"], "generation_sha256": policy.generation_sha256,
+            "inference_sha256": policy.files["inference.json"], "policy_label": label}
+        panel_sha = _live_panel_sha(self.loaded, self.campaign, parent["inference_sha256"])
+        boundary_facts = {"schema_version": 2, "kind": "hpo-live-checkpoint-v2", **parent,
+            "proposal_sha256": self.proposal.sha256, "train_config_sha256": state["config_sha256"],
+            "used_decisions": state["used_decisions"], "source_manifest_sha256": getattr(ops, "last_source_manifest_sha256", None),
+            "panel_sha256": panel_sha, "invocation_id": invocation["invocation_id"],
+            "supervision_id": invocation["supervision_id"], "evaluation_id": identifier}
+        folder = _live_evaluation_folder(self.proposal, state["seed"], state["updates"])
+        if runtime_name == "fresh":
+            assert binding.policy_options is not None
+            binding = RuntimePolicyBinding(binding.model_id, {**binding.policy_options,
+                "checkpoint": str(output.parent / f".{identifier}.inference")})
+        opponent = checkpoint_evaluation_opponent(schedule)
+        opponents = scheduled_evaluation_opponent_bindings(projected.config.actions, opponent,
+            len(self.loaded.config.evaluation_game_seeds))
+        try:
+            charge = _fit_live_evaluator(projected, binding, opponents,
+                pair_count=len(self.loaded.config.evaluation_game_seeds), available=available, runtime=runtime_name)
+        except ContractError as error:
+            raise _LiveValidationPrestart("configured panel width exceeds the co-resident CUDA grant") from error
+        boundary_sha = self.store.put(folder + "/checkpoint.json", boundary_facts)
+        link_parent = checked_hpo_checkpoint_parent({**parent, "checkpoint_receipt_sha256": boundary_sha})
+        ticket = invocation["global_ticket"]
+        plan = _fresh_evaluation_plan(self.loaded, self.campaign, link_parent, binding, projected,
+            output=output, evaluation_id=identifier, ticket=ticket, started=started, opponents=opponents)
+        if time.monotonic() >= plan.admission_deadline:
+            raise _LiveValidationPrestart("panel admission expired before park")
+        global_admission, global_sha = read_control_record(
+            _GLOBAL_ROOT / "jobs" / ticket / "admission.json", _GLOBAL_ROOT)
+        if global_admission["host_admission"] != invocation:
+            raise ContractError("co-resident grant must come from the original training ticket")
+        originals = {name: {"size": original.identity.st_size, "sha256": original.sha256}
+            for name, original in policy._held.items()}
+        descriptor_fds = tuple(policy._held[name].fd for name in ("inference.json", "weights.pt"))
+        body = {"schema_version": 2, "runtime": runtime_name, "config": projected.effective,
+            "config_sha256": projected.sha256, "base_config": ops.loaded.effective, "inputs": list(projected.inputs),
+            "output": str(output), "linkage": plan.linkage, "bindings": {key: asdict(value) for key, value in plan.bindings.items()},
+            "neural_inputs": {"input_contract": EXTERNAL_INPUT_CONTRACT,
+                "policies": {label: policy.journal_metadata()}}, "originals": originals,
+            "evaluation_native_identity": self.campaign["conditions"].get("evaluation_native_identity"),
+            "managed_cuda_bytes": charge, "live_admission_sha256": global_sha, "panel_sha256": panel_sha,
+            "started_bits": deadline_bits(started), "execution_deadline": plan.execution_deadline,
+            "publication_deadline": plan.work_deadline, "cleanup_deadline": plan.wall_deadline,
+            "live_deadlines": {f"{key}_bits": deadline_bits(getattr(plan, f"{key}_deadline"))
+                for key in ("admission", "execution", "work", "wall")}}
+        sealed = canonical(body).encode()
+        boundary = {"schema_version": 2, "kind": "rust-player-live-evaluation-boundary-v2",
+            "operation_sha256": ops.control.operation_sha256, "admission_sha256": digest(invocation),
+            **{key: boundary_facts[key] for key in ("run_id", "invocation_id", "generation", "generation_sha256",
+                "inference_sha256", "source_manifest_sha256", "panel_sha256", "evaluation_id")},
+            "request_sha256": hashlib.sha256(sealed).hexdigest(),
+            "retained_cuda_bytes": retained, "evaluator_peak_cuda_bytes": charge}
+        self.store.put(folder + "/intent.json", {"schema_version": 2, "kind": "hpo-live-validation-intent-v2",
+            "checkpoint_sha256": boundary_sha, "boundary_sha256": digest(boundary), "linkage": plan.linkage,
+            "config_sha256": projected.sha256, "directory": str(output), "deadlines": body["live_deadlines"],
+            "planned_trainer_bytes": retained, "planned_evaluator_bytes": charge,
+            "trainer_allocated_bytes": allocated, "trainer_reserved_bytes": reserved,
+            "device_free_bytes_at_park": free, "device_total_bytes": total})
+        observe(self.progress, {"phase": "evaluate", "evaluation_generation": state["updates"], "evaluation_kind": "checkpoint"})
+        before = _parked_trainer_state(ops) if os.environ.get("GF_BOTS_VERIFY_HPO_CONTINUATION") == "1" else None
+        fd = os.memfd_create("gf-hpo-live-evaluation", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+        with os.fdopen(fd, "w+b") as request, tempfile.TemporaryFile() as reply:
+            request.write(sealed)
+            request.flush()
+            fcntl.fcntl(fd, LINUX_F_ADD_SEALS, LINUX_REQUIRED_LAUNCH_SEALS)
+            request.seek(0)
+            retirement = ops.control.evaluate_parked(ops.admission, boundary, request=fd,
+                originals=(descriptor_fds[0], descriptor_fds[1]), reply=reply.fileno())
+            reply.seek(0)
+            if hashlib.file_digest(reply, "sha256").hexdigest() != retirement["reply_sha256"]:
+                raise ContractError("original live evaluator output changed after its positive OS retirement")
+        policy.require()
+        observe(self.progress, {"phase": "source"})
+        manifest, proof = verify_saved_evaluation(output, self.loaded, plan.linkage,
+            deadline=training_deadlines["execution_bits"],
+            extra_owned_bytes=ops.pool.budget.used, evaluation_runtime=campaign_evaluation_runtime(self.loaded))
+        _require_live_archive(manifest, proof, retirement, self.campaign)
+        panel_path = folder + "/evaluation.json"
+        panel_sha = self.store.put(panel_path, {"schema_version": 2, "kind": "hpo-live-validation-v2",
+            "status": "complete", "checkpoint_sha256": boundary_sha, "retirement_sha256": digest(retirement),
+            "manifest_sha256": proof["manifest_sha256"], "originals_digest": proof["source_set_sha256"],
+            "linkage": plan.linkage, "directory": str(output), "config_sha256": projected.sha256,
+            "panel": checkpoint_panel_projection(manifest), "elapsed_seconds": time.monotonic() - started})
+        ops.control.resume_parked_evaluation(ops.admission, boundary, retirement,
+            panel_path=self.store.directory / panel_path, panel_sha256=panel_sha)
+        if before is not None:
+            after = _parked_trainer_state(ops)
+            # Keep the observed data separate from the supervised panel authority.
+            self.store.put(folder + "/continuation-state.json", {"schema_version": 1,
+                "kind": "hpo-live-trainer-observation-v1", "boundary_sha256": digest(boundary),
+                "panel_sha256": panel_sha, "before": before, "after": after})
+
+
+def _live_evaluation_folder(proposal: Any, seed: int, generation: int) -> str:
+    return f"proposals/{proposal.number:06}/seeds/{seed}/live-validations/{generation}"
+
+
+def _live_panel_sha(loaded: LoadedHPOConfig, campaign: Json, inference_sha: str) -> str:
+    from gf_cli.hpo_evaluation import live_panel_identity
+    from gf_common.hpo_checkpoint_evaluation import evaluation_opponent_pair_ids
+
+    data = loaded.config
+    pairs = zip(data.evaluation_game_seeds, evaluation_opponent_pair_ids(
+        checkpoint_evaluation_opponent(data.checkpoint_evaluation), len(data.evaluation_game_seeds)), strict=True)
+    runtime = NATIVE_BATCHED_EVALUATION if checkpoint_native_evaluation(data.checkpoint_evaluation) else "fresh"
+    return live_panel_identity(campaign["conditions_sha256"], inference_sha, runtime, data.sampler_seed, pairs)
+
+
+def _fit_live_evaluator(projected: Any, binding: Any, opponents: dict[str, RuntimePolicyBinding], *,
+                        pair_count: int, available: int, runtime: str) -> int:
+    from gf_common.card_instance_rules import card_instance_rules
+    from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT
+    from gf_models.rust_player_device import CudaCheckpointProfile, admit_native_evaluation_cuda
+    from gf_models.structured_runtime import admit_hpo_game_workers
+
+    config = projected.config
+    if runtime == NATIVE_BATCHED_EVALUATION:
+        return admit_native_evaluation_cuda(CudaCheckpointProfile(
+            config.model.architecture(layout=CORRECTED_CARD_INSTANCE_LAYOUT), config.model.inference,
+            layout=CORRECTED_CARD_INSTANCE_LAYOUT), game_concurrency=min(config.run.concurrency, pair_count),
+            max_batch_size=config.hpo_spec["runtime"]["max_batch_size"], global_bytes=available)["peak_cuda_bytes"]
+    return max(admit_hpo_game_workers(config.actions, (binding, comparator), rules=card_instance_rules(),
+        game_concurrency=config.run.concurrency, global_cuda_bytes=available, max_workers=config.run.max_participant_workers,
+        learner_cuda_bytes=0)["peak_cuda_bytes"] for comparator in opponents.values())
+
+
+def _require_live_archive(manifest: Json, proof: Json, retirement: Json, campaign: Json) -> None:
+    original = retirement["result"]
+    reaped = retirement["evaluator_retirement"]
+    if (reaped["descendants_reaped"] is not True or reaped["signals"] or reaped["wait"]["exit_code"] != 0
+            or original["cleanup_confirmed"] is not True or original["error"] is not None
+            or original["pid"] != reaped["origin"]["pid"] or original["manifest_sha256"] != proof["manifest_sha256"]
+            or original["descriptor_sha256"] != proof["storage"]["descriptor_sha256"]):
+        raise ContractError("live audit requires the exact positively retired archive producer")
+    if manifest["schema_version"] == 8:
+        runtime = manifest["execution_runtime"]
+        native = campaign["conditions"]["evaluation_native_identity"]
+        if (runtime["pid"] != original["pid"] or runtime["extension_sha256"] != native["extension_sha256"]
+                or any(native["build"].get(key) != value for key, value in runtime["build"].items())):
+            raise ContractError("live Eval8 archive differs from the original supervised scorer")
+
+
+def _read_live_validation(store: Any, loaded: LoadedHPOConfig, campaign: Json, proposal: Proposal,
+                          seed: int, generation: int, *, deadline: float,
+                          training: Json | None = None, audit: Any = None,
+                          full_archive: bool = True) -> tuple[Json, Json, str, Json]:
+    """Independently bind the saved scorer output to the original parked invocation."""
+    from gf_cli.hpo_evaluation import (
+        _read_checkpoint_panel,
+        campaign_evaluation_runtime,
+        checkpoint_panel_projection,
+        verify_saved_evaluation,
+    )
+    from gf_common.domain import closed
+    from gf_common.rust_player import validate_global_admission
+    from gf_models.structured_sealed import SealedScan
+    from gf_training.group_pack_source import OriginalFile
+    from gf_training.hpo_gpu_lease import _GLOBAL_ROOT
+    from gf_training.hpo_update_storage import read_hpo_update
+    from gf_training.rust_player_lineage import validate_completion, validate_record_shape
+    from gf_training.rust_player_supervision import read_control_record
+
+    folder = _live_evaluation_folder(proposal, seed, generation)
+    checkpoint, checksum = store.get(folder + "/checkpoint.json")
+    intent, _ = store.get(folder + "/intent.json")
+    panel, panel_sha = store.get(folder + "/evaluation.json")
+    closed(checkpoint, {"schema_version", "kind", "run_id", "run_path", "training_seed", "generation",
+        "generation_sha256", "inference_sha256", "policy_label", "proposal_sha256", "train_config_sha256",
+        "used_decisions", "source_manifest_sha256", "panel_sha256", "invocation_id", "supervision_id", "evaluation_id"})
+    closed(panel, {"schema_version", "kind", "status", "checkpoint_sha256", "retirement_sha256",
+        "manifest_sha256", "originals_digest", "linkage", "directory", "config_sha256", "panel", "elapsed_seconds"})
+    link = panel["linkage"]
+    identifier = str(uuid.UUID(checkpoint["evaluation_id"]))
+    root = store.directory / "supervision" / hex_identity(checkpoint["supervision_id"], 32)
+    saved, parked_sha = read_control_record(root / f"live-park-{identifier}.json", root)
+    retirement, retirement_sha = read_control_record(root / f"live-evaluation-{identifier}.json", root)
+    resumed, _ = read_control_record(root / f"live-resume-{identifier}.json", root)
+    ticket = hex_identity(link["gpu_ticket"], 32)
+    global_record, global_sha = read_control_record(_GLOBAL_ROOT / "jobs" / ticket / "admission.json", _GLOBAL_ROOT)
+    validate_global_admission(global_record, ticket)
+    local = global_record["host_admission"]
+    if (checkpoint["schema_version"] != 2 or checkpoint["kind"] != "hpo-live-checkpoint-v2"
+            or panel["schema_version"] != 2 or panel["kind"] != "hpo-live-validation-v2" or panel["status"] != "complete"
+            or checkpoint["training_seed"] != seed or checkpoint["generation"] != generation
+            or checkpoint["proposal_sha256"] != proposal.sha256 or identifier != checkpoint["evaluation_id"]
+            or checkpoint["panel_sha256"] != _live_panel_sha(loaded, campaign, checkpoint["inference_sha256"])
+            or checkpoint["train_config_sha256"] != local["config_sha256"]
+            or checkpoint["run_path"] != str(Path(loaded.config.storage.parent_root) / local["run_id"])
+            or checkpoint["supervision_id"] != local["supervision_id"] or checkpoint["invocation_id"] != local["invocation_id"]
+            or intent["checkpoint_sha256"] != checksum or panel["checkpoint_sha256"] != checksum
+            or panel["retirement_sha256"] != retirement_sha or intent["boundary_sha256"] != parked_sha
+            or retirement["boundary_sha256"] != parked_sha or retirement["global_admission_sha256"] != global_sha
+            or resumed != {"schema_version": 2, "kind": "rust-player-live-evaluation-resume-v2",
+                "boundary_sha256": parked_sha, "retirement_sha256": retirement_sha, "panel_sha256": panel_sha}
+            or retirement["result"]["request_sha256"] != saved["request_sha256"]
+            or saved["admission_sha256"] != digest(local) or saved["run_id"] != local["run_id"]
+            or any(saved[key] != checkpoint[key] for key in ("run_id", "invocation_id", "generation", "generation_sha256",
+                "inference_sha256", "source_manifest_sha256", "evaluation_id", "panel_sha256"))
+            or intent["linkage"] != link or intent["directory"] != panel["directory"]
+            or intent["config_sha256"] != panel["config_sha256"] or link["evaluation_id"] != identifier
+            or panel["directory"] != str(store.directory / "evaluations" / identifier)
+            or link["conditions_sha256"] != campaign["conditions_sha256"] or link["campaign_id"] != campaign["campaign_id"]
+            or link["purpose"] != "checkpoint" or tuple(link["game_seeds"]) != loaded.config.evaluation_game_seeds
+            or link["left_parent"]["checkpoint_receipt_sha256"] != checksum
+            or any(link["left_parent"][key] != checkpoint[key] for key in ("run_id", "run_path", "training_seed",
+                "generation", "generation_sha256", "inference_sha256", "policy_label"))):
+        raise ContractError("saved live panel differs from its original parked training boundary")
+    parent = Path(checkpoint["run_path"])
+    original = OriginalFile(parent / "generations" / f"{generation:06}.json", deadline,
+        expected_sha256=checkpoint["generation_sha256"])
+    try:
+        generation_record = validate_record_shape(json.loads(original.read(1024**2)), "generation", hpo=True)
+    finally:
+        original.close()
+    if any(generation_record[key] != checkpoint[key] for key in ("run_id", "generation", "inference_sha256", "used_decisions")):
+        raise ContractError("live checkpoint differs from its original committed generation")
+    if generation:
+        scanner = SealedScan(max_owned_bytes=loaded.config.operating.parent_budget_bytes, deadline=deadline)
+        update = read_hpo_update(parent, generation, {"effective_config": {"hpo_spec": {
+            "storage": asdict(loaded.config.storage)}}}, generation_record["update_sha256"], scan=scanner)
+        if (update["collection_manifest_sha256"] != checkpoint["source_manifest_sha256"]
+                or update["run_id"] != checkpoint["run_id"] or update["generation"] != generation):
+            raise ContractError("live checkpoint differs from its original committed Source")
+        scanner.finalize()
+    elif checkpoint["source_manifest_sha256"] is not None:
+        raise ContractError("initial live checkpoint cannot name a training Source")
+    if training is not None:
+        physical, physical_sha = store.get(f"proposals/{proposal.number:06}/seeds/{seed}/training-gpu-termination.json")
+        completion, _ = read_control_record(root / f"completion-{local['invocation_id']}.json", root)
+        validate_completion(completion)
+        if (training["used_decisions"] != loaded.config.decision_budget or not completion["eligible"]
+                or physical_sha != training["gpu_termination_sha256"] or physical["ticket"] != ticket
+                or physical["admission_sha256"] != global_sha or physical["exit_sha256"] != completion["exit_sha256"]
+                or completion["operation_sha256"] != saved["operation_sha256"]
+                or completion["source_manifest_sha256"] != checkpoint["source_manifest_sha256"]
+                or completion["generation_sha256"] != checkpoint["generation_sha256"]
+                or any(training[key] != checkpoint[key] for key in ("run_id", "run_path", "training_seed",
+                    "generation", "generation_sha256", "inference_sha256", "used_decisions"))):
+            raise ContractError("live panel cannot qualify without exact final-D cold completion")
+    if not full_archive:
+        score, _report = _read_checkpoint_panel(loaded, panel, deadline=deadline)
+        if score != panel["panel"] or panel["manifest_sha256"] != retirement["result"]["manifest_sha256"]:
+            raise ContractError("live checkpoint index differs from the original archived scorer output")
+        return checkpoint, panel, panel_sha, {}
+    manifest, proof = verify_saved_evaluation(Path(panel["directory"]), loaded, link, deadline=deadline,
+        evaluation_runtime=campaign_evaluation_runtime(loaded),
+        **({} if audit is None else {"_pool": audit.pool, "_audit_owner": audit}))
+    _require_live_archive(manifest, proof, retirement, campaign)
+    original_run_config = manifest["config"]["run"]
+    if (manifest["config_hash"] != panel["config_sha256"] or proof["manifest_sha256"] != panel["manifest_sha256"]
+            or proof["source_set_sha256"] != panel["originals_digest"]
+            or original_run_config["concurrency"] != checkpoint_evaluation_concurrency(
+                loaded.config.checkpoint_evaluation, loaded.config.operating.game_concurrency)
+            or original_run_config["sampling_seeds"] != [loaded.config.sampler_seed]
+            or checkpoint_panel_projection(manifest) != panel["panel"]):
+        raise ContractError("live panel differs from its independently reopened original archive")
+    return checkpoint, panel, panel_sha, manifest
+
+
+def _live_objective(store: Any, loaded: LoadedHPOConfig, campaign: Json, proposal: Proposal,
+                    training: Json, training_sha: str, *, deadline: float, audit: Any = None) -> Json:
+    from gf_cli.hpo_evaluation import _projection
+    from gf_training.group_pack_source import OriginalFile
+    from gf_training.rust_player_evaluation import _policy_binding
+
+    _checkpoint, panel, panel_sha, manifest = _read_live_validation(store, loaded, campaign, proposal,
+        training["training_seed"], training["generation"], training=training, deadline=deadline, audit=audit)
+    if audit is None:
+        state_file = OriginalFile(Path(training["run_path"]) / "run.json", deadline,
+            expected_sha256=training["state_sha256"], max_bytes=loaded.config.operating.parent_budget_bytes)
+        try:
+            state = json.loads(state_file.read(loaded.config.operating.parent_budget_bytes))
+        finally:
+            state_file.close()
+    else:
+        audit.require()
+        state = audit.state
+    label, binding = _policy_binding(state, training)
+    expected = asdict(binding)
+    if not checkpoint_native_evaluation(loaded.config.checkpoint_evaluation):
+        path = Path(panel["directory"])
+        expected["policy_options"]["checkpoint"] = str(path.parent / f".{path.name}.inference")
+    if (_checkpoint["policy_label"] != label
+            or canonical(manifest["policy_bindings"].get(label)) != canonical(expected)):
+        raise ContractError("original live evaluation policy differs from the cold-qualified final-D policy")
+    _live_checkpoint_history(store, loaded, campaign, proposal, training["training_seed"],
+        training["generation"], deadline=deadline, qualified_terminal=True, expected_run_id=training["run_id"])
+    return {"schema_version": 3, "kind": "hpo-seed-evaluation", "training_receipt_sha256": training_sha,
+        "live_panel_sha256": panel_sha, "linkage": panel["linkage"],
+        "projection": _projection(manifest, training, training["source_receipt_sha256"], campaign["conditions_sha256"])}
+
+
+def persist_live_checkpoint_index(store: Any, loaded: LoadedHPOConfig, campaign: Json, proposal: Proposal,
+                                  seed: int, generation: int, *, deadline: float,
+                                  final_training: Json | None = None, final_evaluation: Json | None = None) -> Json:
+    """Rank earlier resident panels and the single original cold objective."""
+    from gf_cli.hpo_evaluation import (
+        _best_checkpoint,
+        _final_checkpoint_receipt,
+        _rankable_panel,
+        _read_checkpoint_panel,
+    )
+
+    folder = f"proposals/{proposal.number:06}/seeds/{seed}"
+    if (final_training is None) != (final_evaluation is None):
+        raise ContractError("final-D checkpoint reference requires both original receipts")
+    cold_terminal = final_evaluation is not None and final_evaluation.get("schema_version") != 3
+    rows, run_id = _live_checkpoint_history(store, loaded, campaign, proposal, seed, generation,
+        deadline=deadline, qualified_terminal=not cold_terminal and store.exists(folder + "/evaluation.json"),
+        cold_terminal=cold_terminal, expected_run_id=None if final_training is None else final_training["run_id"])
+    if cold_terminal:
+        assert final_training is not None and final_evaluation is not None
+        path, checksum = _final_checkpoint_receipt(store, loaded, campaign, proposal, seed, generation,
+            final_training, final_evaluation)
+        panel, _ = _read_checkpoint_panel(loaded, final_evaluation, deadline=deadline)
+        rows.append(_rankable_panel({**final_training, "panel": panel}, checksum, path))
+    index = {"schema_version": 1, "kind": "hpo-best-checkpoint", "training_seed": seed,
+        "proposal_sha256": proposal.sha256, "run_id": run_id, "terminal_generation": generation,
+        "conditions_sha256": campaign["conditions_sha256"], "evaluated": rows, "best": _best_checkpoint(tuple(rows))}
+    store.put(folder + "/best-checkpoint.json", index)
+    return index
+
+
+def _live_checkpoint_history(store: Any, loaded: LoadedHPOConfig, campaign: Json, proposal: Proposal,
+                             seed: int, generation: int, *, deadline: float,
+                             qualified_terminal: bool, cold_terminal: bool = False,
+                             expected_run_id: str | None = None) -> tuple[list[Json], str | None]:
+    from gf_cli.hpo_evaluation import _rankable_panel, live_checkpoint_due
+    from gf_common.domain import closed
+
+    schedule = loaded.config.checkpoint_evaluation
+    descriptor = loaded.effective["training_opponents"]
+    rows = []
+    run_id = expected_run_id
+    for version in range(generation + 1):
+        folder = _live_evaluation_folder(proposal, seed, version)
+        path, status_path = folder + "/evaluation.json", folder + "/status.json"
+        terminal = version == generation and qualified_terminal
+        due = not (cold_terminal and version == generation) and live_checkpoint_due(
+            descriptor, () if schedule is None else schedule.updates, version, terminal=terminal)
+        found, has_status = store.exists(path), store.exists(status_path)
+        if not due:
+            if found or has_status or store.exists(folder + "/intent.json") or store.exists(folder + "/checkpoint.json"):
+                raise ContractError("live validation history includes an undeclared boundary")
+            continue
+        if not found:
+            if terminal or not has_status or store.exists(folder + "/intent.json"):
+                raise ContractError("due live validation has no qualified panel or proven prestart skip")
+            status, _ = store.get(status_path)
+            closed(status, {"schema_version", "kind", "generation", "run_id", "status", "reason", "attempted"})
+            if (status["schema_version"] != 2 or status["kind"] != "hpo-live-validation-status-v2"
+                    or status["generation"] != version or status["status"] != "skipped"
+                    or status["attempted"] is not False or run_id not in (None, status["run_id"])):
+                raise ContractError("due live validation has no proven prestart skip")
+            run_id = status["run_id"]
+            continue
+        if has_status:
+            raise ContractError("due live validation has conflicting success and failure records")
+        checkpoint, panel, checksum, _manifest = _read_live_validation(store, loaded, campaign,
+            proposal, seed, version, deadline=deadline, full_archive=False)
+        if run_id not in (None, checkpoint["run_id"]):
+            raise ContractError("live progress index cannot combine different training parents")
+        run_id = checkpoint["run_id"]
+        rows.append(_rankable_panel({**checkpoint, "panel": panel["panel"]}, checksum, path))
+    return rows, run_id

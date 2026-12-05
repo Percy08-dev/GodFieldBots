@@ -72,7 +72,9 @@ class ParkedAuthority:
 
 
 def _plan_identity(plan: Any) -> Json:
-    return {'groups': [asdict(group) for group in plan.groups],
+    from gf_common.schedule import serialize_schedule
+
+    return {'groups': serialize_schedule(plan.groups, 4),
         'bindings': {label: asdict(binding) for label, binding in plan.bindings.items()},
         'output': str(plan.output), 'linkage': plan.linkage,
         'execution_deadline': plan.execution_deadline, 'wall_deadline': plan.wall_deadline}

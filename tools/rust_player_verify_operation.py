@@ -84,7 +84,8 @@ def metric_data(row: Json, *, observation_id: str, boot_id: str, run_id: str,
                 interval: tuple[int, int], startup_owner: tuple[int, int] | None = None) -> Json:
     closed(row, {'schema_version', 'kind', 'observation_id', 'owner', 'clock', 'scope',
         'start_monotonic_ns', 'end_monotonic_ns', 'complete', 'errors', 'counters',
-        'histograms', 'batch_rows', 'stage_seconds', 'queue'}, {'native_inference'})
+        'histograms', 'batch_rows', 'stage_seconds', 'queue'}, {'native_inference', 'native_checkpoint_queues',
+                                                             'native_game_lifecycle', 'collection_sealed_ns'})
     _pairing(row, observation_id=observation_id, boot_id=boot_id, run_id=run_id, startup_owner=startup_owner)
     if row['kind'] != 'rust-player-phase-metrics-v1':
         raise ContractError('metrics1 required')
@@ -96,6 +97,26 @@ def metric_data(row: Json, *, observation_id: str, boot_id: str, run_id: str,
         if row['owner']['role'] != 'native-inference' or row['scope']['phase'] != 'collection':
             raise ContractError('native inference totals require the collection service scope')
         _validate_inference_totals(row['native_inference'])
+    checkpoint_queues = None
+    if 'native_checkpoint_queues' in row:
+        if row['owner']['role'] != 'native-runtime':
+            raise ContractError('checkpoint queue metrics require the Native runtime owner')
+        checkpoint_queues = _checkpoint_queues(row['native_checkpoint_queues'])
+    lifecycle = {key: row[key] for key in ('native_game_lifecycle', 'collection_sealed_ns') if key in row}
+    if lifecycle:
+        if row['owner']['role'] != 'native-runtime' or row['scope']['phase'] != 'collection':
+            raise ContractError('lifecycle metrics require the Native collection owner')
+        sealed = integer(row['collection_sealed_ns'], start, end) if 'collection_sealed_ns' in row else end
+        games = lifecycle.get('native_game_lifecycle', {})
+        if type(games) is not dict:
+            raise ContractError('game lifecycle metrics require an episode map')
+        markers = ('admitted_ns', 'created_ns', 'joined_ns', 'terminal_ns', 'play_ended_ns', 'terminal_storage_ack_ns')
+        for events in games.values():
+            closed(events, set(), set(markers))
+            previous = start
+            for marker in markers:
+                if marker in events:
+                    previous = integer(events[marker], previous, sealed)
     closed(row['counters'], set(COUNTERS)); closed(row['histograms'], set(HISTOGRAMS))
     closed(row['stage_seconds'], set(STAGES))
     for value in row['counters'].values():
@@ -157,7 +178,29 @@ def metric_data(row: Json, *, observation_id: str, boot_id: str, run_id: str,
         'batch_rows': batches, 'batch_histogram': None if histogram is None else {str(k): v for k, v in histogram.items()},
         'pyo3_calls': None if None in pyo3 else sum(pyo3),
         'stage_seconds': row['stage_seconds'], 'stage_scope': 'synchronized host wall; not CUDA event time',
-        'queue': row['queue']} | ({'native_inference': row['native_inference']} if 'native_inference' in row else {})
+        'queue': row['queue']} | ({'native_inference': row['native_inference']} if 'native_inference' in row else {}) | (
+        {'native_checkpoint_queues': checkpoint_queues} if checkpoint_queues is not None else {}) | lifecycle
+
+
+def _checkpoint_queues(value: Json) -> Json:
+    data = closed(value, {'shared_depth_peak', 'checkpoints'})
+    if data['shared_depth_peak'] is not None:
+        integer(data['shared_depth_peak'], 1)
+    if type(data['checkpoints']) is not dict or not data['checkpoints']:
+        raise ContractError('checkpoint queue measurement requires versions')
+    queues = {}
+    for key, item in data['checkpoints'].items():
+        if type(key) is not str or re.fullmatch(r'[0-9a-f]{64}', key) is None:
+            raise ContractError('invalid measured checkpoint identity')
+        queue = closed(item, {'depth_peak', 'batch_row_counts', 'wait'})
+        if queue['depth_peak'] is not None:
+            integer(queue['depth_peak'], 1)
+        wait = histogram_data(queue['wait'])
+        counts = _batch_map(queue['batch_row_counts'])
+        if wait is None or wait['count'] != sum(size * count for size, count in counts.items()):
+            raise ContractError('checkpoint queue wait histogram differs from dispatched rows')
+        queues[key] = queue | {'wait': wait}
+    return data | {'checkpoints': queues}
 
 
 def _validate_inference_totals(value: Json) -> None:
@@ -170,7 +213,7 @@ def _validate_inference_totals(value: Json) -> None:
 
     row = closed(value, {'recipe', 'batch_width', 'batched_groups', 'useful_rows', 'dummy_rows',
         'scalar_rows', 'useful_size_counts', 'cuda_peak_allocated_bytes', 'cuda_peak_reserved_bytes'},
-        {'graph_replays'})
+        {'graph_replays', 'checkpoints'})
     groups, useful, dummy = (integer(row[name], 0) for name in ('batched_groups', 'useful_rows', 'dummy_rows'))
     integer(row['scalar_rows'], 0)
     counts = _batch_map(row['useful_size_counts'])
@@ -195,6 +238,44 @@ def _validate_inference_totals(value: Json) -> None:
     if (sum(counts.values()) != groups or sum(size * count for size, count in counts.items()) != useful
             or (width or 0) * groups != useful + dummy):
         raise ContractError('native inference group totals do not match the useful-size histogram')
+    if 'checkpoints' in row:
+        _validate_checkpoint_scoring(row['checkpoints'], width, groups, useful, row['scalar_rows'], row.get('graph_replays', 0))
+
+
+def _validate_checkpoint_scoring(value: Json, width: int | None, groups: int, rows: int,
+                                 scalar_rows: int, replays: int) -> None:
+    if type(value) is not dict or not value:
+        raise ContractError('checkpoint scoring requires versions')
+    total_groups = total_rows = total_scalars = total_replays = 0
+    for key, version in value.items():
+        if type(key) is not str or re.fullmatch(r'[0-9a-f]{64}', key) is None:
+            raise ContractError('invalid scored checkpoint identity')
+        shapes = closed(version, {'shapes'})['shapes']
+        if type(shapes) is not dict or not shapes:
+            raise ContractError('checkpoint scoring requires scored shapes')
+        for shape, entry in shapes.items():
+            group = closed(entry, {'groups', 'rows', 'graph_replays', 'seconds', 'useful_size_counts'})
+            n = integer(group['groups'], 1)
+            used = integer(group['rows'], n)
+            graph = integer(group['graph_replays'], 0, n)
+            _number(group['seconds'])
+            sizes = _batch_map(group['useful_size_counts'])
+            if sum(sizes.values()) != n or sum(size * count for size, count in sizes.items()) != used:
+                raise ContractError('checkpoint scoring counts differ from useful-row histogram')
+            if shape == 'scalar':
+                if graph or used != n:
+                    raise ContractError('scalar checkpoint scoring cannot replay graphs or group rows')
+                total_scalars += used
+                continue
+            if (width is None or type(shape) is not str
+                    or re.fullmatch(fr'{width}x[1-9][0-9]*x(?:0|[1-9][0-9]*)', shape) is None
+                    or max(sizes) > width):
+                raise ContractError('invalid checkpoint scoring shape')
+            total_groups += n
+            total_rows += used
+            total_replays += graph
+    if (total_groups, total_rows, total_scalars, total_replays) != (groups, rows, scalar_rows, replays):
+        raise ContractError('checkpoint scoring totals differ from collection totals')
 
 
 def _batch_map(value: Any) -> dict[int, int]:
@@ -546,6 +627,7 @@ def _native_chain(parent: Path, loaded: Any, scan: Any, state: Json, state_sha: 
     from gf_training.rust_player_completion import _audit_saved_data
     from gf_training.rust_player_lineage import (
         validate_completion,
+        validate_generation_pool,
         validate_record_shape,
         validate_run,
     )
@@ -563,6 +645,7 @@ def _native_chain(parent: Path, loaded: Any, scan: Any, state: Json, state_sha: 
         sha = scan.verified_digest(parent / 'generations' / f'{generation:06}.json')
         if row['generation'] != generation or row['parent_sha256'] != previous or row['run_id'] != state['run_id']:
             raise ContractError('native committed generation chain differs')
+        validate_generation_pool(row, state)
         records.append(row); previous = sha
     if previous != state['generation_sha256'] or scan.object(parent / 'latest.json') != {'generation': state['updates'], 'sha256': previous}:
         raise ContractError('native current generation differs')
@@ -903,8 +986,14 @@ def _audit_parent(parent: Path, loaded: Any, *, lane: str, observer_directory: P
                     'accepted_decisions': proof['accepted_decisions']}}
                 if mode is not None or full_source_audit:
                     from gf_training.rust_ppo_diagnostics import audit_source_update
+                    before = records[generation - 1]
+                    inference_files = ({n: records[n]['inference_sha256']
+                        for n in (before['generation'], *before['parent_controls']['snapshot_pool'])}
+                        if state['effective_config'].get('hpo_spec', {}).get('training_opponents', {}).get('version') == '2'
+                        else None)
                     verified = audit_source_update(ownership, loaded, state, records[generation - 1], record,
-                        update, full=full_source_audit, max_owned_bytes=scan.limit - scan.retained, deadline=deadline)
+                        update, full=full_source_audit, max_owned_bytes=scan.limit - scan.retained, deadline=deadline,
+                        inference_files=inference_files)
                     if verified is not None:
                         diagnostic['pack_verification'] = verified
             else:

@@ -265,6 +265,53 @@ lossの停滞だけで収束とは判断しません。次のDでの最終評価
 value MSEの推移、実時間と保存量を併せて見ます。初回の1seed・64評価試合だけで
 最適設定やseed間の安定性を判断せず、上位設定の確認ではseed群・評価量も見直します。
 
+### Native HPO6 の学習相手指定
+
+`[training_opponents]` の `version = "2"` で、外側のPPO更新ごとの試合割合を指定する。
+対応コード・wheelと受け入れ状況は[検証記録](verification/hpo-selfplay-generations.md)を参照。
+
+```toml
+[training_opponents]
+version = "2"
+generation_interval_updates = 100
+weights = { self = 0.5, "gen-1" = 0.5 }
+```
+
+標準、Refresh、self、3世代前を使う場合は、別の設定例として次を指定する。
+
+```toml
+[training_opponents]
+version = "2"
+generation_interval_updates = 100
+weights = { heuristic = 0.2, heuristic_refresh = 0.2, self = 0.3, "gen-3" = 0.3 }
+```
+
+各割合は0以上1以下の有限な値とし、設定全体の十進数の和が厳密に1であることを検証する。
+`0.2` と `2e-1` は同じ値になる。0の相手も名前を検査する。G更新ごとに固定版を保存し、
+`gen-1` は直近の完了世代、`gen-3` はそこから二つ前を指す。たとえばG=100で550更新後の
+収集では、現在はθ550、gen-1はθ500、gen-3はθ300。まだ生成されていない相手を除外し、
+残る割合で再正規化する。各試合数を切り捨て、余った試合は最大割合の相手に全て配る。
+同率は標準Heuristic、Refresh、self、gen-1以降の距離順で決める。gen-1だけを
+指定した設定では、未生成の期間に収集を開始すると実行エラーになる。退避した生成済み
+世代も対戦配分に含める。生成済み重みの読み込みに失敗した場合は実行エラーになる。
+
+selfは両席、それ以外は現在側だけを学習する。一つの試合から得られる採用判断数は
+対戦ごとに変わる。decision_budgetは実際に損失へ採用する一意な判断数を数える。
+学習相手に割り当てた試合数と、評価用のseat-swapパネルは別々に記録する。
+既存のv1 mixed-refresh-16-v1と設定を省略した場合は各runの元の規則を使う。
+
+過去版がGPUに収まりきらない更新では、確定した対戦を必要な版ごとに段階実行する。
+過去版の不変重みはRAMに保持し、段階の切替時に、必要なら保存PTをRAMへ読んでから
+PyTorchで準備済みGPU枠へコピーする。元の試合順・配分で一つの正式Sourceを確定する。
+判断予算Dに達した版の評価は、学習親の終了・GPU回収・Source監査の後に行う。
+
+小規模試験は `python -m tools.hpo_selfplay_smoke w8 mixed 新規ディレクトリ` で
+公開W8から4相手・8試合×4更新の設定を作成できる。ほかの対応profile、caseは同ツールの
+`--help` を参照する。正式な原本にはデータ用マウントを使う。公開W8のA/C/D/E/F
+性能試験は `python -m tools.hpo_selfplay_benchmark E 新規ディレクトリ` の形式で
+別に作成し、出力されたTOMLをその試験ビルドの `gf-bots hpo run --config` に渡す。
+両ツールの生成だけでは試合・更新・評価は実行されない。
+
 ### チェックポイントの定期評価
 
 公開CLIの `hpo run` で、campaign schema 4のMLP・GRU・Transformerとschema 5・6の

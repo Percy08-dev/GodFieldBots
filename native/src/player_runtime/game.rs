@@ -108,6 +108,10 @@ pub struct GameSpec {
     #[serde(default)]
     pub learner_viewer: Option<u8>,
     #[serde(default)]
+    pub learner_viewers: Option<Vec<u8>>,
+    #[serde(default)]
+    pub native_training: Option<bool>,
+    #[serde(default)]
     pub runtime_evidence: Value,
     #[serde(default)]
     pub clock: Value,
@@ -118,7 +122,34 @@ pub struct GameSpec {
     #[serde(skip)]
     shared_authorization: Option<reqwest::header::HeaderValue>,
 }
+
+pub(super) fn learning_seats(legacy: Option<u8>, explicit: Option<&[u8]>) -> Result<[bool; 2]> {
+    match (legacy, explicit) {
+        (None, None) => Ok([false, false]),
+        (Some(1), None) | (None, Some([1])) => Ok([true, false]),
+        (Some(2), None) | (None, Some([2])) => Ok([false, true]),
+        (None, Some([1, 2])) => Ok([true, true]),
+        _ => Err(error("invalid or ambiguous learner seats")),
+    }
+}
+
 impl GameSpec {
+    pub(super) fn records_learner(&self, viewer: u8) -> bool {
+        if let Some(viewers) = &self.learner_viewers {
+            self.native_training == Some(true) && viewers.contains(&viewer)
+        } else {
+            self.learner_viewer == Some(viewer)
+        }
+    }
+
+    pub(super) fn has_native_learner(&self) -> bool {
+        self.records_learner(1) || self.records_learner(2)
+    }
+
+    pub(super) fn has_learning_seats(&self) -> bool {
+        self.learner_viewer.is_some() || self.learner_viewers.is_some()
+    }
+
     pub fn has_sequence(&self) -> bool {
         self.policies.iter().any(|policy| matches!(policy.kind.as_str(), "gru" | "transformer"))
     }
@@ -138,9 +169,25 @@ impl GameSpec {
             "game cleanup deadline must cover execution deadline",
         )?;
         Costs::parse(&self.numeric_costs)?;
-        if let Some(viewer) = self.learner_viewer {
-            ensure(matches!(viewer, 1 | 2) && self.policies[usize::from(viewer - 1)].kind == "mlp",
-                "PPO learner route requires an explicit MLP seat")?;
+        let seats = learning_seats(self.learner_viewer, self.learner_viewers.as_deref())?;
+        ensure(
+            self.learner_viewers.is_some() == self.native_training.is_some()
+                && seats.iter().enumerate().all(|(i, &learns)| {
+                    if self.records_learner(i as u8 + 1) {
+                        self.policies[i].kind == "mlp"
+                    } else {
+                        !learns || matches!(self.policies[i].kind.as_str(), "mlp" | "gru" | "transformer")
+                    }
+                }),
+            "learning seats require an explicit compatible capture route",
+        )?;
+        if seats == [true, true] {
+            let [one, two] = &self.policies;
+            ensure(
+                one.checkpoint.is_some() && one.checkpoint == two.checkpoint
+                    && one.kind == two.kind && one.epoch == two.epoch,
+                "self-play requires two distinct viewers of the same committed policy",
+            )?;
         }
         for p in &self.policies {
             ensure(
@@ -376,7 +423,7 @@ struct Actor {
     report: GameReport,
     final_observations: Vec<Value>,
     replays: Vec<Value>,
-    training: Option<Trajectory>,
+    training: [Option<Trajectory>; 2],
     history_recording: Option<storage::Reservation>,
 }
 
@@ -542,7 +589,7 @@ impl Actor {
             report,
             final_observations: vec![],
             replays: vec![],
-            training: None,
+            training: [None, None],
             history_recording: None,
         })
     }
@@ -563,9 +610,6 @@ impl Actor {
             if let Some(journal) = journal.as_ref() {
                 journal.check_context(&self.spec)?;
             }
-            if self.spec.learner_viewer.is_some() {
-                self.training = Some(Trajectory::new(storage.account().account));
-            }
         }
         self.http.attest().await?;
         let definitions = if let Some(cache) = &self.spec.shared_catalog {
@@ -574,6 +618,7 @@ impl Actor {
             Arc::new(self.http.catalog().await?)
         };
         let (game, receipt) = self.http.create().await?;
+        dispatcher.metrics.game_lifecycle(&self.spec.episode, "created_ns");
         self.game = Some(game.clone());
         self.report.game = Some(game.clone());
         self.report.shared_slot = receipt;
@@ -581,7 +626,6 @@ impl Actor {
         if let Some(admission) = prejoin {
             // Activation has checked every Journal against this exact wave.
             *journal = Some(admission.wait(self.spec.deadline).await?);
-            self.training = Some(Trajectory::new(storage.account().account));
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
@@ -589,10 +633,15 @@ impl Actor {
                 return Err(Error::Deadline);
             }
         }
+        self.training = std::array::from_fn(|seat| {
+            self.spec.records_learner(seat as u8 + 1)
+                .then(|| Trajectory::new(storage.account().account))
+        });
         *join_started = true;
         for viewer in [1, 2] {
             self.http.join(&game, &command_id()?, viewer).await?;
         }
+        dispatcher.metrics.game_lifecycle(&self.spec.episode, "joined_ns");
         let legacy_config;
         let legacy_costs;
         let prepared = self.spec.prepared.as_deref();
@@ -615,6 +664,7 @@ impl Actor {
         let mut obs = self.http.observe(&game, 1).await?;
         loop {
             if !obs["result"].is_null() {
+                dispatcher.metrics.game_lifecycle(&self.spec.episode, "terminal_ns");
                 self.report.end_kind = "natural".into();
                 self.report.outcome = obs["result"].clone();
                 break;
@@ -719,7 +769,7 @@ impl Actor {
             let selected = if let Some(index) = seat.policy.select(&input, config, table)? {
                 index
             } else {
-                let learner = self.spec.learner_viewer == Some(actor);
+                let learner = self.training[seat_index].is_some();
                 let row =
                     if let (DecisionFrame::Deferred(frame), DecisionSearch::Deferred(generated)) =
                         (&frame, &generated)
@@ -729,7 +779,7 @@ impl Actor {
                             .expect("deferred serving recipe");
                         let account = if learner {
                             let trajectory =
-                                self.training.as_mut().expect("explicit learner trajectory");
+                                self.training[seat_index].as_mut().expect("explicit learner trajectory");
                             trajectory.reserve_next()?;
                             Some(trajectory.account())
                         } else {
@@ -752,7 +802,7 @@ impl Actor {
                     } else if let CandidateTable::Persisted(table) = table {
                         if learner {
                             let training =
-                                self.training.as_mut().expect("explicit learner trajectory");
+                                self.training[seat_index].as_mut().expect("explicit learner trajectory");
                             training.reserve_next()?;
                             let (serving, kept) = ServingRow::build_training(
                                 frame.value(),
@@ -935,10 +985,11 @@ impl Actor {
                 && let Some(row) = training_row
             {
                 let scores = scores.expect("accepted learner MLP inference");
-                self.training.as_mut().expect("explicit learner trajectory")
+                self.training[seat_index].as_mut().expect("explicit learner trajectory")
                     .accept(row, scores.identity.request, scores.sample, scores.logprob, scores.value);
             }
             if ack["status"] == "terminal" {
+                dispatcher.metrics.game_lifecycle(&self.spec.episode, "terminal_ns");
                 self.report.end_kind = "natural".into();
                 self.report.outcome = ack["result"].clone();
             } else if ack["status"] == "aborted" {
@@ -1224,6 +1275,7 @@ pub(super) async fn run(
         actor.report.inference_released = true;
         return actor.report;
     }
+    dispatcher.metrics.game_lifecycle(&episode, "play_ended_ns");
     actor.cleanup(&dispatcher, &cancel).await;
     let game = actor.game.as_deref().unwrap_or("");
     let healthy = actor.report.end_kind == "natural"
@@ -1244,7 +1296,7 @@ pub(super) async fn run(
             &actor.spec,
             Some([&actor.seats[0].history, &actor.seats[1].history]),
             if healthy {
-                actor.training.as_mut()
+                Some(&mut actor.training)
             } else {
                 None
             },
@@ -1262,15 +1314,24 @@ pub(super) async fn run(
         },
         None => None,
     };
-    let mut training = None;
-    if let Some(trajectory) = actor.training.take()
-        && healthy
-    {
-        match trajectory.finish(&actor.spec, game, &actor.report.outcome) {
-            Ok(episode) => training = Some(episode),
-            Err(error) => actor.report.error = Some(error.to_string()),
+    let training = if healthy {
+        let mut episodes = Vec::new();
+        for (i, trajectory) in actor.training.into_iter().enumerate() {
+            if let Some(trajectory) = trajectory {
+                match trajectory.finish(&actor.spec, i as u8 + 1, game, &actor.report.outcome) {
+                    Ok(episode) => episodes.push(episode),
+                    Err(error) => {
+                        actor.report.error = Some(error.to_string());
+                        episodes.clear();
+                        break;
+                    }
+                }
+            }
         }
-    }
+        (!episodes.is_empty()).then_some(episodes)
+    } else {
+        None
+    };
     let release_key = if actor.report.inference_released && actor.report.cleanup_errors.is_empty() {
         Some((
             actor.spec.run.clone(),
@@ -1311,7 +1372,10 @@ pub(super) async fn run(
             training, Some(http_diagnostics), journal)
         .await
     {
-        Ok(()) => actor.report.storage_accepted = true,
+        Ok(()) => {
+            dispatcher.metrics.game_lifecycle(&episode, "terminal_storage_ack_ns");
+            actor.report.storage_accepted = true;
+        }
         Err(e) => {
             cancel.cancel();
             storage.close(e.clone());

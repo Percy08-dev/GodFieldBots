@@ -575,6 +575,51 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn self_play_packs_each_viewers_full_rewards_and_only_selected_endpoints() {
+        use super::super::{RowIdentity, RowOperands};
+
+        let deadline = monotonic() + 30.;
+        let policy = json!({"kind":"mlp", "seed":17, "checkpoint":"a".repeat(64), "epoch":2,
+            "limits":{"max_decisions":8,"max_episode_events":256,"max_interval_events":32,
+            "max_candidates":4,"max_positions":18,"aggregate_window":128}});
+        let spec: GameSpec = serde_json::from_value(json!({
+            "episode":"self", "run":"run", "trial":"batch-000002", "server":{}, "actions":{},
+            "rules":{}, "numeric_costs":{}, "policies":[policy.clone(),policy],
+            "max_decisions":16, "deadline":deadline, "cleanup_deadline":deadline,
+            "learner_viewers":[1,2], "native_training":true
+        })).unwrap();
+        let mailbox = Mailbox::new(4 << 20, 1).unwrap();
+        let account = mailbox.account().account;
+        let make_episode = |viewer, values: [f64; 2]| {
+            let mut trajectory = Trajectory::new(account.clone());
+            for (position, value) in values.into_iter().enumerate() {
+                trajectory.reserve_next().unwrap();
+                let row = RowOperands {
+                    frame: vec![], candidates: vec![], events: 0, event_widths: [0; 3],
+                    card_order_index: 0, count: 1, revision: position as u64,
+                    identity: RowIdentity::sealed(&"b".repeat(64), &"c".repeat(64)).unwrap(),
+                    lease: account.reserve_training(0).unwrap(),
+                };
+                trajectory.accept(row, position as u64, 0, -(viewer as f64), value);
+            }
+            trajectory.finish(&spec, viewer, "same-game", &json!({"win":{"winner":1}})).unwrap()
+        };
+        let one = make_episode(1, [0.25, -0.5]);
+        let two = make_episode(2, [0.25, 0.5]);
+        assert!(PlayerPpoBatch::build(vec![one.clone(), one.clone()], 0.5, None, deadline).is_err());
+        let batch = PlayerPpoBatch::build(vec![one, two], 0.5, Some(vec![(0, 0), (1, 1)]), deadline).unwrap();
+        assert_eq!(batch.targets[0].target.as_slice().unwrap(), &[0.25, 1.]);
+        assert_eq!(batch.targets[1].target.as_slice().unwrap(), &[-0.25, -1.]);
+        let scale = (0.75_f64 / (0.75 + 1e-8)) as f32;
+        assert_eq!(batch.targets[0].advantage.as_slice().unwrap(), &[scale, 0.]);
+        assert_eq!(batch.targets[1].advantage.as_slice().unwrap(), &[0., -scale]);
+        assert_eq!(batch.episodes[0].old_logprob.as_slice().unwrap(), &[-1., -1.]);
+        assert_eq!(batch.episodes[1].old_logprob.as_slice().unwrap(), &[-2., -2.]);
+        assert!(pack(&batch, vec![(0, 1)], Part::All, None).is_err());
+        assert!(pack(&batch, vec![(1, 0)], Part::All, None).is_err());
+    }
+
+    #[test]
     fn acting_tokens_ragged_padding_partial_selection_and_native_lifetime() {
         let originals: Value = serde_json::from_slice(include_bytes!(
             "../../../../tests/fixtures/rust_player_v5/originals.json"
@@ -646,7 +691,7 @@ mod tests {
             );
         }
         let finished = trajectory
-            .finish(&spec, "game", &json!({"win":{"winner":viewer}}))
+            .finish(&spec, viewer as u8, "game", &json!({"win":{"winner":viewer}}))
             .unwrap();
         let evidence = super::super::PlayerPpoEpisode::new(finished.clone());
         let reserved = bank.used();

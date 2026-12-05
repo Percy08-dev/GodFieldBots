@@ -103,6 +103,21 @@ class EpisodeEncodingContext:
     deadline: float
     clock: Json | None = None
     learner_viewer: int | None = None
+    learner_viewers: tuple[int, ...] | None = None
+    native_training: bool | None = None
+
+    def native_viewers(self) -> tuple[int, ...]:
+        if self.learner_viewers is not None:
+            return self.learner_viewers if self.native_training else ()
+        return () if self.learner_viewer is None else (self.learner_viewer,)
+
+    def wire(self) -> Json:
+        values = asdict(self)
+        if self.learner_viewers is None:
+            del values["learner_viewers"], values["native_training"]
+        else:
+            del values["learner_viewer"]
+        return values
 
 
 @dataclass(frozen=True)
@@ -114,10 +129,10 @@ class EpisodeEncodingPlan:
 
 
 def episode_encoding_plan(context: EpisodeEncodingContext, *, omit_receipt_copy: bool = False) -> EpisodeEncodingPlan:
-    controls = asdict(replace(context, runtime_evidence={}) if omit_receipt_copy else context)
+    controls = (replace(context, runtime_evidence={}) if omit_receipt_copy else context).wire()
     del controls["runtime_evidence"]
     if context.learner_viewer is None:
-        del controls["learner_viewer"]
+        controls.pop("learner_viewer", None)
     return EpisodeEncodingPlan(context.episode_id, digest(controls))
 
 
@@ -425,8 +440,9 @@ class _Journal(CardInstanceJournal):
 
 
 def _verify_training_trajectory(native: Any, context: EpisodeEncodingContext, game: str,
-                                outcome: Any, rows: list[_AcceptedTrainingRow]) -> None:
-    viewer = integer(context.learner_viewer, 1, 2)
+                                outcome: Any, rows: list[_AcceptedTrainingRow], viewer: int | None = None) -> None:
+    if viewer is None:
+        viewer = integer(context.learner_viewer, 1, 2)
     policy = context.policies[viewer - 1].native
     winner = None if outcome == 'draw' else outcome['win']['winner']
     try:
@@ -465,18 +481,18 @@ class WriterTrainingEpisode:
         self._lease.resize(self._active_bytes + balance)
         self._active_bytes += balance
 
-    def accept(self, viewer: int, action: Json, row: _AcceptedTrainingRow | None) -> None:
+    def accept_action(self, viewer: int, action: Json) -> None:
         from gf_training.structured_rollout import _owned_bytes
         action_bytes = _owned_bytes(action)
-        self.grow(action_bytes + (_owned_bytes(row) if row is not None else 0))
+        self.grow(action_bytes)
         self._action_bytes += action_bytes
         self.actions[viewer - 1].append(action)
-        if row is not None:
-            self.rows.append(row)
+    def accept_row(self, row: _AcceptedTrainingRow) -> None:
+        from gf_training.structured_rollout import _owned_bytes
+        self.grow(_owned_bytes(row))
+        self.rows.append(row)
 
-    def seal(self, bundle: Any, context: EpisodeEncodingContext, game: str,
-             journal: _Journal, outcome: Any, replays: list[Json]) -> None:
-        from gf_training.structured_rollout import _episode_records_digest, _owned_bytes
+    def reconcile(self, context: EpisodeEncodingContext, game: str, outcome: Any, replays: list[Json]) -> None:
 
         viewers = {replay["viewer_player_id"]: replay for replay in replays}
         if set(viewers) != {1, 2} or len(replays) != 2 or any(replay['game_id'] != game for replay in replays):
@@ -484,20 +500,26 @@ class WriterTrainingEpisode:
         for viewer, actions in enumerate(self.actions, 1):
             reconcile_replay(viewers[viewer], viewer, actions, outcome,
                              action_contract=context.actions.action_contract)
-        del actions
+        for actions in self.actions:
+            actions.clear()
+        self.grow(-self._action_bytes)
+        self._action_bytes = 0
+
+    def seal(self, native: Any, context: EpisodeEncodingContext, game: str,
+             journal: _Journal, outcome: Any, viewer: int) -> None:
+        from gf_training.structured_rollout import _episode_records_digest, _owned_bytes
+
         if journal.count != len(self.rows):
             raise ContractError("accepted learner count differs from actual Journal")
-        native = bundle._training_episode()
         if type(native) is not gf_native.PlayerPpoEpisode:
             raise ContractError("native learner training capability missing from healthy terminal")
-        _verify_training_trajectory(native, context, game, outcome, self.rows)
+        _verify_training_trajectory(native, context, game, outcome, self.rows, viewer)
         self.boundary = journal.bank.boundary
         # Snapshot exact decision-prefix bytes before retiring the writer Journal.
         # These events are used only to preserve the numeric format's raw fields.
         self.grow(sum(sys.getsizeof(raw) + 8 for raw in journal.bank._events))
         self.events = tuple(journal.bank._events)
         self.outcome = outcome
-        viewer = integer(context.learner_viewer, 1, 2)
         policy = context.policies[viewer - 1].native
         self.facts = {"episode_id": context.episode_id, "game_id": game, "viewer": viewer,
             "checkpoint": policy["checkpoint"], "epoch": policy["epoch"], "decisions": len(self.rows),
@@ -506,10 +528,6 @@ class WriterTrainingEpisode:
                 ((row.frame, row.selection.table_hash, row.selection) for row in self.rows),
                 "natural", outcome, None)}
         self.grow(_owned_bytes((self.boundary, outcome, self.facts)))
-        for actions in self.actions:
-            actions.clear()
-        self.grow(-self._action_bytes)
-        self._action_bytes = 0
         self.native = native
 
     def close(self) -> None:
@@ -543,8 +561,14 @@ class CanonicalEpisodeEncoder:
         self.first_player: int | None = None
         self.originals: list[Any] = []
         self.seen: set[int] = set()
-        self.training = WriterTrainingEpisode(sink.budget) if context.learner_viewer is not None else None
+        self.training_by_viewer = {viewer: WriterTrainingEpisode(sink.budget) for viewer in context.native_viewers()}
+        self._training_replay = next(iter(self.training_by_viewer.values()), None)
         self._training_pending: _AcceptedTrainingRow | None = None
+
+    @property
+    def training(self) -> WriterTrainingEpisode | None:
+        """Original one-seat accessor retained for existing writers/tests."""
+        return next(iter(self.training_by_viewer.values()), None)
 
     def _open(self, game: str) -> None:
         if self.game is not None:
@@ -729,7 +753,7 @@ class CanonicalEpisodeEncoder:
             else:
                 assert isinstance(frame, DecisionFrame)
                 index = journal.begin_frame(frame, delta, generated, selection, data["command"], {})
-            if viewer == c.learner_viewer:
+            if viewer in self.training_by_viewer:
                 self._training_pending = _AcceptedTrainingRow(frame, selection, candidate_count)
             self.pending = viewer, data["command"]["command_id"]
             assert index == journal.count - 1
@@ -757,8 +781,10 @@ class CanonicalEpisodeEncoder:
                     )
                 },
             )
-            if self.training is not None and response["status"] in ("active", "terminal"):
-                self.training.accept(viewer, data["command"]["action"], self._training_pending)
+            if self._training_replay is not None and response["status"] in ("active", "terminal"):
+                self._training_replay.accept_action(viewer, data["command"]["action"])
+                if self._training_pending is not None:
+                    self.training_by_viewer[viewer].accept_row(self._training_pending)
             self._training_pending = None
             self.revision = response["state_revision"]
             self.pending = None
@@ -824,12 +850,14 @@ class CanonicalEpisodeEncoder:
                     )
                 elif bank["events"]:
                     raise ContractError("events without a created participant journal")
-            reconciled = (self.training is not None and report["end_kind"] == "natural"
+            reconciled = (bool(self.training_by_viewer) and report["end_kind"] == "natural"
                           and report["error"] is None and not report["cleanup_errors"] and report["inference_released"])
             if reconciled:
-                assert self.training is not None
-                self.training.seal(bundle, c, bundle.game,
-                    self.journals[integer(c.learner_viewer, 1, 2)], report["outcome"], data["replays"])
+                assert self._training_replay is not None
+                self._training_replay.reconcile(c, bundle.game, report["outcome"], data["replays"])
+                for index, (viewer, training) in enumerate(self.training_by_viewer.items()):
+                    native = bundle._training_episode(index) if index else bundle._training_episode()
+                    training.seal(native, c, bundle.game, self.journals[viewer], report["outcome"], viewer)
             for original_replay in data["replays"]:
                 viewer = original_replay.get("viewer_player_id", original_replay.get("viewer"))
                 integer(viewer, 1, 2)
@@ -858,18 +886,10 @@ class CanonicalEpisodeEncoder:
         if not packet.same_original(bundle) or bundle.episode != self.context.episode_id:
             raise ContractError("rollout terminal differs from original")
         from gf_training.structured_rollout import _owned_bytes
-        training = self.training
-        proof = None
-        if packet.has_evidence():
-            if training is None:
-                raise ContractError("evaluation Journal must not produce learner evidence")
-            transferred = packet.evidence_bytes()
-            training.grow(transferred)
-            encoded, events, payloads = packet.copy_evidence()
-            proof = json.loads(encoded)
-            report = proof["report"]
-        else:
-            report = json.loads(packet.report_json())
+        proofs = packet.has_evidence()
+        if proofs and not self.training_by_viewer:
+            raise ContractError("evaluation Journal must not produce learner evidence")
+        report = json.loads(packet.report_json())
         self.game = bundle.game or None
         self._rollout_packet = packet
         self.originals.append(bundle)
@@ -880,7 +900,7 @@ class CanonicalEpisodeEncoder:
             lease = self.sink.budget.reserve(length)
             try:
                 member = packet.copy_member(index)
-                if training is None and name == "native-terminal.json" and report["end_kind"] == "natural":
+                if not self.training_by_viewer and name == "native-terminal.json" and report["end_kind"] == "natural":
                     observations = json.loads(member)["terminal_observations"]
                     first = integer(observations[0]["first_player"], 1, 2)
                     if len(observations) != 2 or observations[1]["first_player"] != first:
@@ -893,31 +913,35 @@ class CanonicalEpisodeEncoder:
                 raise
         packet.release_members()
         self.terminal = report
-        if proof is None:
+        if not proofs:
             return
-
-        assert training is not None
-        data = proof["facts"]
-        viewer = data["viewer"]
-        if (viewer != self.context.learner_viewer or data["episode_id"] != bundle.episode
-                or data["game_id"] != bundle.game or data["decisions"] != len(payloads)):
-            raise ContractError("completed rollout numeric facts differ")
-        training.boundary = EventBoundary(**proof["boundary"])
-        training.outcome = proof["outcome"]
-        training.events = tuple(events)
-        training.facts = data
-        for (row, candidates), payload in zip(proof["rows"], payloads, strict=True):
-            frame = _VerifiedJournalFrame(
-                viewer, data["episode_id"], row["revision"], row["interval_start"],
-                EventBoundary(**row["boundary"]), row["interval_start_hash"], payload, row["frame_hash"],
-                action_contract=self.context.actions.action_contract
-                if self.context.actions.action_contract.requires_direct_defense else None)
-            training.rows.append(_AcceptedTrainingRow(frame, parse_selection(row["selection"]), candidates))
-        training.grow(_owned_bytes((training.events, training.rows, training.boundary,
-                                    training.outcome, training.facts)) - transferred)
-        training.native = bundle._training_episode()
-        if type(training.native) is not gf_native.PlayerPpoEpisode:
-            raise ContractError("completed rollout returned no original numeric Episode")
+        for index, (viewer, training) in enumerate(self.training_by_viewer.items()):
+            transferred = packet.evidence_bytes(index) if index else packet.evidence_bytes()
+            training.grow(transferred)
+            encoded, events, payloads = packet.copy_evidence(index) if index else packet.copy_evidence()
+            proof = json.loads(encoded)
+            if proof['report'] != report:
+                raise ContractError("learner evidence differs from original terminal")
+            data = proof["facts"]
+            if (data["viewer"] != viewer or data["episode_id"] != bundle.episode
+                    or data["game_id"] != bundle.game or data["decisions"] != len(payloads)):
+                raise ContractError("completed rollout numeric facts differ")
+            training.boundary = EventBoundary(**proof["boundary"])
+            training.outcome = proof["outcome"]
+            training.events = tuple(events)
+            training.facts = data
+            for (row, candidates), payload in zip(proof["rows"], payloads, strict=True):
+                frame = _VerifiedJournalFrame(
+                    viewer, data["episode_id"], row["revision"], row["interval_start"],
+                    EventBoundary(**row["boundary"]), row["interval_start_hash"], payload, row["frame_hash"],
+                    action_contract=self.context.actions.action_contract
+                    if self.context.actions.action_contract.requires_direct_defense else None)
+                training.rows.append(_AcceptedTrainingRow(frame, parse_selection(row["selection"]), candidates))
+            training.grow(_owned_bytes((training.events, training.rows, training.boundary,
+                                        training.outcome, training.facts)) - transferred)
+            training.native = bundle._training_episode(index) if index else bundle._training_episode()
+            if type(training.native) is not gf_native.PlayerPpoEpisode:
+                raise ContractError("completed rollout returned no original numeric Episode")
         packet.release_evidence()
 
     def retire(self) -> None:
@@ -927,9 +951,10 @@ class CanonicalEpisodeEncoder:
         self.journals.clear()
         self.policy_states.clear()
         self._training_pending = None
-        if self.training is not None:
-            self.training.close()
-            self.training = None
+        for training in self.training_by_viewer.values():
+            training.close()
+        self.training_by_viewer.clear()
+        self._training_replay = None
 
 
 def _verified_pending_frame(
@@ -1258,7 +1283,7 @@ class RustPlayerStorage:
             raise ValueError("context plans require explicit deferred mode")
         self.deferred_contexts = deferred_contexts
         self.training = training
-        self._training_episodes: dict[str, WriterTrainingEpisode] = {}
+        self._training_episodes: dict[tuple[str, int], WriterTrainingEpisode] = {}
         self._sealed_logical_sha256: str | None = None
         self._training_seal_verified = False
         self._context_plans = {plan.episode_id: plan for plan in context_plans}
@@ -1484,22 +1509,21 @@ class RustPlayerStorage:
             raise ContractError("complete committed groups required for writer inventory")
         return value
 
-    def training_evidence(self, inventory: RustWriterInventory, episode_ids: tuple[str, ...]) -> list[Json]:
+    def training_evidence(self, inventory: RustWriterInventory, seat_ids: tuple[tuple[str, int], ...]) -> list[Json]:
         if (not self.training or inventory._closed or inventory._loan.workspace is not self._workspace_lease
-                or set(episode_ids) != self._training_episodes.keys() or len(set(episode_ids)) != len(episode_ids)):
+                or set(seat_ids) != self._training_episodes.keys() or len(set(seat_ids)) != len(seat_ids)):
             raise ContractError("complete committed learner trajectories required")
-        rows = [dict(self._training_episodes[episode].facts) for episode in episode_ids]
-        if len({row['game_id'] for row in rows}) != len(rows):
-            raise ContractError("duplicate learner trajectory game identity")
-        return rows
+        return [dict(self._training_episodes[seat].facts) for seat in seat_ids]
 
-    def bind_contexts(self, contexts: tuple[EpisodeEncodingContext, ...], *, shared: bool = False) -> None:
+    def bind_contexts(self, contexts: tuple[EpisodeEncodingContext, ...], *, shared: bool = False,
+                      curriculum_waves: bool = False) -> None:
         """Bind one complete group or the entire shared-server plan before admission."""
         if not self.deferred_contexts:
             raise ContractError("late contexts require explicit deferred mode")
-        self._rpc("contexts", (contexts, shared))
+        self._rpc("contexts", (contexts, shared, curriculum_waves))
 
-    def _bind_contexts(self, contexts: tuple[EpisodeEncodingContext, ...], shared: bool) -> None:
+    def _bind_contexts(self, contexts: tuple[EpisodeEncodingContext, ...], shared: bool,
+                       curriculum_waves: bool = False) -> None:
         if type(contexts) is not tuple or not contexts or any(type(c) is not EpisodeEncodingContext for c in contexts):
             raise ContractError("actual immutable episode contexts required")
         names = {c.episode_id for c in contexts}
@@ -1511,7 +1535,8 @@ class RustPlayerStorage:
         if any(self.runtime.game_admission_attempted(c.run_id, c.trial, c.episode_id) for c in contexts):
             raise ContractError("actual native admission already attempted before context binding")
         first = contexts[0]
-        bind_cohort = shared and self._actor_owned_journal and first.actions.generator == GROUPED_GENERATOR_V7
+        bind_cohort = shared and self._actor_owned_journal and (
+            first.actions.generator == GROUPED_GENERATOR_V7 or curriculum_waves)
         if any(c.run_id != self.run_id or episode_encoding_plan(c, omit_receipt_copy=bind_cohort)
                 != self._context_plans[c.episode_id]
                 for c in contexts):
@@ -1560,8 +1585,10 @@ class RustPlayerStorage:
                     "template_ids": self._rollout_header_ids(context),
                 }
                 if self.evaluation:
-                    if context.learner_viewer is not None:
+                    if context.learner_viewer is not None or context.learner_viewers is not None:
                         raise ContractError("evaluation Journal cannot bind a learner seat")
+                elif context.learner_viewers is not None:
+                    episode["learner_viewers"] = context.learner_viewers
                 else:
                     episode["learner_viewer"] = context.learner_viewer
                 if bind_cohort:
@@ -1632,11 +1659,11 @@ class RustPlayerStorage:
         self._training_seal_verified = True
         return observed
 
-    def take_training_episodes(self, episode_ids: tuple[str, ...]) -> tuple[WriterTrainingEpisode, ...]:
+    def take_training_episodes(self, seat_ids: tuple[tuple[str, int], ...]) -> tuple[WriterTrainingEpisode, ...]:
         if (not self.training or not self._sealed or self._thread.is_alive() or not self._training_seal_verified
-                or set(episode_ids) != self._training_episodes.keys()):
+                or set(seat_ids) != self._training_episodes.keys()):
             raise ContractError("actual sealed learner trajectories required")
-        result = tuple(self._training_episodes[episode] for episode in episode_ids)
+        result = tuple(self._training_episodes[seat] for seat in seat_ids)
         self._training_episodes.clear()
         return result
 
@@ -1781,8 +1808,9 @@ class RustPlayerStorage:
         self.committed.add(group.group_id)
         for episode in group.episodes:
             encoder = self.encoders[episode]
-            if encoder.training is not None and encoder.training.native is not None:
-                self._training_episodes[episode], encoder.training = encoder.training, None
+            for viewer, training in tuple(encoder.training_by_viewer.items()):
+                if training.native is not None:
+                    self._training_episodes[episode, viewer] = encoder.training_by_viewer.pop(viewer)
             encoder.retire()
         sink.close()
 

@@ -219,3 +219,54 @@ def test_actor_journal_selects_materialized_shared_model5_w8(tmp_path, resume):
     collector.config = loaded.config
     collector.declaration = loaded.config.hpo_spec["runtime"]
     assert collector._uses_actor_owned_journal(native_rollout=True)
+
+
+def test_resident_waves_preserve_full_fit_order_and_group_one_historical_version():
+    original = ((None, 2), ("old-b", 4), ("old-a", 4), ("old-b", 4), ("latest", 4))
+    assert collection.resident_waves(original, current="latest", fits=lambda versions, seats: versions <= 3) == (
+        (0, 1, 2, 3, 4),)
+    assert collection.resident_waves(original, current="latest", fits=lambda versions, seats: versions <= 2) == (
+        (0, 1, 3, 4), (2,))
+    with pytest.raises(ContractError, match="one historical opponent"):
+        collection.resident_waves(original, current="latest", fits=lambda versions, seats: versions == 1)
+
+
+def test_resident_waves_budget_current_and_historical_seat_history_separately():
+    original = ((None, 10), ("first", 5), ("second", 5))
+    assert collection.resident_waves(original, current="current", fits=lambda versions, seats: seats <= 10) == (
+        (0,), (1, 2))
+
+
+def test_writer_overlap_only_charges_missing_banks_once_per_wave():
+    groups = tuple(EpisodeGroup(seed, (EpisodeSpec(seed, ("current", opponent), (1, 2), seed),))
+                   for seed, opponent in (("first", "ram-a"), ("second", "ram-b"),
+                                          ("third", "pt-c"), ("fourth", "pt-c")))
+    assert collection.additional_wave_bank_bytes(groups, ((0, 1), (2, 3)), {"pt-c": 4096}) == 4096
+
+
+def test_wave_inference_retirement_timeout_preserves_pending_checkpoint():
+    import threading
+
+    from gf_simulator_client.rust_player import RustPlayerRuntime
+
+    runtime = RustPlayerRuntime.__new__(RustPlayerRuntime)
+    runtime._lock = threading.RLock()
+    runtime._settled = threading.Condition()
+    key = ("run", "trial", "episode")
+    route = ("run", "trial", "game")
+    runtime._active_routes = {route: 1}
+    runtime._holds = {key: ["checkpoint"]}
+    runtime._service_error = None
+    released = []
+    runtime.service = SimpleNamespace(release=released.append)
+    owners = [(key, "game")]
+
+    with pytest.raises(ContractError, match="checkpoint release deadline"):
+        runtime._settle_deferred_storage_releases(owners, time.monotonic() - 1)
+    assert runtime._holds == {key: ["checkpoint"]}
+    assert released == []
+
+    runtime._active_routes.clear()
+    runtime._settle_deferred_storage_releases(owners, time.monotonic() + 1)
+    assert runtime._holds == {}
+    assert released == ["checkpoint"]

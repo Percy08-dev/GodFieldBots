@@ -17,6 +17,7 @@ from gf_common.card_instance_collection import HPO_EVALUATION_STREAM_VERSION
 from gf_common.domain import ContractError, Json, canonical, closed, digest, integer
 from gf_common.group_pack import parse_json
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as LAYOUT
+from gf_common.training_opponents import CURRICULUM_HPO_RECIPE
 from gf_models.hpo_config import hpo_model_config, model_config_v4, model_defaults_v4
 from gf_training.hpo_config import (
     MAX_VALIDATION_STATES,
@@ -69,7 +70,7 @@ def proposal_seed(seed: int, number: int) -> int:
 
 
 def canonical_control(config: HPOCampaignConfig) -> EffectiveSettings:
-    if config.model.version == "5":
+    if config.model.version == "5" or config.training.version == CURRICULUM_HPO_RECIPE:
         return effective_settings(config.model, config.training, {}, layout=LAYOUT)
     return effective_settings(model_defaults_v4(config.model_id), HPOTrainingConfig(), {}, layout=LAYOUT)
 
@@ -406,7 +407,8 @@ class CampaignStudy:
         """No external/pending trial is silently absorbed into this campaign."""
         owners = {}
         for name in self.store.records():
-            if not name.startswith('proposals/') or not name.endswith('/intent.json'):
+            parts = name.split('/')
+            if len(parts) != 3 or parts[0] != 'proposals' or parts[2] != 'intent.json':
                 continue
             intent, sha = self.store.get(name)
             _checked(intent, 'hpo-proposal-intent', _INTENT_KEYS)

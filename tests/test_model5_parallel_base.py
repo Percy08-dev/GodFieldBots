@@ -115,6 +115,64 @@ def _model():
     return replace(base, temporal=replace(base.temporal, hidden_size=12))
 
 
+@pytest.mark.parametrize("width", [1, 4, 8, 16, 32])
+def test_model5_own_window_boundaries_eviction_and_zero_past(width):
+    from gf_models.rust_player_sequence import SequenceState, grouped_step
+    from gf_models.structured_network import make_network
+    from gf_training.hpo_update_planning import history_window_plan
+
+    base = _model()
+    model = replace(base, temporal=replace(base.temporal, window_size=width))
+    network = make_network(model, 17, layout=LAYOUT)
+    frames, candidates = _raw_inputs(model, (0,) * (width + 1))
+    state = SequenceState()
+    identity = {"run": "run", "trial": "test", "game": "own-window",
+                "player": 1, "epoch": 0, "checkpoint": "f" * 64}
+    boundaries = tuple(count for count in (width - 1, width, width + 1) if count)
+    if width == 1:
+        # Zero decisions has no endpoint or cache. A W1 endpoint still
+        # consumes the current frame even though it keeps no past frames.
+        assert not state.seats and history_window_plan([], width).indices == ()
+    plan = history_window_plan([(frames[:count], candidates) for count in boundaries], width)
+    projections = []
+    with torch.no_grad():
+        for position, frame in enumerate(frames):
+            count = position + 1
+            encoded, _ = network.encode_frame(frame)
+            projections.append(encoded)
+            pending = state.stage({"event_start": frame.event_start, "event_end": frame.event_end, "event_length": 0},
+                                  identity | {"request": position, "revision": frame.revision}, network)
+            actual = grouped_step(network, encoded[None], [pending])[0]
+
+            if count in boundaries:
+                start = max(0, count - width)
+                expected_revisions = [None] * (width - (count - start)) + list(range(2 * start, 2 * count, 2))
+                slots = plan.indices[boundaries.index(count)]
+                assert [None if index < 0 else plan.frames[index].revision for index in slots] == expected_revisions
+                # Compute the expected padded window directly from independent
+                # frame projections, without consulting either cache or plan.
+                padded = torch.stack([torch.zeros_like(encoded) for _ in range(width - count + start)]
+                                     + projections[start:count])
+                expected = network._mix_temporal_window(padded[None])[0]
+                torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+                context, _ = network.encode_history(frames[:count])
+                torch.testing.assert_close(context, expected, atol=1e-6, rtol=1e-6)
+                if count == width + 1:
+                    perturbed = replace(frames[0], state_numerics=(1000, *frames[0].state_numerics[1:]))
+                    changed, _ = network.encode_frame(perturbed)
+                    assert not torch.equal(changed, projections[0])
+                    after_eviction, _ = network.encode_history([perturbed, *frames[1:]])
+                    torch.testing.assert_close(after_eviction, expected, atol=1e-6, rtol=1e-6)
+
+            state.accept([pending], [True])
+            seat = state.seats[pending.key]
+            assert seat.position == count
+            expected_past = projections[max(0, count - (width - 1)):count]
+            torch.testing.assert_close(seat.projections, tuple(expected_past), atol=0, rtol=0)
+            if width == 1:
+                assert seat.projections == () and torch.isfinite(actual).all()
+
+
 def test_all_past_modalities_and_presence_reach_the_first_joint_gemm():
     from gf_models.structured_network import make_network
 

@@ -143,7 +143,11 @@ def _checked_hpo_spec(state: Json) -> Json:
     config = state.get("effective_config")
     if type(config) is not dict:
         raise ContractError("HPO effective config required")
-    from gf_common.training_opponents import training_opponents
+    from gf_common.training_opponents import (
+        CURRICULUM_HPO_RECIPE,
+        LEGACY_HPO_RECIPE,
+        training_opponents,
+    )
     mixed = training_opponents(config)
     rust_player = state.get('run_variant') == 'hpo-ppo-owned-rust-player-v1'
     resident = is_resident(state)
@@ -186,7 +190,10 @@ def _checked_hpo_spec(state: Json) -> Json:
             or spec["deadline_version"] != "hpo-deadline-v1"):
         raise ContractError("unsupported explicit HPO spec version")
     integer(spec["decision_budget"], 1, 2**63 - 1)
-    hpo_training_config(spec["training_recipe"])
+    recipe = hpo_training_config(spec["training_recipe"])
+    recipe_version = CURRICULUM_HPO_RECIPE if mixed is not None and mixed['version'] == '2' else LEGACY_HPO_RECIPE
+    if recipe.version != recipe_version:
+        raise ContractError('HPO training recipe version differs from its training_opponents declaration')
     for name in ("effective_settings_sha256", "base_config_sha256", "campaign_config_sha256", "study_identity"):
         checksum(spec[name])
     timed_native = rust_player and 'post_host_seconds' in spec['operating']
@@ -630,12 +637,15 @@ def _registry(registry: Json, records: list[Json], state: Json, scan: _ChainScan
 def protected_hpo_files(state: Json, records: list[Json], registry: Json,
                         pending_bindings: list[Json] | None = None) -> dict[int, set[str]]:
     """One pure protection calculation shared by the reader and owned retirement."""
-    return protected_hpo_files_for_operating(hpo_spec(state)['operating'],records,registry,pending_bindings)
+    spec = hpo_spec(state)
+    return protected_hpo_files_for_operating(spec['operating'], records, registry, pending_bindings,
+        curriculum=spec.get('training_opponents'))
 
 
 def protected_hpo_files_for_operating(op: Json, records: list[Json], registry: Json,
-                                      pending_bindings: list[Json] | None = None) -> dict[int,set[str]]:
-    """Protect resume and inference files using already validated operating values."""
+                                      pending_bindings: list[Json] | None = None, *,
+                                      curriculum: Json | None = None) -> dict[int, set[str]]:
+    """Protect resume and inference files using validated operating and curriculum values."""
     count = len(records)
     resumes = {0, *range(max(0, count-op['resume_latest']), count)}
     inference = {0, *resumes, *range(max(0, count-op['inference_latest']), count),
@@ -643,6 +653,9 @@ def protected_hpo_files_for_operating(op: Json, records: list[Json], registry: J
     interval = op['inference_periodic_decisions']
     inference.update(g for g in range(1, count)
         if records[g]['used_decisions']//interval > records[g-1]['used_decisions']//interval)
+    if curriculum is not None and curriculum['version'] == '2':
+        generation_interval = curriculum['generation_interval_updates']
+        inference.update(range(generation_interval, count, generation_interval))
     inference.update(row['generation'] for row in registry['evaluation_references'].values())
     inference.update(row['generation'] for row in registry.get('cache_references', {}).values())
     inference.update(row['generation'] for row in pending_bindings or ())

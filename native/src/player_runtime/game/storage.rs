@@ -371,7 +371,7 @@ pub struct Record {
     array: Array1<u8>,
     transport_sha256: String,
     release_key: Option<(String, String, String)>,
-    training: Option<Arc<Episode>>,
+    training: Option<Vec<Arc<Episode>>>,
     http_diagnostics: Option<TerminalHttpDiagnostics>,
     action_capture: Mutex<Option<Weak<OwnedAction>>>,
     actor_terminal: bool,
@@ -536,12 +536,25 @@ impl Mailbox {
     pub(in crate::player_runtime) fn claim_actor_journals(
         &self, games: &[super::GameSpec],
     ) -> Result<Option<Vec<rollout::ActorJournal>>> {
+        self.claim_open_actor_journals(|owner| owner.claim(games))
+    }
+
+    pub(in crate::player_runtime) fn claim_curriculum_actor_journals(
+        &self, games: &[super::GameSpec],
+    ) -> Result<Option<Vec<rollout::ActorJournal>>> {
+        self.claim_open_actor_journals(|owner| owner.claim_curriculum_wave(games))
+    }
+
+    fn claim_open_actor_journals(
+        &self, claim: impl FnOnce(&rollout::ActorJournals) -> Result<Vec<rollout::ActorJournal>>,
+    ) -> Result<Option<Vec<rollout::ActorJournal>>> {
         let state = self.state.lock().unwrap();
         if let Some(failure) = &state.closed {
             return Err(failure.clone());
         }
         state.actor_journals.as_ref().map(|owner| {
-            owner.upgrade().ok_or(Error::Closed)?.claim(games)
+            let owner = owner.upgrade().ok_or(Error::Closed)?;
+            claim(&owner)
         }).transpose()
     }
 
@@ -714,7 +727,7 @@ impl Mailbox {
         value: &T,
         release_key: Option<(String, String, String)>,
         deadline: f64,
-        training: Option<Arc<Episode>>,
+        training: Option<Vec<Arc<Episode>>>,
         http_diagnostics: Option<TerminalHttpDiagnostics>,
         journal: Option<rollout::SealedActorJournal>,
     ) -> Result<()> {
@@ -729,7 +742,7 @@ impl Mailbox {
         value: &T,
         release_key: Option<(String, String, String)>,
         deadline: f64,
-        mut training: Option<Arc<Episode>>,
+        mut training: Option<Vec<Arc<Episode>>>,
         http_diagnostics: Option<TerminalHttpDiagnostics>,
         mut action_capture: Option<Weak<OwnedAction>>,
         mut terminal_journal: Option<rollout::SealedActorJournal>,
@@ -1022,9 +1035,9 @@ pub struct StorageBundle {
 impl StorageBundle {
     /// The trusted Python writer calls this on an original terminal bundle to
     /// compare its accepted Journal and Replay facts before the collection seals.
-    #[pyo3(name = "_training_episode")]
-    fn training_episode(&self) -> Option<PlayerPpoEpisode> {
-        self.record.training.as_ref().map(|episode| PlayerPpoEpisode::new(episode.clone()))
+    #[pyo3(name = "_training_episode", signature = (index=0))]
+    fn training_episode(&self, index: usize) -> Option<PlayerPpoEpisode> {
+        self.record.training.as_ref()?.get(index).cloned().map(PlayerPpoEpisode::new)
     }
     /// Opaque HTTP diagnostic observations; never encoded in the capture.
     fn _http_diagnostics(&self) -> Option<(u64, u64, u64, bool)> {

@@ -33,6 +33,7 @@ from gf_common.rust_player import (
     BUILD_KEYS,
     LINUX_F_GET_SEALS,
     LINUX_REQUIRED_LAUNCH_SEALS,
+    deadline_seconds,
 )
 from gf_training.group_pack_resources import StorageBudget, remaining
 
@@ -78,12 +79,14 @@ def _require_gpu_admission(request: Json) -> None:
     # Keep the duplicate open through process exit, never perform LOCK_UN.
 
 
-def _frozen_copy(directory: Path, originals: Json, *, limit: int, deadline: float) -> None:
+def _frozen_copy(directory: Path, originals: Json, *, limit: int, deadline: float,
+                 create_directory: bool = True) -> None:
     """Copy only the parent's two held readable originals, with a bounded hash buffer."""
     closed(originals, {"inference.json", "weights.pt"})
     if sum(row["size"] for row in originals.values()) > limit:
         raise ContractError("evaluation inference bytes exceed original parent budget")
-    directory.mkdir()
+    if create_directory:
+        directory.mkdir()
     for name, row in originals.items():
         closed(row, {"fd", "size", "sha256"})
         fd = row["fd"]
@@ -185,8 +188,9 @@ def _evaluation_report(episodes: list[EpisodeResult], groups: tuple[EpisodeGroup
 
 
 class _Child:
-    def __init__(self, request: Json) -> None:
+    def __init__(self, request: Json, *, originals: Json | None = None) -> None:
         self.request = request
+        self.originals = originals
         self.runtime: Any = None
         self.matches: Any = None
         self.writer: Any = None
@@ -238,7 +242,7 @@ class _Child:
         request = self.request
         config = request["config"]
         spec = config["hpo_spec"]
-        if (request["schema_version"] != 1 or digest(config) != request["config_sha256"]
+        if (request["schema_version"] not in (1, 2) or digest(config) != request["config_sha256"]
                 or spec["schema_version"] != 6 or config["run"]["split"] != "validation"
                 or request["runtime"] != NATIVE_BATCHED_EVALUATION
                 or spec["operating"]["checkpoint_evaluation"]["runtime"] != request["runtime"]):
@@ -264,7 +268,8 @@ class _Child:
         profile = CudaCheckpointProfile(model, binding, layout=layout)
         width = min(config["run"]["concurrency"], len(groups))
         geometry = spec["runtime"]
-        cap = spec["operating"]["managed_cuda_bytes"]
+        cap = (request["managed_cuda_bytes"] if request["schema_version"] == 2
+               else spec["operating"]["managed_cuda_bytes"])
         admission = admit_native_evaluation_cuda(profile, game_concurrency=width,
             max_batch_size=geometry["max_batch_size"], global_bytes=cap)
         server = _card_server_type(config["server"], corrected=True)(**config["server"])
@@ -284,7 +289,8 @@ class _Child:
         if identity.st_dev != _mount_identity(work_mount):
             raise ContractError("evaluation workspace moved off original tmpfs")
         frozen = self.work / "inference"
-        _frozen_copy(frozen, request["originals"], limit=spec["operating"]["parent_budget_bytes"], deadline=deadline)
+        _frozen_copy(frozen, request["originals"] if self.originals is None else self.originals,
+            limit=spec["operating"]["parent_budget_bytes"], deadline=deadline)
         model_cpu, _ = load_game_inference_v4(frozen, expected_digest=self.checkpoint, model=model,
             binding=replace(binding, device="cpu"), action_config_hash=options["action_config_hash"],
             action_contract=actions.action_contract, rules=rules, _durable_only=True)
@@ -450,9 +456,124 @@ class _Child:
                 raise ContractError("native evaluation workspace identity changed")
             shutil.rmtree(self.work)
 
+    def cuda_evidence(self) -> Json:
+        if self.service is None:
+            return {}
+        import torch
+        return {"peak_allocated_bytes": torch.cuda.max_memory_allocated(0),
+            "peak_reserved_bytes": torch.cuda.max_memory_reserved(0)}
 
-async def _run(request: Json) -> int:
-    child = _Child(request)
+
+class _FreshChild:
+    """Reuse the paired Fresh collector with a process-local scoped ledger."""
+
+    def __init__(self, request: Json, originals: Json | None, authority: Any) -> None:
+        self.request, self.originals, self.authority = request, originals, authority
+        self.job: Any = None
+        self.provider: Any = None
+        self.observation: Any = None
+        self.error: BaseException | None = None
+        self.workspace: tuple[Path, tuple[int, int]] | None = None
+        self.resources: Json = {}
+
+    async def collect(self) -> tuple[str, str]:
+        from gf_cli.card_instance import collect_hpo_evaluation
+        from gf_cli.config import LoadedConfig, RunConfigV2
+        from gf_cli.hpo_config import HPOExperimentConfig, normalized_rust_player_hpo
+        from gf_cli.hpo_evaluation import HpoEvaluationPlan, _HpoEvaluationCleanupObservation
+        from gf_common.card_instance import ActionConfigV3
+        from gf_common.card_instance_collection import hpo_evaluation_groups
+        from gf_common.card_instance_rules import card_instance_rules
+        from gf_models.card_instance_artifacts import RetainedGameArtifacts
+        from gf_training.group_pack_source import open_artifact_source
+        from gf_training.hpo_gpu_lease import borrow_live_evaluation_gpu_job
+        from gf_training.rust_player_evaluation import ScopedRustEvaluationData
+
+        request = self.request
+        if self.originals is None:
+            raise ContractError("actual scoped Fresh inference descriptors required")
+        inputs = tuple(request["inputs"])
+        base = normalized_rust_player_hpo(request["base_config"], inputs=inputs)
+        run = {**request["config"]["run"]}
+        run["seeds"], run["sampling_seeds"] = tuple(run["seeds"]), tuple(run["sampling_seeds"])
+        if (type(base.config) is not HPOExperimentConfig or not isinstance(base.config.run, RunConfigV2)
+                or type(base.config.actions) is not ActionConfigV3):
+            raise ContractError("scoped Fresh scorer requires original HPO6 training config")
+        config = replace(base.config, run=type(base.config.run)(**run))
+        if (canonical(asdict(config)) != canonical(request["config"])
+                or digest(request["config"]) != request["config_sha256"]):
+            raise ContractError("Fresh evaluator config differs from the exact projection")
+        projected = LoadedConfig(config, request["config"], request["config_sha256"], inputs)
+        self.job = borrow_live_evaluation_gpu_job(self.authority, max_workers=base.config.run.max_participant_workers)
+        link = request["linkage"]
+        bindings = {name: RuntimePolicyBinding(**binding) for name, binding in request["bindings"].items()}
+        output = Path(request["output"])
+        frozen = output.parent / f".{link['evaluation_id']}.inference"
+        label = link["left_parent"]["policy_label"]
+        options = bindings[label].policy_options
+        if options is None or options["checkpoint"] != str(frozen):
+            raise ContractError("Fresh evaluator reads only its separate frozen copy")
+        limits = request["live_deadlines"]
+        deadline = deadline_seconds(limits["execution_bits"])
+        work = deadline_seconds(limits["work_bits"])
+        plan = HpoEvaluationPlan.create(hpo_evaluation_groups(link), bindings, output, link,
+            started_monotonic=deadline_seconds(request["started_bits"]),
+            admission_deadline=deadline_seconds(limits["admission_bits"]), execution_deadline=deadline,
+            work_deadline=work, wall_deadline=deadline_seconds(limits["wall_bits"]))
+        output.parent.mkdir(exist_ok=True)  # Stage inputs before the collector creates its output.
+        frozen.mkdir()
+        identity = frozen.lstat()
+        if not stat.S_ISDIR(identity.st_mode):
+            raise ContractError("Fresh evaluation workspace identity changed")
+        self.workspace = frozen, (identity.st_dev, identity.st_ino)
+        _frozen_copy(frozen, self.originals, limit=config.hpo_spec["operating"]["parent_budget_bytes"],
+            deadline=deadline, create_directory=False)
+        self.provider = RetainedGameArtifacts.for_hpo_registry(bindings, base.config.actions,
+            rules=card_instance_rules(), pool_size=1, max_owned_bytes=config.hpo_spec["operating"]["parent_budget_bytes"],
+            preflight_deadline=deadline, finalization_deadline=work)
+        data = ScopedRustEvaluationData(self.job, self.provider, request)
+        self.observation = _HpoEvaluationCleanupObservation(plan, self.job, self.provider)
+        try:
+            result = await collect_hpo_evaluation(projected, plan, gpu_job=self.job, artifact_inputs=self.provider,
+                _cleanup_observation=self.observation, _rust_evaluation_data=data, progress=_progress)
+        except BaseException as error:
+            self.error = error
+            raise
+        from gf_models.arrays import sha256
+        source = open_artifact_source(result.locator, deadline=work,
+            max_owned_bytes=config.hpo_spec["operating"]["source_budget_bytes"])
+        try:
+            return hashlib.sha256(source.read("manifest.json")).hexdigest(), sha256(result.locator.path, work)
+        finally:
+            source.close()
+
+    async def cleanup(self, *, failed: bool) -> None:
+        if self.observation is not None:
+            self.observation.require_core_retired(error=self.error or ContractError("original Fresh completion"))
+            self.observation.release_artifacts()
+        if self.job is not None:
+            self.resources = asdict(self.job.confirm_termination())
+            self.job.close()
+        if self.workspace is not None:
+            path, identity = self.workspace
+            current = path.lstat()
+            if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != identity:
+                raise ContractError("Fresh evaluation workspace identity changed")
+            shutil.rmtree(path)
+            self.workspace = None
+
+    def cuda_evidence(self) -> Json:
+        return self.resources
+
+
+async def _run(request: Json, *, originals: Json | None = None, authority: Any = None) -> int:
+    live = request.get("schema_version") == 2
+    child: Any
+    if live:
+        child = (_FreshChild(request, originals, authority) if request["runtime"] == "fresh"
+                 else _Child(request, originals=originals))
+    else:
+        child = _Child(request)
     loop = asyncio.get_running_loop()
     work = asyncio.create_task(child.collect())
     failure: str | None = None
@@ -480,9 +601,12 @@ async def _run(request: Json) -> int:
         # original cleanup or its receipt, and the wall deadline bounds it.
         async with asyncio.timeout_at(request["cleanup_deadline"]):
             await child.cleanup(failed=failure is not None)
-        _emit({"kind": "rust-player-evaluation-child-v1", "request_sha256": digest(request), "pid": os.getpid(),
-               "cleanup_confirmed": True, "manifest_sha256": manifest_sha, "descriptor_sha256": descriptor_sha,
-               "error": failure})
+        result = {"kind": "rust-player-live-evaluation-child-v2" if live else "rust-player-evaluation-child-v1",
+            "request_sha256": digest(request), "pid": os.getpid(), "cleanup_confirmed": True,
+            "manifest_sha256": manifest_sha, "descriptor_sha256": descriptor_sha, "error": failure}
+        if live:
+            result["cuda"] = child.cuda_evidence()
+        _emit(result)
         return int(failure is not None)
     finally:
         for signum in (signal.SIGTERM, signal.SIGINT):
@@ -496,12 +620,28 @@ def main() -> int:
     raw = sys.stdin.buffer.read(16 * 1024**2 + 1)
     if len(raw) > 16 * 1024**2:
         raise ContractError("oversized native evaluation launch")
-    request = closed(json.loads(raw), {"schema_version", "runtime", "config", "config_sha256", "inputs",
-        "output", "linkage", "bindings", "neural_inputs", "originals", "gpu_lock_fd", "gpu_admission_sha256",
-        "evaluation_native_identity",
-        "execution_deadline", "publication_deadline", "cleanup_deadline"})
+    shared = {"schema_version", "runtime", "config", "config_sha256", "inputs", "output", "linkage",
+        "bindings", "neural_inputs", "originals", "evaluation_native_identity", "execution_deadline",
+        "publication_deadline", "cleanup_deadline"}
+    body = json.loads(raw)
+    live = len(sys.argv) == 4 and sys.argv[1] == "--live"
+    request = closed(body, shared | ({"base_config", "live_admission_sha256", "live_deadlines",
+        "managed_cuda_bytes", "panel_sha256", "started_bits"} if live else {"gpu_lock_fd", "gpu_admission_sha256"}))
     if canonical(request).encode() != raw:
         raise ContractError("native evaluation launch requires exact canonical bytes")
+    if live:
+        from gf_training.rust_player_supervision import LiveEvaluationAdmission
+
+        authority = LiveEvaluationAdmission(sys.stdin.fileno(), request, request_sha256=digest(request))
+        limits = request["live_deadlines"]
+        if (time.monotonic() >= deadline_seconds(limits["admission_bits"])
+                or any(request[field] != deadline_seconds(limits[key]) for field, key in (
+                    ("execution_deadline", "execution_bits"), ("publication_deadline", "work_bits"),
+                    ("cleanup_deadline", "wall_bits")))):
+            raise ContractError("live evaluation execution/retirement clocks differ from the original grant")
+        originals = {name: {**row, "fd": int(fd)} for (name, row), fd in zip(
+            sorted(request["originals"].items()), sys.argv[2:], strict=True)}
+        return asyncio.run(_run(request, originals=originals, authority=authority))
     _require_gpu_admission(request)
     return asyncio.run(_run(request))
 

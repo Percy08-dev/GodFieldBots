@@ -13,6 +13,41 @@ from gf_cli.hpo_storage import CampaignStore
 from tests.test_hpo_config import campaign_raw
 
 
+@pytest.mark.parametrize('model_id', ['gru', 'transformer'])
+@pytest.mark.parametrize(('case', 'games'), [('pair', 4), ('mixed', 8)])
+def test_v2_sequence_campaign_preflight_and_control_keep_the_declared_batch(tmp_path, model_id, case, games):
+    from gf_cli.hpo import validate
+    from gf_cli.hpo_campaign import campaign_requests
+    from gf_cli.hpo_config import load_hpo_config, materialize_hpo_run
+    from tools.hpo_selfplay_smoke import materialize
+
+    loaded = load_hpo_config(materialize(model_id, case, tmp_path / 'campaign'))
+    preview = validate(loaded, storage_probe=False)
+    _slot, kind, control = campaign_requests(loaded.config, ())[0]
+    assert kind in ('control', 'outside-control')
+    assert preview['canonical_control_identity'] == control.identity
+    assert preview['canonical_control_admission'] == preview['resource_admission']
+    run = materialize_hpo_run(loaded, control, learning_seed=17, run_id='00000000-0000-0000-0000-000000000017')
+    assert run.config.model.model_id == model_id
+    assert control.model == loaded.config.model
+    assert run.effective['hpo_spec']['training_recipe']['collection_games'] == games
+    assert run.effective['hpo_spec']['training_recipe']['version'] == 'hpo-ppo-v2'
+    assert run.effective['hpo_spec']['encoder'] == 'canonical-python'
+
+
+def test_v1_model4_control_keeps_the_historical_defaults(tmp_path):
+    from gf_cli.hpo_campaign import canonical_control
+    from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT
+    from gf_models.hpo_config import model_defaults_v4
+    from gf_training.hpo_config import HPOTrainingConfig, effective_settings
+
+    loaded = campaign_config(campaign_raw() | {'training': {'epochs': 2}}, origin=tmp_path)
+    expected = effective_settings(model_defaults_v4('mlp'), HPOTrainingConfig(), {},
+        layout=CORRECTED_CARD_INSTANCE_LAYOUT)
+    assert canonical_control(loaded.config) == expected
+    assert loaded.config.training.epochs == 2 and expected.training.epochs == 4
+
+
 def controller_fixture(tmp_path,monkeypatch,*,owned=False):
     import gf_cli.hpo as cli
     import gf_cli.hpo_evaluation as evaluation
@@ -71,6 +106,19 @@ def test_session_overrun_finishes_whole_operations_and_resume_never_retrains_clo
     with CampaignStore(directory,mode="resume",max_owned_bytes=loaded.config.operating.parent_budget_bytes) as store:
         value,_=store.get("proposals/000000/tell.receipt.json")
         assert value["state"]=="COMPLETE" and value["value"]==.5
+
+
+def test_live_validation_intent_does_not_claim_an_optuna_trial(tmp_path, monkeypatch):
+    cli, loaded, _, calls = controller_fixture(tmp_path, monkeypatch)
+    directory = tmp_path / "campaign"
+    asyncio.run(cli.run_campaign(loaded, directory, mode="fresh"))
+    with CampaignStore(directory, mode="resume", max_owned_bytes=loaded.config.operating.parent_budget_bytes) as store:
+        store.put("proposals/000000/seeds/17/live-validations/0/intent.json",
+                  {"schema_version": 2, "kind": "hpo-live-validation-intent-v2"})
+    for _ in range(4):
+        result = asyncio.run(cli.run_campaign(loaded, directory, mode="resume"))
+    assert result["status"] == "complete"
+    assert calls == [("train", 17), ("evaluate", 17), ("train", 29), ("evaluate", 29)]
 
 
 def test_after_cleanup_before_closed_receipt_gap_fails_whole_trial_without_retry(tmp_path,monkeypatch):

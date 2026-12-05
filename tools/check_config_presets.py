@@ -163,9 +163,11 @@ def _hpo_features(path: Path) -> tuple[set[str], tuple[Json, ...], ServerConfig]
             loaded, settings, learning_seed=config.learning_seeds[0],
             run_id="00000000-0000-4000-8000-000000000001",
         )
+        assert isinstance(run.config, HPOExperimentConfig)
+        if run.config.hpo_spec.get("training_opponents", {}).get("version") == "2":
+            features.add("training-opponents-v2")
         if source_mode(run.effective) is not None:
             features.add("native-ppo-source")
-        assert isinstance(run.config, HPOExperimentConfig)
         try:
             require_grouped_hpo_profile(run.config, standalone=True)
         except ContractError:

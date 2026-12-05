@@ -8,8 +8,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from gf_common.domain import ContractError, Json, closed, digest
-from gf_common.rust_player import validate_player_model, validate_runtime_binding
+from gf_common.domain import ContractError, Json, canonical, closed, digest, integer
+from gf_common.rust_player import (
+    LEARNED_POLICY_KINDS,
+    validate_player_model,
+    validate_runtime_binding,
+)
 from gf_common.rust_ppo_source import source_encoder, source_mode, validate_source_mode
 
 _RUN = frozenset(['schema_version', 'algorithm', 'run_id', 'status', 'config_sha256',
@@ -93,6 +97,7 @@ _HPO_EXTRA = {"collection": frozenset(["origin", "encoder", "snapshot_identity",
 _VERSIONS = {"collection": (10, 11), "proof": (4, 7), "generation": (4, 6),
     "update": (6, 8), "registry": (5, 8)}
 _NATIVE_SOURCE_VERSIONS = {'collection': (12, 13), 'proof': (5, 8)}
+_EXPLICIT_HPO_PROOF_VERSIONS = (9, 10)
 _NATIVE_PROOF_FIELDS = {'ppo_source', 'pack_verification', 'training_episodes'}
 
 
@@ -110,21 +115,30 @@ def validate_record_shape(value: Json, record_type: str, *, hpo: bool = False) -
     allowed = set(record_fields(record_type, hpo=hpo))
     if record_type == 'update' and type(value) is dict and 'device_plan' in value:
         allowed.add('device_plan')
+    optional: set[str] = set()
     mode = None
     if type(value) is dict:
         if record_type == 'collection' and isinstance(value.get('config'), dict) and 'run' in value['config']:
             mode = source_mode(value['config'])
             if mode is not None:
                 allowed.add('training_episodes')
+            if hpo and _resident_wave_contract(value):
+                optional.add('resident_waves')
         elif record_type == 'proof' and 'ppo_source' in value:
             mode = validate_source_mode(value['ppo_source'])
             allowed.update(_NATIVE_PROOF_FIELDS)
-    raw = closed(value, allowed)
+    raw = closed(value, allowed, optional)
     versions = _NATIVE_SOURCE_VERSIONS if mode is not None else _VERSIONS
-    if type(raw['schema_version']) is not int or raw['schema_version'] != versions[record_type][int(hpo)]:
+    schema = raw['schema_version']
+    explicit_proof = hpo and record_type == 'proof' and schema in _EXPLICIT_HPO_PROOF_VERSIONS
+    expected_schema = (_EXPLICIT_HPO_PROOF_VERSIONS[int(mode is not None)] if explicit_proof
+        else versions[record_type][int(hpo)])
+    if type(schema) is not int or schema != expected_schema:
         raise ContractError("unknown Rust-player record version")
     if record_type == "collection" and (raw["kind"] != "card-instance-collection" or raw["command"] != "collect"):
         raise ContractError("unknown Rust-player collection kind")
+    if record_type == 'collection' and 'resident_waves' in raw:
+        validate_resident_waves(raw)
     if record_type == "proof":
         expected = "rust-player-hpo-source-proof-v1" if hpo else "rust-player-source-proof-v1"
         if raw["kind"] != expected or raw["qualified"] is not False or raw["parent_qualification"] != "not_performed":
@@ -133,7 +147,8 @@ def validate_record_shape(value: Json, record_type: str, *, hpo: bool = False) -
             from gf_training.rust_ppo_pack import validate_pack_verification
             validate_pack_verification(raw['pack_verification'], run_id=raw['run_id'])
     if mode is not None:
-        validate_training_episodes(raw['training_episodes'])
+        explicit = explicit_proof or record_type == 'collection' and raw['schedule_schema_version'] == 5
+        validate_training_episodes(raw['training_episodes'], explicit=explicit)
     if (hpo and record_type in ('collection', 'proof')
             and raw['encoder'] != ('canonical-rust' if mode is not None else 'canonical-python')):
         raise ContractError('Rust-player encoder differs from the Source recipe')
@@ -143,27 +158,140 @@ def validate_record_shape(value: Json, record_type: str, *, hpo: bool = False) -
     return raw
 
 
-def validate_training_episodes(value: Any) -> list[Json]:
+def _resident_wave_contract(manifest: Json) -> bool:
+    return (manifest.get('schedule_schema_version') == 5
+        and manifest['config'].get('hpo_spec', {}).get('training_opponents', {}).get('version') == '2')
+
+
+def checked_resident_wave(value: Any) -> Json:
+    from gf_common.rust_player import hex_identity, text
+
+    row = closed(value, {'schema_version', 'kind', 'run_id', 'batch_id', 'service_id', 'group_ordinals',
+        'reports_sha256', 'gpu_fenced', 'bindings'})
+    if (integer(row['schema_version'], 2, 2) != 2 or row['kind'] != 'rust-player-resident-wave-retirement-v2'
+            or row['gpu_fenced'] is not True):
+        raise ContractError('positive resident wave retirement required')
+    text(row['run_id'])
+    text(row['batch_id'])
+    hex_identity(row['service_id'], 32)
+    hex_identity(row['reports_sha256'])
+    ordinals = row['group_ordinals']
+    if type(ordinals) is not list or not ordinals:
+        raise ContractError('nonempty ordered resident wave group ordinals required')
+    for number in ordinals:
+        integer(number, 0)
+    if sorted(set(ordinals)) != ordinals or type(row['bindings']) is not dict or not row['bindings']:
+        raise ContractError('unique ordered resident wave groups and publication bindings required')
+    for label, observation in row['bindings'].items():
+        text(label)
+        binding = closed(observation, {'checkpoint', 'token', 'epoch'})
+        hex_identity(binding['checkpoint'])
+        hex_identity(binding['token'], 32)
+        integer(binding['epoch'], 0)
+    return row
+
+
+def validate_resident_waves(manifest: Json) -> list[Json]:
+    """Compare v2 wave metadata to the original planned groups and completed reports."""
+    from pathlib import Path
+
+    if 'resident_waves' not in manifest:
+        return []
+    waves = manifest['resident_waves']
+    if not _resident_wave_contract(manifest) or type(waves) is not list or not waves:
+        raise ContractError('resident wave evidence requires an explicit v2 collection')
+    link, usage, retirement = (manifest[key] for key in ('linkage', 'service_usage', 'logical_retirement'))
+    generation = link['collection_generation']
+    shared = {'run_id': manifest['run_id'], 'batch_id': f'batch-{generation:06}', 'service_id': usage['service_id']}
+    if (link['batch_id'] != shared['batch_id'] or link['parent_run_id'] != shared['run_id']
+            or any(owner[key] != value for owner in (usage, retirement) for key, value in shared.items())
+            or any(usage[key] != retirement[key] for key in ('invocation_id', 'admission_sha256'))
+            or usage['generation'] != generation or retirement['gpu_fenced'] is not True):
+        raise ContractError('resident wave does not belong to its trial and original service retirement')
+    schedule, results, reports = (manifest['schedule'], manifest['episodes'], retirement['completed_reports'])
+    names = [row['episode_id'] for group in schedule for row in group['episodes']]
+    if (len(set(names)) != len(names) or names != retirement['episode_ids']
+            or names != [row['episode_id'] for row in results] or names != [row['episode'] for row in reports]
+            or manifest['capture_authority']['completed_reports_sha256'] != digest(reports)):
+        raise ContractError('resident waves require the entire original ordered report population')
+    by_episode = {}
+    for result, observed in zip(results, reports, strict=True):
+        report = observed['report']
+        if (observed['run'] != shared['run_id'] or observed['trial'] != shared['batch_id']
+                or report['episode'] != result['episode_id'] or report['game'] != result['game_id']
+                or report['error'] != result['failure']
+                or any(report[key] != result[key] for key in ('end_kind', 'outcome', 'decisions'))):
+            raise ContractError('resident wave report differs from the original completed game')
+        by_episode[observed['episode']] = observed
+    learned = {}
+    for label, binding in manifest['policy_bindings'].items():
+        if binding['model_id'] in LEARNED_POLICY_KINDS:
+            options = binding['policy_options']
+            epoch = int(Path(options['checkpoint']).name)
+            learned[label] = {'checkpoint': options['expected_manifest_digest'], 'epoch': epoch}
+    if set(usage['bindings']) != set(learned) or len({row['token'] for row in usage['bindings'].values()}) != len(learned):
+        raise ContractError('resident waves differ from the complete original publication identities')
+    covered: set[int] = set()
+    histories: set[str] = set()
+    for item in waves:
+        wave = checked_resident_wave(item)
+        indices = wave['group_ordinals']
+        if indices[-1] >= len(schedule) or covered.intersection(indices):
+            raise ContractError('resident waves must partition the original logical groups once')
+        covered.update(indices)
+        games = [spec for ordinal in indices for spec in schedule[ordinal]['episodes']]
+        labels = {label for spec in games for label in spec['policies'] if label in learned}
+        historical = {label for label in labels if learned[label]['epoch'] != generation}
+        expected = {label: {**usage['bindings'][label], **learned[label]} for label in labels}
+        if (any(wave[key] != value for key, value in shared.items())
+                or histories & historical or wave['bindings'] != expected
+                or any(usage['bindings'][label]['checkpoint'] != learned[label]['checkpoint'] for label in labels)
+                or wave['reports_sha256'] != digest([by_episode[spec['episode_id']] for spec in games])):
+            raise ContractError('resident wave report or expected current/historical publication differs')
+        histories.update(historical)
+    if covered != set(range(len(schedule))):
+        raise ContractError('resident waves do not cover the complete original cohort')
+    return waves
+
+
+def validate_training_episodes(value: Any, *, explicit: bool = False) -> list[Json]:
     from gf_common.domain import integer
     from gf_common.rust_player import hex_identity, text
 
     if type(value) is not list:
         raise ContractError('ordered Rust PPO episode evidence required')
-    episodes, games = set(), set()
+    episodes: dict[str, str] = {}
+    games: dict[str, str] = {}
+    seats = set()
     for item in value:
         row = closed(item, {'episode_id', 'game_id', 'viewer', 'checkpoint', 'epoch',
             'decisions', 'episode_digest'})
         episode, game = text(row['episode_id']), text(row['game_id'])
-        if episode in episodes or game in games:
-            raise ContractError('duplicate Rust PPO episode or game')
-        episodes.add(episode)
-        games.add(game)
-        integer(row['viewer'], 1, 2)
+        viewer = integer(row['viewer'], 1, 2)
+        if (not explicit and episode in episodes
+                or episodes.setdefault(episode, game) != game or games.setdefault(game, episode) != episode
+                or (episode, viewer) in seats):
+            raise ContractError('duplicate Rust PPO learning seat or ambiguous game identity')
+        seats.add((episode, viewer))
         integer(row['epoch'], 0)
         integer(row['decisions'], 0)
         hex_identity(row['checkpoint'])
         hex_identity(row['episode_digest'])
     return value
+
+
+def validate_generation_pool(record: Json, state: Json) -> None:
+    """Cold and live v2 agree on the committed boundary inventory."""
+    from gf_training.hpo_collection import generation_pool
+
+    spec = state['effective_config'].get('hpo_spec', {})
+    descriptor = spec.get('training_opponents', {})
+    if descriptor.get('version') == '2':
+        controls = record['parent_controls']
+        expected = generation_pool(descriptor, record['generation'])
+        if (controls['collection_position'] != record['generation']
+                or canonical(controls['snapshot_pool']) != canonical(expected)):
+            raise ContractError('committed v2 generation inventory differs from the fixed update boundaries')
 
 
 def resume_identity(*, effective_config: Json, identity: Json, execution: Json,
@@ -203,7 +331,8 @@ def validate_empty_collection(value: Json, *, state: Json, config: Any) -> Json:
         if (validate_source_mode(row['ppo_source']) != mode
                 or validate_pack_verification(row['pack_verification'], run_id=state['run_id'])['descriptor_sha256'] != row['descriptor_sha256']):
             raise ContractError('empty collection saved descriptor proof differs')
-        if any(item['decisions'] for item in validate_training_episodes(row['training_episodes'])):
+        descriptor = state['effective_config'].get('hpo_spec', {}).get('training_opponents', {})
+        if any(item['decisions'] for item in validate_training_episodes(row['training_episodes'], explicit=descriptor.get('version') == '2')):
             raise ContractError('empty collection contains a learner decision')
     return row
 

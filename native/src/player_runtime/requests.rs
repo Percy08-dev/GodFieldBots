@@ -140,6 +140,7 @@ impl Promise {
 }
 pub type RequestHandle = Arc<Promise>;
 pub struct Participant {
+    pub checkpoint: Option<String>,
     pub epoch: u64,
     pub last_request: Option<u64>,
     pub seed: u64,

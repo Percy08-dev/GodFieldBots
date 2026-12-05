@@ -1,7 +1,9 @@
 """Configurable endpoint PPO over the shared actor/critic and frozen parity path."""
 from __future__ import annotations
 
+import hashlib
 import math
+import os
 import time
 from contextlib import nullcontext
 from dataclasses import asdict
@@ -31,6 +33,48 @@ from gf_training.hpo_config import HPOTrainingConfig, hpo_training_config
 from gf_training.hpo_rollout import HpoRollout
 from gf_training.structured_numeric import Learner
 from gf_training.structured_rollout import StructuredRollout
+
+
+class _LossEndpoints:
+    """CPU-only opt-in receipt at the actual completed backward boundary."""
+
+    def __init__(self, rollout: Any) -> None:
+        self.locations_sha256 = digest(rollout.locations)
+        self.total = len(rollout)
+        self.seen = bytearray((self.total + 7) // 8)
+        self.count = 0
+        self.epochs: list[Json] = []
+
+    def observe(self, indices: tuple[int, ...], losses: int) -> None:
+        if losses != len(indices):
+            raise ContractError('PPO loss cardinality differs from the actual selected endpoints')
+        for index in indices:
+            if not 0 <= index < self.total:
+                raise ContractError('PPO loss visited an unselected endpoint')
+            byte, bit = divmod(index, 8)
+            mask = 1 << bit
+            if self.seen[byte] & mask:
+                raise ContractError('PPO loss visited the same endpoint twice in one epoch')
+            self.seen[byte] |= mask
+        self.count += losses
+
+    def finish_epoch(self) -> None:
+        if self.count != self.total:
+            raise ContractError('PPO loss omitted one or more selected endpoints in an epoch')
+        self.epochs.append({'epoch': len(self.epochs) + 1, 'losses': self.count,
+            'bitmap_sha256': hashlib.sha256(self.seen).hexdigest()})
+        self.seen[:] = bytes(len(self.seen))
+        self.count = 0
+
+    def metrics(self) -> Json:
+        return {'loss_endpoints': {'schema_version': 1, 'locations_sha256': self.locations_sha256,
+            'epochs': self.epochs}}
+
+
+def _loss_endpoints(rollout: Any, training: HPOTrainingConfig) -> _LossEndpoints | None:
+    if training.version == 'hpo-ppo-v2' and os.environ.get('GFB_HPO_LOSS_ENDPOINTS') == '1':
+        return _LossEndpoints(rollout)
+    return None
 
 
 def hpo_losses(logprobs: Any, values: Any, mask: Any, selected: Any, old: Any,
@@ -285,6 +329,7 @@ class HpoLearner(Learner):
         grad_sum = grad_max = 0.
         self.network.train()
         context_decisions = suffix_decisions = 0
+        observed = _loss_endpoints(rollout, recipe)
         for _ in range(recipe.epochs):
             order = self.shuffle.permutation(len(rollout)).tolist()
             for start in range(0, len(order), recipe.minibatch_size):
@@ -325,6 +370,8 @@ class HpoLearner(Learner):
                     if not torch.isfinite(loss):
                         raise ContractError("nonfinite HPO PPO loss")
                     (loss / len(logical)).backward()
+                    if observed is not None:
+                        observed.observe((index,), loss.numel())
                     for name, number in measured.items():
                         totals[name] = totals.get(name, 0.) + number
                     denominator += 1
@@ -340,6 +387,8 @@ class HpoLearner(Learner):
                 learning_rate = self.optimizer.param_groups[0]["lr"]
                 self.optimizer.step()
                 self.steps += 1
+            if observed is not None:
+                observed.finish_epoch()
         self.synchronize()
         metrics = {name: value / denominator for name, value in totals.items()}
         if (self.steps - previous_steps != expected or not all(math.isfinite(value) for value in metrics.values())
@@ -353,7 +402,7 @@ class HpoLearner(Learner):
             "parity": parity, "tbptt_length": recipe.tbptt_length, "epochs": recipe.epochs,
             "endpoint_evaluations": denominator, "context_decisions": context_decisions,
             "suffix_decisions": suffix_decisions, "update_seconds": time.perf_counter() - started,
-            "diagnostics": diagnostics}
+            "diagnostics": diagnostics, **(observed.metrics() if observed is not None else {})}
 
     def _validate_singleton_capacity(self, rollout: Any, *, _device_bytes: int | None = None) -> None:
         from gf_training.hpo_update_planning import admit_group, execution_plan
@@ -399,6 +448,7 @@ class HpoLearner(Learner):
         previous_steps = self.steps
         expected = recipe.epochs * math.ceil(rollout.used_decisions / recipe.minibatch_size)
         self.network.train()
+        observed = _loss_endpoints(rollout, recipe)
         for _ in range(recipe.epochs):
             order = self.shuffle.permutation(len(rollout)).tolist()
             for start in range(0,len(order),recipe.minibatch_size):
@@ -410,6 +460,8 @@ class HpoLearner(Learner):
                         _device_bytes=_device_bytes)
                     # Finite real endpoint losses were checked before reduction.
                     (loss.mean()*(len(group.indices)/len(logical))).backward()
+                    if observed is not None:
+                        observed.observe(group.indices, loss.numel())
                     if graph is not None:
                         graph.after_backward()
                     totals += measured.to(torch.float64).sum(0)
@@ -430,6 +482,8 @@ class HpoLearner(Learner):
                 learning_rate = self.optimizer.param_groups[0]["lr"]
                 self.optimizer.step()
                 self.steps += 1
+            if observed is not None:
+                observed.finish_epoch()
         self.synchronize()
         if graph is not None:
             graph.retire(fenced=True)
@@ -452,7 +506,7 @@ class HpoLearner(Learner):
             'parity':parity,'tbptt_length':recipe.tbptt_length,'epochs':recipe.epochs,
             'endpoint_evaluations':denominator,'context_decisions':context_decisions,
             'suffix_decisions':suffix_decisions,'update_seconds':time.perf_counter()-started,
-            'diagnostics':diagnostics}
+            'diagnostics':diagnostics, **(observed.metrics() if observed is not None else {})}
 
     def snapshot_owned(self, *, budget: Any, save_budget_bytes: int = 512*1024**2,
                        code_revision: str | None = None) -> Any:

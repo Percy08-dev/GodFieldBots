@@ -730,6 +730,94 @@ def _cuda_graph_services(version, *, tight=False, second=True):
     return gpu, cpu, account
 
 
+def test_cuda_fixed_slot_replays_a_b_a_across_ppo_boundaries():
+    from types import SimpleNamespace
+
+    import torch
+
+    from gf_models.rust_player import RustPlayerInference
+    from gf_models.rust_player_device import validate_device_plan
+
+    gpu, cpu, account = _cuda_graph_services(4, second=False)
+    gpu.reuse_slots = True
+    original = "a" * 64
+    first = gpu.registry.networks[original]
+    pointers = [p.data_ptr() for p in first.parameters()]
+    second = _network(4, seed=321, workload=True)
+    dispatcher = SimpleNamespace(checkpoint_references=dict)
+    captured = None
+    for i, (checkpoint, reference) in enumerate(((original, None), ("b" * 64, second),
+                                                  ("c" * 64, cpu.registry.networks[original]))):
+        if reference is not None:
+            gpu.publish(reference, checkpoint)
+        gpu.bind_collection((checkpoint,), learner_checkpoint=checkpoint, game_concurrency=32, max_batch_size=32)
+        graph, graph_bytes = gpu._slot_graphs[first]
+        assert graph_bytes == account.slot_graph_bytes > 0
+        assert [p.data_ptr() for p in gpu.registry.networks[checkpoint].parameters()] == pointers
+        if captured is not None:
+            assert graph is captured
+        captured = graph
+        gpu.begin_collection_metrics()
+        native, tokens, batch = _batch(gpu.runtime, [(0, "own", checkpoint)], capacity=32)
+        try:
+            ref = cpu if reference is None else RustPlayerInference(
+                device="cpu", cache_entries=1, cache_weight_bytes=64 * 1024**2)
+            if reference is not None:
+                ref.publish(reference, checkpoint)
+            expected, = ref.evaluate(batch)
+            observed, = gpu.evaluate(batch)
+            np.testing.assert_allclose(observed["logs"], expected["logs"], rtol=1e-5, atol=1e-5)
+            assert observed["value"] == pytest.approx(expected["value"], rel=1e-5, abs=1e-5)
+            assert (observed["sample"], observed["next_state"]) == (expected["sample"], expected["next_state"])
+            assert native.submit_results(batch["batch_id"], [observed]) == 1
+            native.wait_result(tokens[0], time.monotonic() + 5)
+        finally:
+            native.close()
+        assert gpu.end_collection_metrics()["graph_replays"] == 1
+        gpu.end_collection()
+        gpu.evict(checkpoint, dispatcher=dispatcher, keep_slot=True)
+        hold = account.begin_update(logical_bytes=account.global_bytes, operation_id="test", generation=i + 1)
+        plan = hold.plan.record()
+        assert plan["resident_graph_bytes"] == graph_bytes and plan["publication_network_bytes"] == 0
+        validate_device_plan(plan)
+        hold.complete()
+    assert gpu._slot_captures == 1 and gpu._slot_rebindings == 2
+    assert torch.cuda.memory_snapshot(mempool_id=captured.pool, include_traces=False)
+    gpu.release_vacant_slots()
+    assert account.slot_graph_bytes == account.retained_cache_tensor_bytes == 0
+
+
+def test_cuda_failed_slot_copy_keeps_other_slot_until_fenced_teardown(monkeypatch):
+    from types import SimpleNamespace
+
+    gpu, _, account = _cuda_graph_services(4)
+    gpu.reuse_slots = True
+    a, b, c = (letter * 64 for letter in "abc")
+    dispatcher = SimpleNamespace(checkpoint_references=dict)
+    gpu.bind_collection((a, b), learner_checkpoint=a, game_concurrency=32, max_batch_size=32)
+    gpu.end_collection()
+    gpu.evict(a, dispatcher=dispatcher, keep_slot=True)
+    load = gpu.registry.load_policy_weights
+
+    def interrupt(payload, **options):
+        load(payload, **options)
+        if "reuse" in options:
+            raise RuntimeError("copy interrupted")
+
+    monkeypatch.setattr(gpu.registry, "load_policy_weights", interrupt)
+    with pytest.raises(RuntimeError, match="copy interrupted"):
+        gpu.publish(_network(4, seed=31, workload=True), c)
+    with pytest.raises(ValueError, match="failed"):
+        gpu.evict(b, dispatcher=dispatcher)
+    assert b in gpu.registry.networks
+    gpu.retire_device_failure(dispatcher=dispatcher)
+    assert account._poisoned and not gpu._vacant and c not in gpu.registry.networks
+    assert account.retained_cache_tensor_bytes > 0 and b in gpu.references
+    gpu.evict(b, dispatcher=dispatcher)
+    assert not gpu.references and not gpu.registry.networks
+    assert account.retained_cache_tensor_bytes == account.slot_graph_bytes == 0
+
+
 @pytest.mark.parametrize("version", [3, 4])
 def test_cuda_graph_replays_original_independent_responses_and_retires_before_next_checkpoint(version):
     import torch

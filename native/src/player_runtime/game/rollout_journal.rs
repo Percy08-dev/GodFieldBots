@@ -330,7 +330,7 @@ pub(super) mod tests {
             "runtime_evidence": receipt, "episodes": [{
                 "episode": episode, "policies": writer.policies,
                 "numeric_costs": writer.numeric_costs, "clock": writer.clock,
-                "learner_viewer": writer.learner.unwrap() + 1, "deadline": writer.deadline,
+                "learner_viewer": writer.learners.iter().position(|&learns| learns).unwrap() + 1, "deadline": writer.deadline,
                 "template_ids": [0, 1],
             }],
         });
@@ -893,7 +893,7 @@ pub(super) mod tests {
     #[test]
     fn journal_only_score_is_recorded_without_a_learner_row_and_replay_is_still_required() {
         let (mut writer, episode) = writer_fixture();
-        writer.learner = None;
+        writer.learners = [false; 2];
         let capture = pending_fixture(&episode, &writer.policies[0]);
         consume_fixture(&mut writer, "pending", &capture).unwrap();
         let outcome = json!({"win":{"winner":1}});
@@ -1162,7 +1162,7 @@ pub(super) struct EpisodeWriter {
     policies: [Value; 2],
     numeric_costs: Value,
     clock: Value,
-    learner: Option<usize>,
+    learners: [bool; 2],
     deadline: f64,
     rules: Arc<Value>,
     classification: Arc<Value>,
@@ -1173,7 +1173,7 @@ pub(super) struct EpisodeWriter {
     members: Vec<Member>,
     actor_member_bytes: usize,
     actor_row_bytes: usize,
-    actor_encoded_events: Option<Vec<BudgetVec<u8>>>,
+    actor_encoded_events: [Option<Vec<BudgetVec<u8>>>; 2],
     actor_encoded_event_bytes: usize,
 }
 
@@ -1339,7 +1339,7 @@ impl EpisodeWriter {
         classification: Value,
     ) -> Result<Self> {
         Self::with_shared_declarations(
-            validation, headers, trial, policies, numeric_costs, clock, Some(learner_viewer),
+            validation, headers, trial, policies, numeric_costs, clock, super::learning_seats(Some(learner_viewer), None)?,
             deadline, Arc::new(rules), Arc::new(classification), false,
         )
     }
@@ -1351,7 +1351,7 @@ impl EpisodeWriter {
         policies: [Value; 2],
         numeric_costs: Value,
         clock: Value,
-        learner_viewer: Option<u8>,
+        learners: [bool; 2],
         deadline: f64,
         rules: Arc<Value>,
         classification: Arc<Value>,
@@ -1367,16 +1367,15 @@ impl EpisodeWriter {
         classification.closed(CLASSIFICATION, &[])?;
         let profile = super::super::wire_profile_for_runtime(classification.require("action_contract")?)?;
         ensure(
-            learner_viewer.is_none_or(|viewer| matches!(viewer, 1 | 2)) && !trial.is_empty(),
+            !trial.is_empty(),
             "invalid rollout writer context",
         )?;
         ensure(
             deadline.is_finite() && deadline > 0.0,
             "invalid rollout writer deadline",
         )?;
-        let learner = learner_viewer.map(|viewer| usize::from(viewer - 1));
         ensure(
-            learner.is_none_or(|seat| policies[seat]["kind"] == "mlp"),
+            learners.iter().enumerate().all(|(seat, &learns)| !learns || policies[seat]["kind"] == "mlp"),
             "rollout writer learner must be MLP",
         )?;
         for (i, (header, policy)) in headers.iter().zip(&policies).enumerate() {
@@ -1448,7 +1447,7 @@ impl EpisodeWriter {
             policies,
             numeric_costs,
             clock,
-            learner,
+            learners,
             deadline,
             rules,
             classification,
@@ -1459,7 +1458,7 @@ impl EpisodeWriter {
             members: Vec::new(),
             actor_member_bytes: 0,
             actor_row_bytes: 0,
-            actor_encoded_events: None,
+            actor_encoded_events: [None, None],
             actor_encoded_event_bytes: 0,
         })
     }
@@ -1563,7 +1562,7 @@ impl EpisodeWriter {
                 && self.rules.as_ref() == &spec.rules
                 && self.numeric_costs == spec.numeric_costs
                 && self.clock == spec.clock
-                && spec.learner_viewer == self.learner.map(|seat| (seat + 1) as u8)
+                && [spec.records_learner(1), spec.records_learner(2)] == self.learners
                 && self.deadline == spec.deadline,
             "actor Journal registered context differs from the game",
         )?;
@@ -1664,7 +1663,7 @@ impl EpisodeWriter {
         let value = data.scores.as_ref().map(|score| score.value);
         let selection = json!({"table_hash":table.table_hash,"index":data.selected,"policy_version":seat.header["policy"],
             "logprob":logprob,"value":value});
-        let proof = if Some(viewer) == self.learner {
+        let proof = if self.learners[viewer] {
             let payload = wire::canonical(&frame["payload"], budget, control)?;
             let proof = RowProof {
                 revision,
@@ -1783,11 +1782,11 @@ impl EpisodeWriter {
                 .sum::<usize>()
     }
 
-    pub(super) fn retain_actor_encoded_events(&mut self, events: Option<Vec<BudgetVec<u8>>>) {
+    pub(super) fn retain_actor_encoded_events(&mut self, seat: usize, events: Option<Vec<BudgetVec<u8>>>) {
         if let Some(events) = events {
             self.actor_encoded_event_bytes +=
                 events.iter().map(BudgetVec::capacity_bytes).sum::<usize>();
-            self.actor_encoded_events
+            self.actor_encoded_events[seat]
                 .get_or_insert_with(Vec::new)
                 .extend(events);
         }
@@ -2027,7 +2026,7 @@ impl EpisodeWriter {
             (Some(score("logprob")?), Some(score("value")?), None)
         } else {
             ensure(
-                raw_scores.is_null() && Some(viewer) != self.learner,
+                raw_scores.is_null() && !self.learners[viewer],
                 "rollout baseline provided learned scores",
             )?;
             let before = data.policy_before;
@@ -2061,7 +2060,7 @@ impl EpisodeWriter {
             "purpose":"qualified_game","synthetic_capacity":false,"codebook_sha256":self.validation.codebook_sha256});
         let selection = json!({"table_hash":sidecar.table_hash,"index":selected,"policy_version":seat.header["policy"],
             "logprob":raw_scores["logprob"],"value":raw_scores["value"]});
-        let proof = if Some(viewer) == self.learner {
+        let proof = if self.learners[viewer] {
             let payload = wire::canonical(frame.require("payload")?, budget, control)?;
             Some(RowProof {
                 revision,
@@ -2326,8 +2325,8 @@ impl EpisodeWriter {
                 observations.len() == 2
                     && replays.len() == 2
                     && report["decisions"] == self.seats.iter().map(|s| s.decisions).sum::<usize>()
-                    && self.learner.is_none_or(|viewer| {
-                        self.seats[viewer].decisions == self.seats[viewer].rows.len()
+                    && self.learners.iter().enumerate().all(|(seat, &learns)| {
+                        !learns || self.seats[seat].decisions == self.seats[seat].rows.len()
                     }),
                 "healthy rollout terminal evidence differs",
             )?;
@@ -2492,7 +2491,7 @@ impl EpisodeWriter {
 
     #[cfg(test)]
     fn learner_rows(&self) -> &[RowProof] {
-        &self.seats[self.learner.unwrap()].rows
+        &self.seats[self.learners.iter().position(|&learns| learns).unwrap()].rows
     }
     fn learner_boundary(&self, learner: usize) -> Value {
         let seat = &self.seats[learner];
@@ -2506,20 +2505,32 @@ impl EpisodeWriter {
         self.terminal.as_ref()
     }
     pub(super) fn requires_training(&self) -> bool {
-        self.learner.is_some() && self.terminal.as_ref().is_some_and(healthy_terminal)
+        self.learners.contains(&true) && self.terminal.as_ref().is_some_and(healthy_terminal)
     }
 
     pub(super) fn into_completed(
         mut self,
-        training: &Arc<Episode>,
+        training: &[Arc<Episode>],
         budget: &Arc<Budget>,
         control: &Control,
-    ) -> Result<(Vec<Member>, LearnerEvidence)> {
-        control.check()?;
+    ) -> Result<(Vec<Member>, Vec<LearnerEvidence>)> {
         ensure(
-            self.requires_training(),
-            "rollout learner evidence requires healthy natural terminal",
+            self.requires_training() && training.len() == self.learners.iter().filter(|&&learns| learns).count(),
+            "rollout learner evidence requires all planned natural terminal seats",
         )?;
+        let mut evidence = Vec::with_capacity(training.len());
+        for (seat, numeric) in self.learners.into_iter().enumerate()
+            .filter_map(|(seat, learns)| learns.then_some(seat)).zip(training)
+        {
+            evidence.push(self.complete_learner(seat, numeric, budget, control)?);
+        }
+        Ok((self.into_members()?, evidence))
+    }
+
+    fn complete_learner(
+        &mut self, learner_seat: usize, training: &Episode, budget: &Arc<Budget>, control: &Control,
+    ) -> Result<LearnerEvidence> {
+        control.check()?;
         let terminal = self
             .terminal
             .as_ref()
@@ -2530,7 +2541,6 @@ impl EpisodeWriter {
         } else {
             Some(outcome.require("win")?.require("winner")?.integer(1, 2)? as u8)
         };
-        let learner_seat = self.learner.expect("training terminal has a learner");
         let learner = &self.seats[learner_seat];
         let game = self
             .game
@@ -2583,7 +2593,7 @@ impl EpisodeWriter {
         )?;
         let facts = json!({"episode_id":episode,"game_id":game,"viewer":viewer,"checkpoint":checkpoint,
             "epoch":epoch,"decisions":learner.rows.len(),"episode_digest":digest});
-        let events = match self.actor_encoded_events.take() {
+        let events = match self.actor_encoded_events[learner_seat].take() {
             Some(events) => events,
             None => learner
                 .events
@@ -2606,15 +2616,14 @@ impl EpisodeWriter {
         let _admission = wire::admit(retained, budget)?;
         let outcome = outcome.clone();
         let rows = std::mem::take(&mut self.seats[learner_seat].rows);
-        let evidence = LearnerEvidence {
+        Ok(LearnerEvidence {
             rows,
             events,
             boundary,
             outcome,
             facts,
             _admission,
-        };
-        Ok((self.into_members()?, evidence))
+        })
     }
 
     pub(super) fn into_members(mut self) -> Result<Vec<Member>> {

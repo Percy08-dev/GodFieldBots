@@ -203,6 +203,7 @@ class RustPlayerRuntime:
                     raise ValueError('measurement overlaps unsettled actual inference')
                 self._native.measurement_begin(canonical(scope).encode())
                 self._measurement_scope = dict(scope)
+                self._measurement_sealed_ns: int | None = None
                 self._measurement_stages = self._stage_snapshot() if self.service is not None else None
                 if self.service is not None and scope['phase'] == 'collection':
                     self.service.begin_collection_metrics()
@@ -219,6 +220,10 @@ class RustPlayerRuntime:
         except Exception as error:  # noqa: BLE001 - diagnostic failure is never policy/Source authority.
             self.diagnostics.error('native_measurement_begin:' + type(error).__name__)
 
+    def note_collection_seal(self) -> None:
+        if self._measurement_scope is not None and self._measurement_scope['phase'] == 'collection':
+            self._measurement_sealed_ns = time.monotonic_ns()
+
     def measurement_end(self, *, complete: bool = True) -> None:
         if self.diagnostics is None or self._measurement_scope is None:
             return
@@ -232,6 +237,8 @@ class RustPlayerRuntime:
                 inference = (self.service.end_collection_metrics()
                     if self.service is not None and self._measurement_scope['phase'] == 'collection' else None)
                 data = json.loads(self._native.measurement_end(canonical(self._measurement_scope).encode(), complete))
+                if self._measurement_sealed_ns is not None:
+                    data['collection_sealed_ns'] = self._measurement_sealed_ns
                 self.diagnostics.metrics(data, role='native-runtime')
                 if self._measurement_stages is not None:
                     from gf_common.performance_metrics import PhaseMetrics
@@ -439,7 +446,7 @@ class RustPlayerRuntime:
                     prefetch.join()
 
     def start(self, games: list[dict[str, Any]], *, prejoin: bool = False,
-              evaluation_pairs: bool = False) -> None:
+              evaluation_pairs: bool = False, curriculum_wave: bool = False) -> None:
         """Admit a precomputed wave under its original absolute deadlines.
 
         Each game carries cleanup_deadline bounded by the supervised cooperative
@@ -450,6 +457,9 @@ class RustPlayerRuntime:
         """
         if evaluation_pairs and (prejoin or not games or len(games) % 2):
             raise ContractError("evaluation submission requires whole ordered pairs")
+        if curriculum_wave and (prejoin or evaluation_pairs
+                                or not callable(getattr(self._native, "_start_curriculum_wave", None))):
+            raise ContractError("curriculum waves require the training-only Native cohort entry")
         with self._lock:
             if self._joined or self._joining or self._quiesced:
                 raise ContractError("native runtime admission closed")
@@ -546,6 +556,8 @@ class RustPlayerRuntime:
                 if evaluation_pairs:
                     pairs = [games[index:index + 2] for index in range(0, len(games), 2)]
                     self._native._start_evaluation_pairs(canonical(pairs).encode())
+                elif curriculum_wave:
+                    self._native._start_curriculum_wave(canonical(games).encode())
                 else:
                     self._native.start(canonical(games).encode())
 

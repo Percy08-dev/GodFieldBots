@@ -366,12 +366,15 @@ def _inspect_game_manifest(owner: Any, manifest: Json, actions: ActionConfigV3,
     specs = [(group, spec) for group in schedule for spec in group.get('episodes', [])]
     names = [_name(spec.get('episode_id')) for _, spec in specs]
     episodes = manifest.get('episodes')
+    from gf_common.schedule import episode_seats
+    schedule_schema = role.schedule_schema if type(role) is HpoCollectionRole else 4
     if (len(specs) != games or len(set(names)) != games or type(episodes) is not list or len(episodes) != games
             or {row.get('episode_id') for row in episodes} != set(names)
             or len({row.get('game_id') for row in episodes}) != games
             or len(manifest.get('groups', [])) != len(manifest['schedule'])
             or len(manifest.get('runtime_evidence', [])) != len(manifest['schedule'])
-            or link['learner_seats'] != {spec['episode_id']: integer(spec.get('learner_viewer'), 1, 2) for _, spec in specs}
+            or (_rust and manifest['schedule_schema_version'] != schedule_schema)
+            or link['learner_seats'] != {spec['episode_id']: episode_seats(spec, schema=schedule_schema) for _, spec in specs}
             or link['schedule_digest'] != digest(manifest['schedule'])
             or link['policy_registry_digest'] != digest(manifest.get('policy_bindings'))):
         raise ContractError('whole original collection roles/schedule/registry required')
@@ -397,6 +400,9 @@ def _inspect_game_manifest(owner: Any, manifest: Json, actions: ActionConfigV3,
             if not isinstance(raw, dict):
                 raise ContractError('missing original neural registry metadata')
             safe, expected_label = validate_neural_metadata(raw, actions=actions, rules=card_instance_rules())
+            if schedule_schema == 5:
+                from gf_common.card_instance_collection import training_policy_label
+                expected_label = training_policy_label(expected_label, run_id=manifest['run_id'], checkpoint=safe['checkpoint'])
             if expected_label != label or canonical(safe) != canonical(binding['policy_options']) or safe['model']['model_id'] != binding['model_id']:
                 raise ContractError('original neural registry binding mismatch')
     if set(neural['policies']) != expected_neural:

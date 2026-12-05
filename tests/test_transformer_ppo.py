@@ -191,16 +191,15 @@ def test_transformer_all_batch_real_cache_split_gate_before_adam_and_exact_resum
     learner.parity(rollout)
     assert cached_positions == [0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6]
     before = weights(learner.network)
-    evidence = rollout.shards[-1].old_value
-    evidence.flags.writeable = True
-    saved = evidence[-1].copy()
+    evidence = rollout.shards[-1].old_value.copy()
     evidence[-1] += .1
+    evidence.flags.writeable = False
+    corrupted = type(rollout)(rollout.banks, (*rollout.shards[:-1], replace(rollout.shards[-1], old_value=evidence)))
     with pytest.raises(ContractError, match='parity'):
-        learner.update(rollout)
+        learner.update(corrupted)
     assert learner.steps == 0 and not learner.optimizer.state
     for key, value in before.items():
         np.testing.assert_array_equal(value, weights(learner.network)[key])
-    evidence[-1] = saved
     learner.update(rollout)
     learner.save(tmp_path / 'generation', 'a' * 64)
     restored = Learner(learner.model, 999, 'cpu', 2)

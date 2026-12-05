@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 import traceback
+from collections.abc import Callable
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import asdict
@@ -15,7 +16,7 @@ from typing import Any
 
 from gf_common.card_instance import is_grouped_generator
 from gf_common.diverse_actions import NumericCosts
-from gf_common.domain import ContractError, Json, digest, group_health_failures
+from gf_common.domain import ContractError, EpisodeGroup, Json, digest, group_health_failures
 from gf_common.hpo_progress import ProgressCallback, observe
 from gf_common.hpo_storage import (
     check_collection_destinations,
@@ -204,6 +205,49 @@ class RustCollectedBatch:
         self._closed = True
 
 
+def resident_waves(groups: tuple[tuple[str | None, int], ...], *, current: str,
+                   fits: Callable[[int, int], bool]) -> tuple[tuple[int, ...], ...]:
+    """Return original group indices, with each historical digest used in one wave."""
+    by_version: dict[str | None, list[int]] = {}
+    for index, (checkpoint, _) in enumerate(groups):
+        by_version.setdefault(checkpoint, []).append(index)
+    distinct = 1 + len(by_version.keys() - {None, current})
+    if fits(distinct, sum(seats for _, seats in groups)):
+        return (tuple(range(len(groups))),)
+    neutral = sorted(by_version.pop(None, []) + by_version.pop(current, []))
+    waves: list[tuple[int, ...]] = []
+    wave = neutral
+    versions = 1
+    seats = sum(groups[index][1] for index in wave)
+    for indices in by_version.values():
+        extra = sum(groups[index][1] for index in indices)
+        if wave and not fits(versions + 1, seats + extra):
+            if not fits(versions, seats):
+                raise ContractError("CUDA cannot admit the current policy's collection wave")
+            waves.append(tuple(sorted(wave)))
+            wave, versions, seats = [], 1, 0
+        if not fits(versions + 1, seats + extra):
+            raise ContractError("CUDA cannot admit the current policy and one historical opponent")
+        wave.extend(indices)
+        versions += 1
+        seats += extra
+    if wave:
+        if not fits(versions, seats):
+            raise ContractError("CUDA cannot admit the current policy's collection wave")
+        waves.append(tuple(sorted(wave)))
+    return tuple(waves)
+
+
+def additional_wave_bank_bytes(groups: tuple[EpisodeGroup, ...], waves: tuple[tuple[int, ...], ...],
+                               missing: dict[str, int]) -> int:
+    largest = 0
+    for wave in waves:
+        additions = {label for index in wave for episode in groups[index].episodes
+                     for label in episode.policies if label in missing}
+        largest = max(largest, sum(missing[label] for label in additions))
+    return largest
+
+
 class RustPlayerCollector:
     def __init__(self, registry: RustRunRegistry) -> None:
         if type(registry) is not RustRunRegistry:
@@ -216,12 +260,17 @@ class RustPlayerCollector:
         self.cleanup_deadline = deadline_seconds(registry.admission.observation["deadlines"]["term_bits"])
         numeric_limit = ({"training_numeric_bytes": self.config.hpo_spec["operating"]["numeric_budget_bytes"]}
             if self.mode is not None and registry.hpo else {})
+        opponents = registry.state["effective_config"].get("hpo_spec", {}).get("training_opponents", {})
+        partition = {"checkpoint_queues": True} if opponents.get("version") == "2" else {}
+        if partition:
+            registry.service.reuse_slots = True
         self.runtime = RustPlayerRuntime({key: self.declaration[key] for key in (
             "scheduler", "player_worker_threads", "game_concurrency", "max_batch_size", "formation_wait_ms")} |
             {"storage_bytes": self.settings.budget_bytes,
              "storage_queue": self.declaration["game_concurrency"],
-             "runtime_identity": registry.service.runtime} | numeric_limit, service=registry.service)
+             "runtime_identity": registry.service.runtime} | numeric_limit | partition, service=registry.service)
         self.current: RustCollectedBatch | None = None
+        self._previous_consumer_settlement: str | None = None
         self._active_writer: RustPlayerStorage | None = None
         self._inventory: Any = None
         self._controls: RecordingArtifacts | None = None
@@ -276,8 +325,8 @@ class RustPlayerCollector:
         return {"requests": calls["rows"], "publications": self.registry.service.registry.publications,
             "accepted": calls["accepted"], "expired": calls["expired"]}
 
-    def _contexts(self, plan: Any) -> dict[str, Json]:
-        inputs = self.registry.journal_inputs(plan.bindings)
+    def _contexts(self, plan: Any, *, wave_inputs: Json | None = None) -> dict[str, Json]:
+        inputs = self.registry.journal_inputs(plan.bindings) if wave_inputs is None else wave_inputs
         static_policies: dict[str, PolicyJournalContext] = {}
         rules = self.registry.local.learner._context.rules
         default_costs = asdict(NumericCosts())
@@ -301,8 +350,19 @@ class RustPlayerCollector:
                                    "numeric_costs": policy_costs}
                         if binding.model_id in LEARNED_POLICY_KINDS:
                             generation = int(Path(binding.policy_options["checkpoint"]).name)
-                            policy = self.registry.policies[generation]
-                            native.update(checkpoint=policy.files["inference.json"], epoch=generation,
+                            if wave_inputs is None:
+                                policy = self.registry.policies[generation]
+                                checksum = policy.files["inference.json"]
+                                canonical_label = policy.policy_binding()[0] if episode.learner_viewers is not None else label
+                            else:
+                                from gf_training.rust_player_registry import policy_binding_data
+
+                                policy = self.registry.current
+                                checksum = binding.policy_options["expected_manifest_digest"]
+                                canonical_label, _ = policy_binding_data(model=policy.model, binding=policy.binding,
+                                    directory=Path(binding.policy_options["checkpoint"]), manifest_digest=checksum,
+                                    actions=self.config.actions, rules=rules)
+                            native.update(checkpoint=checksum, epoch=generation,
                                 limits={"max_decisions": policy.model.temporal.max_decisions,
                                     "max_episode_events": policy.model.event.max_episode,
                                     "max_interval_events": policy.model.event.max_interval,
@@ -312,26 +372,40 @@ class RustPlayerCollector:
                             if policy.model.version == "5":
                                 native["model_version"] = "5"
                             journal["neural"] = inputs["policies"][label]
+                            journal["policy"] = canonical_label
                         elif binding.model_id == "heuristic_refresh":
                             native["attack_threshold"] = binding.policy_options["attack_threshold"]
                             journal["baseline_options"] = binding.policy_options
                         static = static_policies[label] = PolicyJournalContext(native, journal)
                     seed = episode.sampling_seeds[viewer - 1]
                     policies.append(PolicyJournalContext(
-                        static.native | {"seed": seed}, static.journal | {"sampling_seed": seed}))
+                        static.native | {"seed": seed, "numeric_costs": dict(static.native["numeric_costs"])},
+                        static.journal | {"sampling_seed": seed, "caps": dict(static.journal["caps"]),
+                            "numeric_costs": dict(static.journal["numeric_costs"])}))
                 contexts[episode.episode_id] = {"run_id": self.registry.state["run_id"],
                     "trial": plan.linkage["batch_id"], "episode_id": episode.episode_id,
                     "actions": self.config.actions, "rules": rules,
                     "numeric_costs": default_costs, "policies": (policies[0], policies[1]),
                     "deadline": plan.execution_deadline, "clock": None}
-                if self.mode is not None:
-                    viewer = episode.learner_viewer
-                    if viewer != plan.linkage['learner_seats'][episode.episode_id] or viewer not in (1, 2):
+                explicit = episode.learner_viewers is not None
+                if explicit or self.mode is not None:
+                    from gf_common.schedule import scheduled_seats
+
+                    declared = plan.linkage['learner_seats'][episode.episode_id]
+                    viewers = scheduled_seats(declared, explicit=explicit)
+                    if explicit:
+                        if viewers != episode.learner_viewers:
+                            raise ContractError("original plan requires explicit matching learner seats")
+                        contexts[episode.episode_id].update(learner_viewers=viewers, native_training=self.mode is not None)
+                    elif viewers != (episode.learner_viewer,):
                         raise ContractError("original plan requires explicit matching learner seat")
-                    learner = policies[viewer - 1].native
-                    if learner['kind'] != 'mlp' or learner['epoch'] != plan.linkage['collection_generation']:
-                        raise ContractError("learner seat requires the actual parent checkpoint")
-                    contexts[episode.episode_id]['learner_viewer'] = viewer
+                    else:
+                        contexts[episode.episode_id]['learner_viewer'] = episode.learner_viewer
+                    for viewer in viewers:
+                        learner = policies[viewer - 1].native
+                        if (learner['epoch'] != plan.linkage['collection_generation']
+                                or learner['checkpoint'] is None or self.mode is not None and learner['kind'] != 'mlp'):
+                            raise ContractError("learner seat requires the actual parent checkpoint")
         return contexts
 
     async def collect(self, plan: Any, resources: Any = None, *,
@@ -388,6 +462,68 @@ class RustPlayerCollector:
             self.declaration, self.config.server, self.config.model
         )
 
+    def _resident_waves(self, plan: Any, learned: dict[str, tuple[int, str]]) -> tuple[tuple[int, ...], ...]:
+        service = self.registry.service
+        account = service.device_account
+        current = self.registry.current.files["inference.json"]
+        if (self.registry.curriculum is None or service.device == "cpu"
+                or len({checkpoint for _, checkpoint in learned.values()}) < 2):
+            return ()
+        from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as layout
+        from gf_models.rust_player_device import CudaCheckpointProfile, sequence_scalar_geometry
+        from gf_models.rust_player_sequence import cache_bytes, pending_step_bytes
+
+        policy = self.registry.current
+        profile = CudaCheckpointProfile(policy.model, policy.binding, layout=layout)
+        records = []
+        for group in plan.groups:
+            neural = [learned[label][1] for episode in group.episodes for label in episode.policies
+                      if label in learned]
+            historical = set(neural) - {current}
+            if len(historical) > 1:
+                raise ContractError("one original trial opponent per training group required")
+            records.append((next(iter(historical), None), len(neural)))
+        allowed = account.serving_tensor_allowance() + account.retained_cache_tensor_bytes
+        scalar, _, _ = sequence_scalar_geometry(profile)
+        width = self.declaration["game_concurrency"]
+        rows = min(width, self.declaration["max_batch_size"])
+        cache = cache_bytes(profile.model) if service.sequence_enabled else 0
+        pending = pending_step_bytes(profile.model) if service.sequence_enabled else 0
+
+        def fits(versions: int, seats: int) -> bool:
+            return (versions * profile.network_bytes + scalar + cache * min(2 * width, seats)
+                    + pending * min(rows, seats)) <= allowed
+
+        try:
+            waves = resident_waves(tuple(records), current=current, fits=fits)
+        except ContractError:
+            if not any(network in service._slot_graphs for network in service._vacant.values()):
+                raise
+            # An inactive Graph can own enough GPU memory to reject a wave
+            # even when its weights could fit. Retire that vacant storage
+            # and ask the same planner with the actual reclaimed allowance.
+            service.release_vacant_slots()
+            allowed = account.serving_tensor_allowance() + account.retained_cache_tensor_bytes
+            waves = resident_waves(tuple(records), current=current, fits=fits)
+        return waves if len(waves) > 1 else ()
+
+    def _learner_needs_residency(self) -> bool:
+        if self.registry.curriculum is None:
+            return False
+        service = self.registry.service
+        account = service.device_account
+        if account is None or account.learner_device == "cpu":
+            return False
+        from gf_models.learner_cuda import learner_cuda_minima
+
+        profile = account.learner_profile
+        floor = learner_cuda_minima(profile.model, profile.binding, layout=profile.layout)["phases"]["nonempty_update_floor"]
+        room = account.global_bytes - account.retained_serving_bytes
+        publication = 0 if account.vacant_slots else profile.network_bytes
+        post_update = 4 * profile.parameter_bytes + profile.position_bytes
+        return (room - (account.host_fixed_bytes - profile.fixed_bytes) < floor
+                or room < account.host_fixed_bytes + max(post_update, account.learner_tensor_bytes) + publication)
+
     async def _collect_owned(self, plan: Any, *,
                              progress: ProgressCallback | None = None) -> RustCollectedBatch:
         from gf_common.card_instance_rules import rule_signature
@@ -430,24 +566,85 @@ class RustPlayerCollector:
         actor_owned_journal = self._uses_actor_owned_journal(native_rollout=native_rollout)
         if is_grouped_generator(self.config.actions.generator) and not actor_owned_journal:
             raise ContractError("grouped search requires the actual actor-owned Journal collection path")
-        checkpoints: dict[str, None] = {}
-        sequence_labels = set()
-        for label, binding in plan.bindings.items():
-            if binding.model_id in LEARNED_POLICY_KINDS:
-                generation = int(Path(binding.policy_options["checkpoint"]).name)
+        learned = {label: (int(Path(binding.policy_options["checkpoint"]).name),
+                           binding.policy_options["expected_manifest_digest"])
+                   for label, binding in plan.bindings.items() if binding.model_id in LEARNED_POLICY_KINDS}
+        waves = self._resident_waves(plan, learned)
+        if waves and not callable(getattr(self.runtime._native, "_start_curriculum_wave", None)):
+            raise ContractError("RAM-backed curriculum waves require a matching Native wheel")
+        wave_inputs: Json | None = None
+        usage_bindings: dict[str, Json] = {}
+        wave_witness: list[Json] = []
+        last_wave: tuple[int, ...] = ()
+        service = self.registry.service
+
+        def end_wave(*, keep: set[int]) -> None:
+            if self.runtime._active_routes or self.runtime._holds or self.runtime.dispatcher.checkpoint_references() \
+                    or any(service.references.values()) or self.runtime._service_error is not None:
+                raise ContractError("actual original inference owners remain active at RAM-backed wave boundary")
+            service.end_collection()
+            wave_keys = [(self.registry.state["run_id"], batch_id, episode.episode_id)
+                         for index in last_wave for episode in plan.groups[index].episodes]
+            reports = self.runtime.completed_reports(wave_keys)
+            labels = {label for index in last_wave for episode in plan.groups[index].episodes
+                      for label in episode.policies if label in learned}
+            settlement = {"schema_version": 2, "kind": "rust-player-resident-wave-retirement-v2",
+                "run_id": self.registry.state["run_id"], "batch_id": batch_id, "service_id": self.registry.service_id,
+                "group_ordinals": list(last_wave), "reports_sha256": digest(reports), "gpu_fenced": True,
+                "bindings": {label: {**usage_bindings[label], "epoch": learned[label][0]} for label in sorted(labels)}}
+            folder = self.registry.directory / "retirement"
+            folder.mkdir(exist_ok=True)
+            path = folder / f"resident-wave-{batch_id}-{last_wave[0]:06}.json"
+            settlement_sha = self.registry.writer.write(
+                path, settlement, deadline=plan.execution_deadline, immutable=True)
+            wave_witness.append(settlement)
+            self.registry._retain_inference_cache(self.runtime, consumer_settlement_sha256=settlement_sha,
+                deadline=plan.execution_deadline, keep=keep, resident_wave_path=str(path))
+
+        def bind_wave(indices: tuple[int, ...]) -> None:
+            nonlocal last_wave
+            if indices == last_wave:
+                return
+            members = learned
+            if waves:
+                labels = {label for index in indices for ep in plan.groups[index].episodes for label in ep.policies}
+                members = {label: item for label, item in learned.items() if label in labels}
+            keep = {generation for generation, _ in members.values()}
+            if last_wave and waves:
+                end_wave(keep=keep)
+            elif waves and self.registry.cache.keys() - keep:
+                # The first wave may not need every version left by the prior update.
+                if self._previous_consumer_settlement is None:
+                    raise ContractError("previous collection has no positively settled inference owners")
+                self.registry._retain_inference_cache(self.runtime,
+                    consumer_settlement_sha256=self._previous_consumer_settlement,
+                    deadline=plan.execution_deadline, keep=keep)
+            checkpoints: dict[str, None] = {}
+            sequence_labels = set()
+            for label, (generation, _) in members.items():
                 published = self.registry.publish(generation, deadline=plan.execution_deadline)
-                checkpoints[published["checkpoint"]] = None
-                if self.registry.service.sequence_enabled and (
-                        binding.model_id in SEQUENCE_MODEL_KINDS
+                if wave_inputs is not None and self.registry.policies[generation].journal_metadata() != wave_inputs["policies"][label]:
+                    raise ContractError("loaded wave policy differs from its original Journal binding")
+                checkpoint = published["checkpoint"]
+                checkpoints[checkpoint] = None
+                usage_bindings[label] = {"checkpoint": checkpoint,
+                    "token": self.registry.cache[generation]["binding"]["token"]}
+                if service.sequence_enabled and (
+                        plan.bindings[label].model_id in SEQUENCE_MODEL_KINDS
                         or temporal_window_size(self.registry.policies[generation].model) is not None):
                     sequence_labels.add(label)
-        sequence_seats = (sum(label in sequence_labels
-            for group in plan.groups for episode in group.episodes for label in episode.policies)
-            if self.registry.service.sequence_enabled else None)
-        self.registry.service.bind_collection(tuple(checkpoints),
-            game_concurrency=self.declaration["game_concurrency"], max_batch_size=self.declaration["max_batch_size"],
-            learner_checkpoint=self.registry.current.files["inference.json"],
-            **({} if sequence_seats is None else {"scheduled_sequence_seats": sequence_seats}))
+            if waves:
+                service.release_vacant_slots()
+            sequence_seats = (sum(label in sequence_labels for index in indices
+                for episode in plan.groups[index].episodes for label in episode.policies)
+                if service.sequence_enabled else None)
+            service.bind_collection(tuple(checkpoints), game_concurrency=self.declaration["game_concurrency"],
+                max_batch_size=self.declaration["max_batch_size"],
+                learner_checkpoint=self.registry.current.files["inference.json"],
+                **({} if sequence_seats is None else {"scheduled_sequence_seats": sequence_seats}))
+            last_wave = indices
+
+        bind_wave(waves[0] if waves else tuple(range(len(plan.groups))))
         diagnostics = self.runtime.diagnostics
         if diagnostics is not None:
             scope = diagnostics.scope(run_id=self.registry.state['run_id'],
@@ -456,7 +653,9 @@ class RustPlayerCollector:
             diagnostics.current_scope = scope
             self.runtime.measurement_begin(scope)
         start_counters = self._counters()
-        contexts = self._contexts(plan)
+        if waves:
+            wave_inputs = self.registry.journal_inputs(plan.bindings, deadline=plan.execution_deadline)
+        contexts = self._contexts(plan, **({"wave_inputs": wave_inputs} if waves else {}))
         self._source_control_charge = self.registry.budget.reserve(_owned_bytes(contexts))
         # Static controls deliberately exclude the future executed process receipt.
         plans = tuple(EpisodeEncodingPlan(name, digest({key: asdict(value[key]) if key in ("actions", "rules")
@@ -468,9 +667,35 @@ class RustPlayerCollector:
             for group in plan.groups)
         if configured_work is None and hasattr(self.config, 'hpo_spec'):
             check_collection_destinations(plan.output, db_directory, catalog_root=originals)
+        grant = self.registry.budget.limit - self.registry.budget.used
+        if waves or self._learner_needs_residency():
+            # One writer remains live while the parent publishes wave receipts.
+            grant -= self.registry.writer.parent_budget.limit
+        if waves and wave_inputs is not None:
+            from gf_models.pt import pt_decode_bytes
+
+            # At most one decoder is live. Other history backings in this
+            # wave can coexist with it, and each shares the fixed architecture
+            # and RAM bank layout of the current policy.
+            candidates = {label: wave_inputs["policies"][label] for label, (generation, _) in learned.items()
+                          if generation != collection_generation}
+            missing = {label for label in candidates if learned[label][0] not in self.registry.policies}
+            if missing:
+                bank = self.registry.current.inference.admitted_bytes
+                # Already loaded banks count in budget.used. If a previous
+                # wave later spills one, the closed bank returns its credit.
+                additions = {label: bank + 32 * candidates[label]["files"][0]["identity"][2] + 65536
+                             for label in missing}
+                transient = max((max(1024**2, pt_decode_bytes(row["inference_manifest"]["weights"])) + 65536
+                                 for row in candidates.values()), default=0)
+                per_wave = additional_wave_bank_bytes(plan.groups, waves, additions)
+                ram_limit = min(self.registry.budget.limit, actual["budget"]["managed_ram_bytes"])
+                overlap = per_wave + max(transient, self.registry.writer.parent_budget.limit)
+                grant = min(grant, ram_limit - self.registry.budget.used - overlap)
+        if grant <= 0:
+            raise ContractError("collection RAM cannot admit the Writer alongside its actual curriculum work")
         plan.output.mkdir(parents=True, exist_ok=False)
         work = None if work_mount_config is None else self._create_work(*work_mount_config)
-        grant = self.registry.budget.limit - self.registry.budget.used
         try:
             writer = RustPlayerStorage(self.runtime, db_directory, run_id=self.registry.state["run_id"],
                 contexts=(), groups=groups, settings=self.settings, workspace=self.registry.budget,
@@ -510,6 +735,7 @@ class RustPlayerCollector:
                 game_concurrency=self.declaration["game_concurrency"], run_id=self.registry.state["run_id"],
                 batch_id=plan.linkage["batch_id"], evidence=evidence, progress=progress,
                 player_worker_threads=self.declaration["player_worker_threads"],
+                resident_waves=waves, bind_wave=bind_wave if waves else None,
                 **({} if http_diagnostics is None else {"http_diagnostics": http_diagnostics,
                     "operation_id": actual["operation_id"]}))
             accepted, bound_contexts, completed_groups = execution.accepted, execution.bound_contexts, execution.completed_groups
@@ -521,7 +747,11 @@ class RustPlayerCollector:
                 raise ContractError("actual inference consumers remain unsettled")
             if self.runtime.dispatcher.checkpoint_references() or any(self.registry.service.references.values()):
                 raise ContractError("actual native/service policy references remain live")
-            self.registry.service.end_collection()
+            if waves or self._learner_needs_residency():
+                end_wave(keep={self.registry.state["updates"]})
+                service.release_vacant_slots()
+            else:
+                service.end_collection()
             end_counters = self._counters()
             settlement = {"schema_version": 1, "kind": "rust-player-service-consumer-settlement-v1",
                 "run_id": self.registry.state["run_id"], "batch_id": plan.linkage["batch_id"],
@@ -536,6 +766,7 @@ class RustPlayerCollector:
                 "service_id": self.registry.service_id, "episode_ids": [key[2] for key in keys],
                 "completed_reports": reports, "accepted_records_sha256": digest(accepted),
                 "service_settlement": settlement, "service_settlement_sha256": digest(settlement), "gpu_fenced": True}
+            self._previous_consumer_settlement = retirement["service_settlement_sha256"]
             capture = {"schema_version": 1, "kind": "rust-player-capture-authority-v1",
                 "actor_protocol_version": 11, "run_id": self.registry.state["run_id"],
                 "batch_id": plan.linkage["batch_id"], "generation": self.registry.state["updates"],
@@ -587,10 +818,9 @@ class RustPlayerCollector:
                 "runtime_binding_sha256": self.registry.state["runtime_binding_sha256"],
                 "config_sha256": self.registry.state["config_sha256"], "generation": self.registry.state["updates"],
                 "batch_id": plan.linkage["batch_id"], "start": start_counters, "end": end_counters,
-                "bindings": {label: {"checkpoint": binding.policy_options["expected_manifest_digest"],
-                    "token": self.registry.cache[int(Path(binding.policy_options["checkpoint"]).name)]["binding"]["token"]}
-                    for label, binding in plan.bindings.items() if binding.model_id in LEARNED_POLICY_KINDS},
+                "bindings": usage_bindings,
                 "collection_retirement_sha256": retirement_sha}
+            schedule_schema = 5 if plan.groups[0].episodes[0].learner_viewers is not None else 4
             manifest = {"schema_version": 11 if self.registry.hpo else 10, "kind": "card-instance-collection",
                 "command": "collect", "status": "complete" if healthy else "incomplete",
                 "run_id": self.registry.state["run_id"], "config": self.registry.state["effective_config"],
@@ -599,7 +829,7 @@ class RustPlayerCollector:
                 "bots_revision": self.registry.state["identity"]["code"]["revision"],
                 "simulator_revision": self.config.actions.action_contract.simulator_revision,
                 "runtime_evidence": [receipts[i] for i in range(len(plan.groups))],
-                "schedule": serialize_schedule(plan.groups, 4), "schedule_schema_version": 4,
+                "schedule": serialize_schedule(plan.groups, schedule_schema), "schedule_schema_version": schedule_schema,
                 "files": sorted(files, key=lambda row: row["path"]), "policies": list(plan.bindings),
                 "journal_schema_version": 6, "derived_schema_version": 6, "participant_protocol_version": 3,
                 "candidate_codec": "candidate-columns-v2", "model_version": (
@@ -608,7 +838,7 @@ class RustPlayerCollector:
                 "input_recipe": layout.input_recipe, "token_signature": signature(128, layout=layout),
                 "source_eligibility": "not-authorized-by-collection-metadata",
                 "policy_bindings": {label: asdict(binding) for label, binding in plan.bindings.items()},
-                "neural_inputs": self.registry.journal_inputs(plan.bindings),
+                "neural_inputs": self.registry.journal_inputs(plan.bindings) if wave_inputs is None else wave_inputs,
                 "collection_role": "hpo-ppo-batch" if self.registry.hpo else "ppo-batch",
                 "linkage": plan.linkage, "episodes": rows, "groups": [completed_groups[i] for i in range(len(plan.groups))],
                 "report_sha256": report_sha,
@@ -617,18 +847,24 @@ class RustPlayerCollector:
                 "runtime_binding_sha256": self.registry.state["runtime_binding_sha256"],
                 "player_producer": actual["producer"], "actor_protocol_version": 11,
                 "capture_authority": capture, "logical_retirement": retirement, "service_usage": usage}
+            if wave_witness:
+                manifest["resident_waves"] = wave_witness
             if self.registry.hpo:
                 manifest.update(origin="producer-owned-v1", encoder=source_encoder(self.registry.state['effective_config']),
                     snapshot_identity=self.registry.current.identity, replay_reconciled=False)
-            planned_names = tuple(key[2] for key in keys)
             if self.mode is not None:
+                from gf_common.schedule import scheduled_seats
+
                 if not healthy:
                     raise _unhealthy_collection(reports, completed_groups)
-                training_facts = writer.training_evidence(inventory, planned_names)
-                for fact, row in zip(training_facts, rows, strict=True):
-                    if (fact['episode_id'] != row['episode_id'] or fact['game_id'] != row['game_id']
-                            or fact['viewer'] != plan.linkage['learner_seats'][row['episode_id']]
-                            or fact['decisions'] > row['decisions']):
+                planned_seats = tuple((row['episode_id'], viewer) for row in rows
+                    for viewer in scheduled_seats(plan.linkage['learner_seats'][row['episode_id']], explicit=schedule_schema == 5))
+                training_facts = writer.training_evidence(inventory, planned_seats)
+                row_by_episode = {row['episode_id']: row for row in rows}
+                for fact, (episode, viewer) in zip(training_facts, planned_seats, strict=True):
+                    row = row_by_episode[episode]
+                    if (fact['episode_id'] != episode or fact['game_id'] != row['game_id']
+                            or fact['viewer'] != viewer or fact['decisions'] > row['decisions']):
                         raise ContractError("committed training evidence differs from planned game/report")
                 manifest.update(schema_version=13 if self.registry.hpo else 12, training_episodes=training_facts)
                 # These fields borrow registry, plan or Simulator owner controls.
@@ -644,13 +880,15 @@ class RustPlayerCollector:
             validate_record_shape(manifest, "collection", hpo=self.registry.hpo)
             manifest_sha, _ = writer.store_control("manifest.json", control_bytes("manifest.json", manifest))
             await asyncio.to_thread(writer.seal)
+            if diagnostics is not None:
+                self.runtime.note_collection_seal()
             await asyncio.to_thread(writer.join)
             extras: Json = {}
             if self.mode is not None:
                 pack = await asyncio.to_thread(writer.verify_training_seal, manifest_sha)
                 metadata_lease = writer.budget.reserve(_owned_bytes((manifest, report, pack)))
                 extras.update(pack_verification=pack, manifest=manifest, report=report, metadata_lease=metadata_lease,
-                    training=writer.take_training_episodes(planned_names))
+                    training=writer.take_training_episodes(planned_seats))
             pending = writer.take_pending_owner()
             writer_history['descriptor_sha256'] = pending.descriptor_sha256
             return RustCollectedBatch(_ISSUER, self, plan, writer, pending, manifest_sha,

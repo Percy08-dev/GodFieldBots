@@ -62,7 +62,8 @@ def _ordinary_protected_generations(registry: Json, generation: int, snapshot_po
 
 
 def protected_files(records: dict[int, Json], registry: Json, *, generation: int,
-                    operating: Json | None = None, pending: list[int] | None = None) -> dict[int, set[str]]:
+                    operating: Json | None = None, pending: list[int] | None = None,
+                    curriculum: Json | None = None) -> dict[int, set[str]]:
     """Adapt actual registry references to the ordinary and shared HPO retention recipes."""
     active = {key: row['binding'] for key, row in registry['service_references'].items()
         if row['status'] != 'released'}
@@ -70,7 +71,7 @@ def protected_files(records: dict[int, Json], registry: Json, *, generation: int
         from gf_training.hpo_lineage import protected_hpo_files_for_operating
         return protected_hpo_files_for_operating(operating, [records[g] for g in range(generation + 1)],
             {'evaluation_references': registry['evaluation_references'], 'cache_references': active},
-            [{'generation': g} for g in pending or ()])
+            [{'generation': g} for g in pending or ()], curriculum=curriculum)
     protected = {g: set(row['artifact_files']) for g, row in records.items()}
     predecessor = generation - 1
     references = {row['generation'] for row in active.values()} | {row['generation'] for row in registry['evaluation_references'].values()} | set(pending or ())
@@ -472,7 +473,9 @@ def _cold_protected_files(parent_directory: Path, state: Json, registry: Json, p
         current_index_size = sys.getsizeof(records)
         loans[-1].resize(size + current_index_size - prior_index_size)
         prior_index_size = current_index_size
-    required = protected_files(records, registry, generation=state['updates'], operating=operating)
+    curriculum = state.get('effective_config', {}).get('hpo_spec', {}).get('training_opponents')
+    required = protected_files(records, registry, generation=state['updates'], operating=operating,
+        curriculum=curriculum)
 
     # Account actual simultaneously live policy graphs, without charging shared
     # registry names twice. No extra whole Source allowance is introduced.

@@ -24,7 +24,7 @@ use pyo3::{
     types::{PyDict, PyList, PyTuple},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     mem::size_of,
     sync::{
         Arc,
@@ -356,6 +356,7 @@ impl Trajectory {
     pub(super) fn finish(
         self,
         spec: &GameSpec,
+        viewer: u8,
         game: &str,
         outcome: &Value,
     ) -> Result<Arc<Episode>> {
@@ -367,7 +368,6 @@ impl Trajectory {
                 .all(|row| matches!(row.identity, RowIdentity::Sealed { .. })),
             "native learner trajectory has an unbound deferred row",
         )?;
-        let viewer = spec.learner_viewer.expect("explicit learner trajectory");
         let policy = &spec.policies[usize::from(viewer - 1)];
         let checkpoint = policy.checkpoint.as_ref().expect("learner MLP checkpoint");
         let outcome = if outcome == "draw" {
@@ -424,7 +424,7 @@ impl Trajectory {
         }))
     }
 }
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 enum Outcome {
     Draw,
     Win(u8),
@@ -595,8 +595,9 @@ impl PlayerPpoBatch {
         let first = episodes
             .first()
             .ok_or_else(|| error("PPO collection requires episodes"))?;
-        let mut names = HashSet::new();
-        let mut games = HashSet::new();
+        let mut names = HashMap::new();
+        let mut games = HashMap::new();
+        let mut seats = HashSet::new();
         for episode in &episodes {
             ensure(
                 Arc::ptr_eq(&episode.account, &first.account)
@@ -606,8 +607,10 @@ impl PlayerPpoBatch {
                     && episode.epoch == first.epoch
                     && episode.positions == first.positions
                     && episode.deadline.to_bits() == deadline.to_bits()
-                    && names.insert(&episode.episode)
-                    && games.insert(&episode.game),
+                    && *names.entry(&episode.episode).or_insert(&episode.game) == &episode.game
+                    && *games.entry(&episode.game).or_insert((&episode.episode, episode.outcome))
+                        == (&episode.episode, episode.outcome)
+                    && seats.insert((&episode.episode, episode.viewer)),
                 "foreign, duplicate or expired PPO episode capability",
             )?;
         }

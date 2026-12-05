@@ -97,9 +97,18 @@ struct Window {
     counters: BTreeMap<String, u64>,
     histograms: BTreeMap<String, Histogram>,
     batches: BTreeMap<usize, u64>,
+    checkpoint_queues: BTreeMap<String, CheckpointQueue>,
+    shared_inference_depth: Option<usize>,
+    game_lifecycle: BTreeMap<String, BTreeMap<&'static str, u64>>,
     errors: Vec<String>,
     queue: [usize; 4],
     queue_failures: u64,
+}
+#[derive(Default)]
+struct CheckpointQueue {
+    wait: Histogram,
+    batch_row_counts: BTreeMap<usize, u64>,
+    depth_peak: Option<usize>,
 }
 #[derive(Default)]
 pub struct Metrics {
@@ -122,6 +131,9 @@ impl Metrics {
                 .map(|k| (k.to_string(), Histogram::default()))
                 .collect(),
             batches: BTreeMap::new(),
+            checkpoint_queues: BTreeMap::new(),
+            shared_inference_depth: None,
+            game_lifecycle: BTreeMap::new(),
             errors: vec![],
             queue: [0; 4],
             queue_failures: 0,
@@ -155,12 +167,44 @@ impl Metrics {
             }
         }
     }
-    pub fn batch(&self, rows: usize) {
+    pub fn inference_queue_depth(&self, checkpoint: &str, partitioned: bool, depth: usize) {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
         if let Some(w) = self.window.lock().unwrap().as_mut() {
-            *w.batches.entry(rows).or_default() += 1;
+            let peak = if partitioned {
+                &mut w.checkpoint_queues.entry(checkpoint.to_owned()).or_default().depth_peak
+            } else {
+                &mut w.shared_inference_depth
+            };
+            *peak = Some(peak.unwrap_or(0).max(depth));
+        }
+    }
+    pub fn game_lifecycle(&self, episode: &str, event: &'static str) {
+        let Some(at) = self.now() else { return };
+        if let Some(w) = self.window.lock().unwrap().as_mut()
+            && w.scope["phase"] == "collection"
+        {
+            w.game_lifecycle.entry(episode.to_owned()).or_default().entry(event).or_insert(at);
+        }
+    }
+    pub fn inference_batch<'a>(&self, size: usize, dequeue: f64,
+                               admissions: impl IntoIterator<Item = (&'a str, f64)>) {
+        if !self.active.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(w) = self.window.lock().unwrap().as_mut() {
+            *w.batches.entry(size).or_default() += 1;
+            let mut group_sizes = BTreeMap::new();
+            for (checkpoint, queued) in admissions {
+                let wait_ns = ((dequeue - queued) * 1e9).round() as u128;
+                let version = w.checkpoint_queues.entry(checkpoint.to_owned()).or_default();
+                version.wait.add(wait_ns);
+                *group_sizes.entry(checkpoint).or_insert(0) += 1;
+            }
+            for (checkpoint, rows) in group_sizes {
+                *w.checkpoint_queues.get_mut(checkpoint).unwrap().batch_row_counts.entry(rows).or_default() += 1;
+            }
         }
     }
     pub fn queue(&self, queued: usize, in_service: usize, outstanding: usize, depth: usize) {
@@ -211,9 +255,19 @@ impl Metrics {
                 )
             })
             .collect();
-        Ok(
-            json!({"scope":w.scope,"start_monotonic_ns":w.start,"end_monotonic_ns":end,"complete":complete&&w.errors.is_empty(),"errors":w.errors,"counters":w.counters,"histograms":histograms,"batch_rows":{"method":"native-issued-batches-v1","request_size_counts":null,"batch_size_counts":w.batches,"issued_requests":issued,"completed_responses":completed,"quiescent_start":true,"quiescent_end":complete,"failures":failures},"stage_seconds":{"assembly":null,"cpu_share":null,"h2d":null,"forward":null,"sampling":null,"return":null,"native_wait":null,"native_submit":null},"queue":{"model":"native-ingress","queued_bytes_peak":w.queue[0],"in_service_bytes_peak":w.queue[1],"outstanding_bytes_peak":w.queue[2],"depth_peak":w.queue[3],"failed_attempts":w.queue_failures}}),
-        )
+        let mut result = json!({"scope":w.scope,"start_monotonic_ns":w.start,"end_monotonic_ns":end,"complete":complete&&w.errors.is_empty(),"errors":w.errors,"counters":w.counters,"histograms":histograms,"batch_rows":{"method":"native-issued-batches-v1","request_size_counts":null,"batch_size_counts":w.batches,"issued_requests":issued,"completed_responses":completed,"quiescent_start":true,"quiescent_end":complete,"failures":failures},"stage_seconds":{"assembly":null,"cpu_share":null,"h2d":null,"forward":null,"sampling":null,"return":null,"native_wait":null,"native_submit":null},"queue":{"model":"native-ingress","queued_bytes_peak":w.queue[0],"in_service_bytes_peak":w.queue[1],"outstanding_bytes_peak":w.queue[2],"depth_peak":w.queue[3],"failed_attempts":w.queue_failures}});
+        if !w.checkpoint_queues.is_empty() {
+            let checkpoints: serde_json::Map<String, Value> = w.checkpoint_queues.into_iter()
+                .map(|(id, q)| (id, json!({"depth_peak":q.depth_peak,"batch_row_counts":q.batch_row_counts,
+                                          "wait":q.wait.value()})))
+                .collect();
+            result["native_checkpoint_queues"] = json!({"shared_depth_peak":w.shared_inference_depth,
+                                                         "checkpoints":checkpoints});
+        }
+        if !w.game_lifecycle.is_empty() {
+            result["native_game_lifecycle"] = json!(w.game_lifecycle);
+        }
+        Ok(result)
     }
 }
 /// A logical validated page, including all internal retries. Failures never sample success latency.
@@ -314,6 +368,46 @@ mod tests {
         assert_eq!(second["counters"]["event_page_successes"], 0);
         assert_eq!(second["histograms"]["event_page"]["count"], 0);
         assert!(m.end(60, true).is_err());
+    }
+
+    #[test]
+    fn queue_measurements_partition_depth_wait_and_rows_by_checkpoint() {
+        let m = Metrics::default();
+        m.inference_queue_depth("unused", true, 5);
+        m.begin(json!({"phase":"collection"}), 0).unwrap();
+        m.inference_queue_depth("current", true, 3);
+        m.inference_queue_depth("current", true, 2);
+        m.inference_queue_depth("history", true, 1);
+        m.inference_batch(3, 0.005, [("current", 0.001), ("current", 0.004), ("history", 0.002)]);
+        let data = m.end(10_000_000, true).unwrap();
+        let queues = &data["native_checkpoint_queues"];
+        assert!(queues["shared_depth_peak"].is_null());
+        let versions = queues["checkpoints"].as_object().unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions["current"]["depth_peak"], 3);
+        assert_eq!(versions["current"]["wait"]["count"], 2);
+        assert_eq!(versions["current"]["wait"]["min_ns"], 1_000_000);
+        assert_eq!(versions["current"]["wait"]["max_ns"], 4_000_000);
+        assert_eq!(versions["current"]["batch_row_counts"]["2"], 1);
+        assert_eq!(versions["history"]["depth_peak"], 1);
+        assert_eq!(versions["history"]["batch_row_counts"]["1"], 1);
+        assert_eq!(data["batch_rows"]["batch_size_counts"]["3"], 1);
+    }
+
+    #[test]
+    fn game_lifecycle_uses_first_observation_and_only_the_collection_window() {
+        let m = Metrics::default();
+        m.begin(json!({"phase":"idle"}), 0).unwrap();
+        m.game_lifecycle("unrelated", "admitted_ns");
+        assert!(m.end(10, true).unwrap()["native_game_lifecycle"].is_null());
+        m.begin(json!({"phase":"collection"}), 10).unwrap();
+        let _clock = test_clock(11);
+        m.game_lifecycle("episode", "admitted_ns");
+        set_test_clock(12);
+        m.game_lifecycle("episode", "admitted_ns");
+        m.game_lifecycle("episode", "joined_ns");
+        let row = m.end(13, true).unwrap();
+        assert_eq!(row["native_game_lifecycle"], json!({"episode":{"admitted_ns":11,"joined_ns":12}}));
     }
 }
 

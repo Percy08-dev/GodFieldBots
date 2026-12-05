@@ -8,13 +8,14 @@ from typing import Any
 
 from gf_common.domain import ContractError, Json, canonical, clone, closed, digest, integer
 from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT, StructuredLayout
+from gf_common.training_opponents import CURRICULUM_HPO_RECIPE, LEGACY_HPO_RECIPE
 from gf_models.hpo_config import hpo_model_config, model_config_v4, model_defaults_v4
 from gf_models.structured_config import ModelConfigV4, architecture_identity
 
 
 @dataclass(frozen=True)
 class HPOTrainingConfig:
-    version: str = "hpo-ppo-v1"
+    version: str = LEGACY_HPO_RECIPE
     algorithm: str = "ppo"
     optimizer: str = "adam"
     reward: str = "natural-terminal-v1"
@@ -46,12 +47,15 @@ def finite_number(value: Any, low: float, high: float, *, strict_low: bool = Fal
 def hpo_training_config(value: Json) -> HPOTrainingConfig:
     closed(value, set(asdict(HPOTrainingConfig())))
     defaults = HPOTrainingConfig()
-    for name in ("version", "algorithm", "optimizer", "reward"):
+    if type(value['version']) is not str or value['version'] not in (LEGACY_HPO_RECIPE, CURRICULUM_HPO_RECIPE):
+        raise ContractError('unsupported HPO training recipe version')
+    curriculum = value['version'] == CURRICULUM_HPO_RECIPE
+    for name in ("algorithm", "optimizer", "reward"):
         if type(value[name]) is not str or value[name] != getattr(defaults, name):
             raise ContractError("unsupported fixed HPO training contract")
     finite_number(value["gamma"], 1, 1)
-    integer(value["collection_games"], 8, 65536)
-    if value["collection_games"] % 8:
+    integer(value["collection_games"], 1 if curriculum else 8, 65536)
+    if not curriculum and value["collection_games"] % 8:
         raise ContractError("collection_games must be a positive multiple of eight")
     integer(value["epochs"], 1, 1000)
     integer(value["minibatch_size"], 1, 2**20)
@@ -258,9 +262,10 @@ def valid_attention_choices(widths: Any, heads: Any) -> tuple[tuple[int, int], .
     return tuple((width, head) for width in left for head in right if width % head == 0)
 
 
-def _validate_setting(path: str, value: Any, model_id: str) -> None:
+def _validate_setting(path: str, value: Any, model_id: str, *, recipe_version: str) -> None:
     """Validate field domains independently; coupled attention is checked jointly."""
-    root = {"model": asdict(model_defaults_v4(model_id)), "training": asdict(HPOTrainingConfig())}
+    root = {"model": asdict(model_defaults_v4(model_id)),
+            "training": asdict(HPOTrainingConfig(version=recipe_version))}
     _set_path(root, path, value)
     # A width/head value can be valid although incompatible with default peers.
     if path in ("model.card.output_size", "model.hand.attention_heads"):
@@ -284,6 +289,7 @@ def search_space(value: Json, *, model_id: str, model: ModelConfigV4 | None = No
     if control.model.model_id != model_id:
         raise ContractError("search/control model kind mismatch")
     control_root = {"model": asdict(control.model), "training": asdict(control.training)}
+    recipe_version = control.training.version
     # Refusal caps are bound validation facts, never search/condition fields.
     bound_paths = allowed | {"model.event.max_interval", "model.event.max_episode"}
     control_values = tuple((path, _freeze(_get_path(control_root, path))) for path in sorted(bound_paths))
@@ -310,7 +316,7 @@ def search_space(value: Json, *, model_id: str, model: ModelConfigV4 | None = No
         when = _conditions(raw.get("when", {}), available)
         for condition_path, condition_values in when:
             for condition_value in condition_values:
-                _validate_setting(condition_path, condition_value, model_id)
+                _validate_setting(condition_path, condition_value, model_id, recipe_version=recipe_version)
         choices: tuple[Any, ...] = ()
         low = high = step = fixed = None
         keys = {"path", "kind"} | ({"when"} if "when" in raw else set())
@@ -346,12 +352,13 @@ def search_space(value: Json, *, model_id: str, model: ModelConfigV4 | None = No
                 keys.add("step")
             samples = (low, high)
             # Collection ratios remain invariant throughout an integer grid.
-            if path == "training.collection_games" and (kind != "int" or low % 8 or step % 8):
+            if (path == "training.collection_games" and recipe_version == LEGACY_HPO_RECIPE
+                    and (kind != "int" or low % 8 or step % 8)):
                 raise ContractError("collection search grid must preserve multiples of eight")
         if set(raw) != keys:
             raise ContractError("fields do not match search domain")
         for sample in samples:
-            _validate_setting(path, sample, model_id)
+            _validate_setting(path, sample, model_id, recipe_version=recipe_version)
         parameters.append(SearchParameter(path, kind, choices, low, high, step, fixed, when))
         seen.add(path)
         available.add(path)
@@ -366,14 +373,14 @@ def search_space(value: Json, *, model_id: str, model: ModelConfigV4 | None = No
         when = _conditions(raw.get("when", {}), available)
         for condition_path, condition_values in when:
             for condition_value in condition_values:
-                _validate_setting(condition_path, condition_value, model_id)
+                _validate_setting(condition_path, condition_value, model_id, recipe_version=recipe_version)
         choices = _unique(raw["choices"])
         for choice in choices:
             if type(choice) is not tuple or len(choice) != len(paths):
                 raise ContractError("coupled choices must match declared paths")
             fields = dict(zip(paths, choice, strict=True))
             for path, item in fields.items():
-                _validate_setting(path, item, model_id)
+                _validate_setting(path, item, model_id, recipe_version=recipe_version)
         couples.append(CoupledParameter(name, tuple(paths), choices, when))
         names.add(name)
         seen.update(paths)

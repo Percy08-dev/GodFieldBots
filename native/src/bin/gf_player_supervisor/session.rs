@@ -550,6 +550,11 @@ impl Supervisor {
             let mut terminal_barrier_used = false;
             let mut stopped = false;
             let mut pending_stop: Option<u64> = None;
+            let mut parked_evaluation: Option<Value> = None;
+            let mut reaped_evaluation: Option<(Value, Value, String)> = None;
+            let mut nested_evaluation = None;
+            let mut live_evaluation_failed = false;
+            let mut last_evaluated = None;
             let control_result = (|| -> Result<()> {
                 while !protocol_failed && prepared_result.is_none() {
                     let authority = phase.clock(&self.bound, self.session_cutoff);
@@ -644,7 +649,122 @@ impl Supervisor {
                     let seq = host_seq;
                     host_seq += 1;
                     let result = (|| -> Result<()> {
+                        if parked_evaluation.is_some() && kind != "run_parked_evaluation" {
+                            return Err(invalid("parked host may only dispatch the already bound evaluator"));
+                        }
+                        if reaped_evaluation.is_some() && kind != "resume_parked_evaluation" {
+                            return Err(invalid("parked host must verify the actual retired panel before resuming"));
+                        }
+                        if live_evaluation_failed && kind != "training_failed" {
+                            return Err(invalid("positively settled evaluator failure permits only training failure"));
+                        }
                         match kind {
+                            "park_evaluation" => {
+                                packet::fields(frame, &["boundary"])?;
+                                if !packet.fds.is_empty() || phase != ControlPhase::Training || stopped
+                                    || self.campaign.is_none() || self.bound.value["operation_type"] != "hpo-train"
+                                    || now >= self.bound.times[1]
+                                {
+                                    return Err(invalid("live evaluation outside the original training execution"));
+                                }
+                                let local = admission.as_ref().ok_or_else(|| invalid("park without original admission"))?;
+                                namespace.as_ref().ok_or_else(|| invalid("park without original global owner"))?
+                                    .live_admission(local)?;
+                                self.check_locks(true)?;
+                                let (config, sha) = read_owned(Path::new(text(&self.bound.value["config_path"])?),
+                                    Some(Path::new(text(&self.bound.value["parent_directory"])?)))?;
+                                if sha != self.bound.value["config_sha256"]
+                                    || config["hpo_spec"]["training_opponents"]["version"] != "2"
+                                {
+                                    return Err(invalid("original HPO6 training opponents v2 required"));
+                                }
+                                let boundary = &frame["boundary"];
+                                crate::live_evaluation::validate_boundary(boundary, local, &self.bound.sha)?;
+                                let generation = uint(&boundary["generation"])?;
+                                let parent = Path::new(text(&self.bound.value["parent_directory"])?);
+                                let (latest, _) = read_owned(&parent.join("latest.json"), Some(parent))?;
+                                let (committed, committed_sha) = read_owned(
+                                    &parent.join(format!("generations/{generation:06}.json")), Some(parent))?;
+                                if latest["generation"] != generation || latest["sha256"] != committed_sha
+                                    || boundary["generation_sha256"] != committed_sha
+                                    || boundary["run_id"] != committed["run_id"]
+                                    || boundary["inference_sha256"] != committed["inference_sha256"]
+                                {
+                                    return Err(invalid("evaluation requires the actual latest committed generation"));
+                                }
+                                if last_evaluated.is_some_and(|previous| generation <= previous) {
+                                    return Err(invalid("live panel evaluation generation repeated or reversed"));
+                                }
+                                let check = self.root.join(format!("live-park-{}.json", text(&boundary["evaluation_id"])?));
+                                let checksum = write(&check, boundary, true)?;
+                                parked_evaluation = Some(boundary.clone());
+                                channel.send("parked_evaluation", seq, json!({"boundary_sha256":checksum}))?;
+                            }
+                            "run_parked_evaluation" => {
+                                packet::fields(frame, &["boundary_sha256"])?;
+                                let boundary = parked_evaluation.take().ok_or_else(|| invalid("actual parked boundary required"))?;
+                                let checksum = digest(&boundary);
+                                if frame["boundary_sha256"] != checksum || stopped || now >= self.bound.times[1] {
+                                    return Err(invalid("evaluator launch differs from the parked boundary"));
+                                }
+                                let local = admission.as_ref().ok_or_else(|| invalid("live original admission required"))?;
+                                let owner = namespace.as_ref().ok_or_else(|| invalid("live original global owner required"))?;
+                                let global = owner.live_admission(local)?;
+                                // Uncertain auxiliary ownership must leave the original global ticket quarantined.
+                                durable = false;
+                                let retired = match crate::live_evaluation::supervise(
+                                    text(&self.launch.value["python_executable"])?, packet.fds,
+                                    &boundary, global, self.bound.times, &mut nested_evaluation) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        let _ = channel.send("parked_evaluation_failed", seq, json!({}));
+                                        return Err(error);
+                                    }
+                                };
+                                owner.live_admission(local)?;
+                                self.check_locks(true)?;
+                                let path = self.root.join(format!("live-evaluation-{}.json", text(&boundary["evaluation_id"])?));
+                                let retirement_sha = write(&path, &retired, true)?;
+                                durable = true;
+                                if !retired["result"]["error"].is_null() {
+                                    live_evaluation_failed = true;
+                                    channel.send("parked_evaluation_failed", seq,
+                                        json!({"boundary_sha256":checksum,"retirement_sha256":retirement_sha}))?;
+                                    return Ok(());
+                                }
+                                reaped_evaluation = Some((boundary, retired, retirement_sha.clone()));
+                                channel.send("parked_evaluation_retired", seq,
+                                    json!({"boundary_sha256":checksum,"retirement_sha256":retirement_sha}))?;
+                            }
+                            "resume_parked_evaluation" => {
+                                packet::fields(frame, &["boundary_sha256", "retirement_sha256", "panel_path", "panel_sha256"])?;
+                                if !packet.fds.is_empty() || stopped || now >= self.bound.times[1] {
+                                    return Err(invalid("live evaluation resumed outside original execution"));
+                                }
+                                let (boundary, retired, retirement_sha) = reaped_evaluation.take()
+                                    .ok_or_else(|| invalid("live resume requires positive subordinate retirement"))?;
+                                let campaign = self.campaign.as_ref().ok_or_else(|| invalid("live panel campaign missing"))?;
+                                let path = Path::new(text(&frame["panel_path"])?);
+                                let (panel, panel_sha) = read_owned(path, Some(&campaign.directory))?;
+                                if frame["boundary_sha256"] != retired["boundary_sha256"]
+                                    || frame["retirement_sha256"] != retirement_sha || frame["panel_sha256"] != panel_sha
+                                    || panel["schema_version"] != 2 || panel["kind"] != "hpo-live-validation-v2"
+                                    || panel["status"] != "complete" || panel["retirement_sha256"] != retirement_sha
+                                    || panel["manifest_sha256"] != retired["result"]["manifest_sha256"]
+                                    || panel["linkage"]["evaluation_id"] != boundary["evaluation_id"]
+                                    || panel["linkage"]["left_parent"]["generation_sha256"] != boundary["generation_sha256"]
+                                {
+                                    return Err(invalid("live resume differs from the original audited and retired panel"));
+                                }
+                                self.check_locks(true)?;
+                                last_evaluated = Some(uint(&boundary["generation"])?);
+                                let record = self.root.join(format!("live-resume-{}.json", text(&boundary["evaluation_id"])?));
+                                write(&record, &json!({"schema_version":2,"kind":"rust-player-live-evaluation-resume-v2",
+                                    "boundary_sha256":frame["boundary_sha256"],"retirement_sha256":retirement_sha,
+                                    "panel_sha256":panel_sha}), true)?;
+                                channel.send("resumed_parked_evaluation", seq,
+                                    json!({"boundary_sha256":frame["boundary_sha256"],"panel_sha256":panel_sha}))?;
+                            }
                             "bind_operation" => {
                                 packet::fields(
                                     frame,
@@ -1084,6 +1204,16 @@ impl Supervisor {
             if control_result.is_err() {
                 protocol_failed = true;
             }
+            if let Some(nested) = nested_evaluation.as_mut() {
+                // Leave the only evaluator-group reaper alive through its own
+                // earlier wall. Never detach it while permitting trainer work.
+                while Instant::now() < self.bound.clock.term {
+                    if nested.try_wait()?.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
             // Never lose the original Child on a protocol/durable failure. One actual retirement owner.
             let actual = host.retire(phase.clock(&self.bound, self.session_cutoff))?;
             // EAGAIN before WNOWAIT observation is not terminal-channel proof:
@@ -1436,6 +1566,8 @@ impl CampaignBinding {
         {
             return Err(invalid("original campaign CONFIG DATA hash differs"));
         }
+        crate::hpo_training_opponents::validate_contract(&loaded["campaign_effective"])
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let (seeds, seeds_sha) =
             read_campaign_control(&self.root.join("seed-settings.json"), Some(&self.root))?;
         record(&seeds, "rust-player-seed-settings-v1", 1, &["sources"])?;

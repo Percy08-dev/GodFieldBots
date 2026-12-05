@@ -140,6 +140,23 @@ def _sample_prepared_cpu(
     return int(selected.item()), generator.get_state().numpy().tobytes()
 
 
+def _score_eager_group(network: Any, inputs: dict[str, Any],
+                       steps: list[PendingStep] | None) -> tuple[Any, Any, Any]:
+    from gf_models.rust_player_batch import score_batch_heads, score_numeric_batch
+
+    if steps is None:
+        return score_numeric_batch(network, inputs)
+    parallel = uses_parallel_window(network.config)
+    if parallel and len(steps) != len(inputs["last_event"]):
+        # Ordinary Eager serving has no consumer for dummy rows.
+        inputs = {name: value[:len(steps)] for name, value in inputs.items()}
+    encoded, cards = network._encode_frame_operands(None, inputs.__getitem__,
+        fixed_event_indices=inputs["last_event"])
+    actor = network._prepare_batched_actor(inputs, cards, project_single_chunk=True) if parallel else None
+    return score_batch_heads(network, inputs, grouped_step(network, encoded, steps), cards,
+                             actor_operands=actor)
+
+
 class RustPlayerInference:
     """One immutable shared_registry instance and explicit checkpoint references.
 
@@ -147,6 +164,8 @@ class RustPlayerInference:
     retain/release. Eviction checks both custody domains under the shared lock.
     No participant cache, async bridge, or second batch formation lives here.
     """
+
+    reuse_slots = False
 
     def __init__(
         self,
@@ -177,7 +196,12 @@ class RustPlayerInference:
         self._collection: dict[str, tuple[BatchGeometry, dict[BatchShape, BatchEstimate | None]]] = {}
         self._sequence_groups: dict[str, tuple[BatchGeometry, dict[BatchShape, tuple[BatchEstimate, int]]]] = {}
         self._collection_graph: CollectionCudaGraph | None = None
+        self._vacant: dict[str, Any] = {}
+        # Graphs follow the physical module whose parameter addresses they captured.
+        self._slot_graphs: dict[Any, tuple[CollectionCudaGraph, int]] = {}
+        self._slot_captures = self._slot_rebindings = 0
         self._batch_counts: dict[int, int] | None = None
+        self._checkpoint_scoring: dict[str, Any] = {}
         self._scalar_rows = 0
         self._graph_replays = 0
         self._measurement_batch_width: int | None = None
@@ -226,6 +250,24 @@ class RustPlayerInference:
         with serialized_torch():
             self._publish_payload(model, binding, bank_publication(model, binding, banks, checkpoint), checkpoint)
 
+    def reattach_parked_checkpoint(self, checkpoint: str) -> bool:
+        """Republish the same previously committed and unmodified physical weights."""
+        with serialized_torch():
+            if not self.reuse_slots or checkpoint not in self._vacant:
+                return False
+            account = self.device_account if self.device != "cpu" else None
+            if account is not None:
+                account._idle()
+                if checkpoint not in account.vacant_slots:
+                    raise ContractError("parked checkpoint has no retained device storage")
+            self.registry.networks[checkpoint] = self._vacant[checkpoint]
+            if account is not None:
+                account.vacant_slots.remove(checkpoint)
+            del self._vacant[checkpoint]
+            self.references[checkpoint] = 0
+            self.registry.publications += 1
+            return True
+
     def _publish_payload(self, model: Any, binding: Any, payload: Any, checkpoint: str) -> None:
         from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as layout
         from gf_models.rust_player_device import CudaCheckpointProfile
@@ -234,22 +276,36 @@ class RustPlayerInference:
             account = self.device_account if self.device != 'cpu' else None
             profile = (account.cached_profile(checkpoint) or CudaCheckpointProfile(model, binding, layout=layout)
                 if account is not None else None)
-            hold = account.begin_construction(checkpoint, profile, owner=self) if account is not None else None
+            previous = (checkpoint if checkpoint in self._vacant else next(iter(self._vacant), None)) if self.reuse_slots else None
+            network = self._vacant.get(previous) if previous is not None else None
+            hold = account.begin_construction(checkpoint, profile, owner=self,
+                **({"reuse": previous} if previous is not None else {})) if account is not None else None
             was_present = checkpoint in self.registry.networks
             try:
                 with _preserve_global_rng():
-                    self.registry.load_policy_weights(payload)
+                    self.registry.load_policy_weights(payload, **({"reuse": network} if network is not None else {}))
                 if self.device != 'cpu':
                     import torch
                     torch.cuda.synchronize(self.device)
                 if account is not None:
-                    account.refresh_cache(checkpoint, profile, self.registry.networks[checkpoint])
+                    if previous is not None:
+                        account.finish_rebind(previous, checkpoint, hold)
+                    else:
+                        account.refresh_cache(checkpoint, profile, self.registry.networks[checkpoint])
+                if previous is not None:
+                    del self._vacant[previous]
+                    self._slot_rebindings += 1
+                    if network in self._slot_graphs:
+                        self._slot_graphs[network][0].checkpoint = checkpoint
                 if hold is not None:
                     hold.complete()
                 self.references[checkpoint] = 0
             except BaseException as error:
+                if previous is not None and account is None:
+                    # A partially copied CPU slot also has no usable version.
+                    self._vacant.pop(previous, None)
                 if hold is not None:
-                    self._failed_publication = checkpoint, was_present
+                    self._failed_publication = checkpoint, was_present, previous
                     hold.fail(error, references=payload)
                 raise
 
@@ -279,21 +335,27 @@ class RustPlayerInference:
             if self.device != 'cpu':
                 import torch
                 torch.cuda.synchronize(self.device)
-            provisional = getattr(self, '_failed_publication', None)
-            if provisional is not None:
-                checkpoint, was_present = provisional
-                if not was_present and checkpoint in self.registry.networks:
-                    if self.references.get(checkpoint, 0) or (dispatcher is not None
-                            and dispatcher.checkpoint_references().get(checkpoint, 0)):
-                        raise ContractError('failed provisional network still has actual consumers')
-                    self.registry.load_policy_weights(TensorDict({'publication': NonTensorData(
-                        {'command': 'EVICT', 'checkpoint': checkpoint})}, batch_size=[]))
-                    if checkpoint in self.registry.networks:
-                        raise ContractError('failed provisional network removal remains uncertain')
-                    account.discard_failed_cache(checkpoint)
-            hold.retire_failed(gpu_settled=True, finalize=(
-                self._release_collection_storage if retire_collection else None
-            ))
+            def release_failed_storage() -> None:
+                provisional = getattr(self, '_failed_publication', None)
+                if provisional is not None:
+                    checkpoint, was_present, previous = provisional
+                    if not was_present and checkpoint in self.registry.networks:
+                        if self.references.get(checkpoint, 0) or (dispatcher is not None
+                                and dispatcher.checkpoint_references().get(checkpoint, 0)):
+                            raise ContractError('failed provisional network still has actual consumers')
+                        self._free_slot_graph(self.registry.networks[checkpoint])
+                        self.registry.load_policy_weights(TensorDict({'publication': NonTensorData(
+                            {'command': 'EVICT', 'checkpoint': checkpoint})}, batch_size=[]))
+                    if not was_present:
+                        account.discard_failed_cache(checkpoint)
+                    if previous is not None and previous in self._vacant:
+                        self._free_slot_graph(self._vacant[previous])
+                        account.discard_failed_cache(previous)
+                        del self._vacant[previous]
+                if retire_collection:
+                    self._release_collection_storage()
+
+            hold.retire_failed(gpu_settled=True, finalize=release_failed_storage)
             self._failed_publication = None
 
     def retain(self, checkpoint: str) -> None:
@@ -308,7 +370,7 @@ class RustPlayerInference:
                 raise ContractError("unbalanced native checkpoint release")
             self.references[checkpoint] -= 1
 
-    def evict(self, checkpoint: str, *, dispatcher: Any) -> None:
+    def evict(self, checkpoint: str, *, dispatcher: Any, keep_slot: bool = False) -> None:
         from tensordict import NonTensorData, TensorDict
 
         with serialized_torch():
@@ -318,18 +380,61 @@ class RustPlayerInference:
                 raise ContractError("native checkpoint still referenced")
             if self.collection_graph_active:
                 raise ContractError("collection CUDA Graph must retire before checkpoint eviction")
+            if keep_slot and not self.reuse_slots:
+                raise ContractError("fixed-slot retention requires an enabled serving registry")
+            account = self.device_account if self.device != 'cpu' else None
+            if account is not None:
+                if account._poisoned:
+                    if keep_slot or account._active is not None:
+                        raise ContractError("failed operation must settle before terminal slot retirement")
+                else:
+                    account._idle()
+                import torch
+                torch.cuda.synchronize(self.device)
+            network = self.registry.networks[checkpoint]
+            if not keep_slot:
+                self._free_slot_graph(network)
             self.registry.load_policy_weights(
                 TensorDict(
                     {"publication": NonTensorData({"command": "EVICT", "checkpoint": checkpoint})},
                     batch_size=[],
                 )
             )
-            account = self.device_account if self.device != 'cpu' else None
-            if account is not None:
-                import torch
-                torch.cuda.synchronize(self.device)
-                account.evict_cache(checkpoint, gpu_settled=True)
+            if keep_slot:
+                self._vacant[checkpoint] = network
+                if account is not None:
+                    account.vacant_slots.add(checkpoint)
+            else:
+                del network
+                if account is not None:
+                    if account._poisoned:
+                        account.discard_failed_cache(checkpoint)
+                    else:
+                        account.evict_cache(checkpoint, gpu_settled=True)
             del self.references[checkpoint]
+
+    def _free_slot_graph(self, network: Any) -> None:
+        if self.reuse_slots and network in self._slot_graphs:
+            import torch
+
+            graph, amount = self._slot_graphs[network]
+            graph.retire(torch)
+            self.device_account.slot_graph_bytes -= amount
+            del self._slot_graphs[network]
+
+    def release_vacant_slots(self) -> None:
+        """Release settled spare storage at run end or before capacity admission."""
+        with serialized_torch():
+            for checkpoint in tuple(self._vacant):
+                self._free_slot_graph(self._vacant[checkpoint])
+                if self.device_account is not None and self.device != "cpu":
+                    if self.device_account._poisoned:
+                        if self.device_account._active is not None:
+                            raise ContractError("failed device operation must retire before vacant slots")
+                        self.device_account.discard_failed_cache(checkpoint)
+                    else:
+                        self.device_account.evict_cache(checkpoint, gpu_settled=True)
+                del self._vacant[checkpoint]
 
     def cache_state(self) -> dict[str, Any]:
         with serialized_torch():
@@ -375,6 +480,14 @@ class RustPlayerInference:
                 raise ContractError("previous collection CUDA Graph remains live")
             account = self.device_account
             available = account.serving_tensor_allowance()
+            if self.reuse_slots and self._vacant:
+                from gf_models.rust_player_device import sequence_scalar_geometry
+
+                minimum = max(sequence_scalar_geometry(account.cached_profile(checkpoint))[0]
+                              for checkpoint in checkpoints)
+                if minimum > available:
+                    self.release_vacant_slots()
+                    available = account.serving_tensor_allowance()
             plans = {}
             for checkpoint in checkpoints:
                 profile = account.cached_profile(checkpoint)
@@ -398,14 +511,25 @@ class RustPlayerInference:
                                      estimate.largest_tensor_bytes <= tensor_limit else None)
                 plans[checkpoint] = geometry, shapes
             self._collection = plans
-            if graph_recipe and learner_checkpoint is not None and learner_checkpoint in plans:
+            if graph_recipe and self.reuse_slots:
+                for checkpoint, (_, shapes) in plans.items():
+                    network = self.registry.networks[checkpoint]
+                    if network in self._slot_graphs:
+                        from gf_models._rust_player_graph import COLLECTION_GRAPH_SHAPE
+
+                        graph, _ = self._slot_graphs[network]
+                        if shapes.get(COLLECTION_GRAPH_SHAPE) is not None:
+                            shapes[COLLECTION_GRAPH_SHAPE] = graph.estimate
+                    else:
+                        self._prepare_collection_graph(checkpoint, account.serving_tensor_allowance())
+            elif graph_recipe and learner_checkpoint is not None and learner_checkpoint in plans:
                 self._prepare_collection_graph(learner_checkpoint, available)
 
     def _bind_sequence_collection(self, checkpoints: tuple[str, ...], *, game_concurrency: int,
                                   max_batch_size: int, scheduled_sequence_seats: int) -> None:
         from gf_common.structured_layout import CORRECTED_CARD_INSTANCE_LAYOUT as layout
         from gf_models.rust_player_batch import estimate_batch
-        from gf_models.rust_player_device import CudaCheckpointProfile
+        from gf_models.rust_player_device import CudaCheckpointProfile, sequence_scalar_geometry
 
         with serialized_torch():
             assert self._sequence is not None
@@ -430,6 +554,11 @@ class RustPlayerInference:
             pending = pending_seats * per_pending
             available = (account.serving_tensor_allowance() - retained - pending
                          if account is not None else 2**63 - 1)
+            if account is not None and self.reuse_slots and self._vacant:
+                minimum = max(sequence_scalar_geometry(profile)[0] for profile in profiles.values())
+                if minimum > available:
+                    self.release_vacant_slots()
+                    available = account.serving_tensor_allowance() - retained - pending
             if available < 0:
                 raise ContractError("CUDA collection sequence cache exceeds allowance")
             finite_recipe = self.inference_recipe == BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE
@@ -443,8 +572,6 @@ class RustPlayerInference:
                 logical = min(model.resources.max_owned_bytes, binding.managed_budget_bytes)
                 allowance = min(available, logical - profile.fixed_bytes - profile.network_bytes - cache_bytes(model))
                 tensor_limit = model.resources.max_tensor_bytes
-                from gf_models.rust_player_device import sequence_scalar_geometry
-
                 baseline_peak, largest_scalar, limit_position = sequence_scalar_geometry(profile)
                 if baseline_peak > allowance or largest_scalar > tensor_limit:
                     raise ContractError("sequence collection cannot admit its configured scalar serving envelope")
@@ -595,7 +722,12 @@ class RustPlayerInference:
         hold.references = graph
         try:
             measured = graph.capture(torch, network)
-            if measured <= ceiling:
+            if measured <= ceiling and self.reuse_slots:
+                self._slot_graphs[network] = graph, measured
+                self._slot_captures += 1
+                account.slot_graph_bytes += measured
+                self._collection_graph = None
+            elif measured <= ceiling:
                 account.retain_collection_graph(hold, measured)
             else:
                 self._drop_collection_graph(graph, torch)
@@ -683,6 +815,7 @@ class RustPlayerInference:
             self._scalar_rows = 0
             self._graph_replays = 0
             self._batch_counts = {}
+            self._checkpoint_scoring = {}
 
     def end_collection_metrics(self) -> dict[str, Any] | None:
         with serialized_torch():
@@ -706,7 +839,21 @@ class RustPlayerInference:
                     "cuda_peak_allocated_bytes": allocated, "cuda_peak_reserved_bytes": reserved}
             if recipe in (RUST_BATCHED_TORCH_GRAPH_RECIPE, BATCHED_TORCH_PARALLEL_WINDOW_INFERENCE):
                 totals["graph_replays"] = self._graph_replays
+            if self._checkpoint_scoring:
+                totals["checkpoints"] = self._checkpoint_scoring
             return totals
+
+    def _record_checkpoint_scoring(self, checkpoint: str, shape: str, rows: int,
+                                   started: float, *, graph: bool = False) -> None:
+        version = self._checkpoint_scoring.setdefault(checkpoint, {"shapes": {}})
+        group = version["shapes"].setdefault(shape,
+            {"groups": 0, "rows": 0, "graph_replays": 0, "seconds": 0., "useful_size_counts": {}})
+        key = str(rows)
+        group["groups"] += 1
+        group["rows"] += rows
+        group["graph_replays"] += graph
+        group["seconds"] += time.perf_counter() - started
+        group["useful_size_counts"][key] = group["useful_size_counts"].get(key, 0) + 1
 
     def process_cuda_peaks(self) -> tuple[int, int]:
         """Preserve the cumulative series across opt-in collection peak resets."""
@@ -839,6 +986,7 @@ class RustPlayerInference:
             score_numeric_row,
         )
 
+        measured = time.perf_counter() if getattr(self, "_batch_counts", None) is not None else None
         network = self.registry.networks[checkpoint]
 
         def score() -> tuple[Any, Any]:
@@ -906,8 +1054,9 @@ class RustPlayerInference:
                     "runtime": self.runtime,
                 }
                 self.calls["rows"] += 1
-                if getattr(self, "_batch_counts", None) is not None:
+                if measured is not None:
                     self._scalar_rows += 1
+                    self._record_checkpoint_scoring(checkpoint, "scalar", 1, measured)
             finally:
                 self.timings["return"] += time.perf_counter() - at
             # Forward synchronization and blocking CPU result transfers
@@ -928,35 +1077,18 @@ class RustPlayerInference:
                         temporal_bytes: int = 0, staged: StagedInputs | None = None) -> list[dict[str, Any]]:
         import torch
 
-        from gf_models.rust_player_batch import (
-            pack_native_rows,
-            score_batch_heads,
-            score_numeric_batch,
-        )
+        from gf_models.rust_player_batch import pack_native_rows
 
+        measured = time.perf_counter() if self._batch_counts is not None else None
         network = self.registry.networks[checkpoint]
-
-        def score(inputs: dict[str, Any]) -> tuple[Any, Any, Any]:
-            if steps is None:
-                return score_numeric_batch(network, inputs)
-            parallel = uses_parallel_window(network.config)
-            if parallel and len(steps) != len(inputs["last_event"]):
-                # Ordinary eager serving has no consumer for dummy rows.
-                inputs = {name: value[:len(steps)] for name, value in inputs.items()}
-            encoded, cards = network._encode_frame_operands(None, inputs.__getitem__,
-                fixed_event_indices=inputs["last_event"])
-            if parallel:
-                actor_operands = network._prepare_batched_actor(inputs, cards, project_single_chunk=True)
-                return score_batch_heads(network, inputs, grouped_step(network, encoded, steps), cards,
-                                         actor_operands=actor_operands)
-            return score_batch_heads(network, inputs, grouped_step(network, encoded, steps), cards)
 
         packed = None
         if staged is None:
             at = time.perf_counter()
             packed = pack_native_rows(rows, estimate.inputs, pooling=uses_padded_event_lengths(network.config))
             self.timings["cpu_share"] += time.perf_counter() - at
-        graph = self._collection_graph
+        resident = self._slot_graphs.get(network) if self.reuse_slots else None
+        graph = resident[0] if resident is not None else self._collection_graph
         if graph is not None and (graph.checkpoint != checkpoint or graph.estimate is not estimate):
             graph = None
         account = self.device_account if self.device != "cpu" else None
@@ -986,10 +1118,10 @@ class RustPlayerInference:
                 if graph is not None:
                     logs, probabilities, values = graph.replay()
                 elif self.performance_callback is None:
-                    logs, probabilities, values = score(inputs)
+                    logs, probabilities, values = _score_eager_group(network, inputs, steps)
                 else:
                     with torch.profiler.record_function("gf-native-batch-forward"):
-                        logs, probabilities, values = score(inputs)
+                        logs, probabilities, values = _score_eager_group(network, inputs, steps)
                 # One blocking D2H also fences this serialized forward.
                 size = logs.shape[1]
                 combined = torch.cat((logs, probabilities, values[:, None]), dim=1)
@@ -1037,6 +1169,14 @@ class RustPlayerInference:
             self._batch_counts[len(rows)] = self._batch_counts.get(len(rows), 0) + 1
             if graph is not None:
                 self._graph_replays += 1
+            assert measured is not None
+            packed_fields = estimate.inputs.fields
+            shapes = {field.name: field.shape for field in packed_fields
+                      if field.name in ("kinds", "interval_numerics")}
+            width, candidates = shapes["kinds"]
+            events = shapes["interval_numerics"][1]
+            self._record_checkpoint_scoring(checkpoint, f"{width}x{candidates}x{events}", len(rows), measured,
+                                            graph=graph is not None)
         return answers
 
     def serve_next(self, dispatcher: Any, *, deadline: float) -> int:

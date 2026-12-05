@@ -342,11 +342,19 @@ class RustCompletedOriginals(RustPlayerOriginals):
         raise TypeError('actual completed-originals DATA custody cannot be copied or serialized')
 
 
+def learner_outputs(outputs: Any, seats: Json) -> tuple[Any, ...]:
+    from gf_common.schedule import scheduled_seats
+
+    # The original inspection walks manifest schedule order, then viewer order.
+    return tuple(item for item in outputs if item.viewer in scheduled_seats(
+        seats[item.episode_id], explicit=type(seats[item.episode_id]) is list))
+
+
 def learner_records(outputs: Any, seats: Json, closures: Json, missing: Any, *, games: int) -> tuple[Any, ...]:
     """Pure own-seat selection after full Raw/Replay; never outcome filtering."""
     if missing or closures != {'natural': games}:
         raise ContractError('actual complete natural curriculum required')
-    return tuple(item.records for item in outputs if item.viewer == seats[item.episode_id])
+    return tuple(item.records for item in learner_outputs(outputs, seats))
 
 
 class _OrdinarySourceContext(_RolloutContext):
@@ -664,14 +672,14 @@ class RustPlayerSource:
             from gf_common.hpo import selected_locations
             training = registry.local.learner.training
             locations = selected_locations(self._selection)
-            proof.update(schema_version=7, kind='rust-player-hpo-source-proof-v1',
+            proof.update(schema_version=9 if manifest['schedule_schema_version'] == 5 else 7, kind='rust-player-hpo-source-proof-v1',
                 origin='producer-owned-v1', encoder=source_encoder(manifest['config']), selection=self._selection,
                 selection_sha256=digest(self._selection), replay_reconciled=True,
                 expected_optimizer_step_delta=self._optimizer_step_delta,
                 context_costs={'context_decisions': training.epochs * sum(position + 1 for _, position in locations),
                     'suffix_decisions': training.epochs * sum(min(position + 1, training.tbptt_length) for _, position in locations)})
         if mode is not None:
-            proof.update(schema_version=8 if registry.hpo else 5, ppo_source=mode,
+            proof.update(schema_version=proof['schema_version'] + 1, ppo_source=mode,
                 pack_verification=storage, training_episodes=manifest['training_episodes'])
         validate_record_shape(proof, 'proof', hpo=registry.hpo)
         self._charges.append(registry.budget.reserve(32 * json_bound(proof) + 65536))
@@ -858,7 +866,7 @@ class RustEmptyCollection:
 
     @classmethod
     def _inspect(cls, collection: Any) -> Any:
-        from gf_common.card_instance_collection import PPO_BATCH, hpo_batch_role
+        from gf_common.card_instance_collection import PPO_BATCH, hpo_recipe_role
         from gf_training.card_instance_collection_source import inspect_rust_game_manifest
         from gf_training.card_instance_source import _check_collection_parent
         from gf_training.rust_player_collection import RustCollectedBatch
@@ -897,7 +905,7 @@ class RustEmptyCollection:
                         or digest(manifest['logical_retirement']) != collection.retirement_sha256):
                     raise ContractError('actual collection identity/runtime/capture differs')
                 _check_collection_parent(manifest, registry.state, plan)
-                role = hpo_batch_role(registry.config.hpo_spec['training_recipe']['collection_games']) if registry.hpo else PPO_BATCH
+                role = hpo_recipe_role(registry.config.hpo_spec['training_recipe']) if registry.hpo else PPO_BATCH
                 episodes, specs = inspect_rust_game_manifest(owner, manifest, registry.config.actions,
                     registry.config.run.split, role=role)
                 outputs, accepted, closure, missing = _inspect_collection_content(owner,
@@ -935,7 +943,7 @@ class RustEmptyCollection:
         _check_collection_parent(manifest, registry.state, plan)
         self._manifest = manifest
         self._accepted_decisions = sum(episode['decisions'] for episode in manifest['episodes'])
-        self._closure_counts, self._missing_replays = {'natural': len(collection._training)}, []
+        self._closure_counts, self._missing_replays = {'natural': len(manifest['episodes'])}, []
         if registry.hpo:
             self._selection = selection_for_counts(tuple(len(episode.rows) for episode in collection._training),
                 learning_seed=registry.state['seed'], batch=registry.state['updates'],

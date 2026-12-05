@@ -45,7 +45,8 @@ struct Context {
     policies: [Value; 2],
     numeric_costs: Value,
     clock: Value,
-    learner_viewer: u8,
+    learner_viewer: Option<u8>,
+    learner_viewers: Option<Vec<u8>>,
     deadline: f64,
     rules: Value,
     classification: Value,
@@ -70,6 +71,7 @@ struct ActorEpisode {
     numeric_costs: Value,
     clock: Value,
     learner_viewer: Option<u8>,
+    learner_viewers: Option<Vec<u8>>,
     deadline: f64,
     template_ids: [usize; 2],
 }
@@ -92,14 +94,23 @@ struct ActorBinding {
 enum Registration {
     Open,
     Ready,
+    ReadyForMoreWaves,
     Claimed,
     Closed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    Training,
+    Evaluation,
+    CurriculumWave,
 }
 
 struct ActorRegistration {
     phase: Registration,
     games: HashMap<GameKey, ActorBinding>,
     cohort_deadline: Option<f64>,
+    explicit_training_cohort: bool,
 }
 
 #[derive(Default)]
@@ -135,6 +146,7 @@ impl ActorJournals {
                 phase: Registration::Open,
                 games: HashMap::new(),
                 cohort_deadline: None,
+                explicit_training_cohort: false,
             }),
             owners: Arc::new(ActorOwners::default()),
             budget,
@@ -143,7 +155,8 @@ impl ActorJournals {
 
     fn bind(&self, key: GameKey, runtime_evidence: Value, deadline: f64, active: Active) -> Result<()> {
         let mut registry = self.registration.lock().unwrap();
-        ensure(matches!(registry.phase, Registration::Open), "actor Journal registration is closed")?;
+        ensure(matches!(registry.phase, Registration::Open) && registry.cohort_deadline.is_none(),
+            "actor Journal registration is closed")?;
         let std::collections::hash_map::Entry::Vacant(entry) = registry.games.entry(key) else {
             return Err(error("actor Journal context already bound"));
         };
@@ -151,7 +164,10 @@ impl ActorJournals {
         Ok(())
     }
 
-    fn install_cohort(&self, games: HashMap<GameKey, ActorBinding>, earliest_deadline: f64) -> Result<()> {
+    fn install_cohort(
+        &self, games: HashMap<GameKey, ActorBinding>, earliest_deadline: f64,
+        explicit_training_cohort: bool,
+    ) -> Result<()> {
         let mut registry = self.registration.lock().unwrap();
         ensure(
             matches!(registry.phase, Registration::Open)
@@ -164,6 +180,7 @@ impl ActorJournals {
         }
         registry.games = games;
         registry.cohort_deadline = Some(earliest_deadline);
+        registry.explicit_training_cohort = explicit_training_cohort;
         Ok(())
     }
 
@@ -181,20 +198,46 @@ impl ActorJournals {
     }
 
     pub(in crate::player_runtime) fn claim(&self, games: &[GameSpec]) -> Result<Vec<ActorJournal>> {
-        self.claim_for_mode(games, false)
+        self.claim_for_mode(games, Claim::Training)
     }
 
     pub(in crate::player_runtime) fn claim_evaluation(&self, games: &[GameSpec]) -> Result<Vec<ActorJournal>> {
-        self.claim_for_mode(games, true)
+        self.claim_for_mode(games, Claim::Evaluation)
     }
 
-    fn claim_for_mode(&self, games: &[GameSpec], evaluation: bool) -> Result<Vec<ActorJournal>> {
-        ensure(self.evaluation == evaluation, "actor Journal claim mode differs from writer")?;
-        let mut registry = self.registration.lock().unwrap();
+    pub(in crate::player_runtime) fn claim_curriculum_wave(&self, games: &[GameSpec]) -> Result<Vec<ActorJournal>> {
+        self.claim_for_mode(games, Claim::CurriculumWave)
+    }
+
+    pub(in crate::player_runtime) fn require_prejoin_mode(&self) -> Result<()> {
+        let registry = self.registration.lock().unwrap();
         ensure(
-            matches!(registry.phase, Registration::Ready) && registry.games.len() == games.len(),
-            "actor Journal claim requires the exact finalized cohort",
-        )?;
+            matches!(registry.phase, Registration::Open | Registration::Ready),
+            "prejoin requires an unclaimed actor Journal registration",
+        )
+    }
+
+    fn claim_for_mode(&self, games: &[GameSpec], mode: Claim) -> Result<Vec<ActorJournal>> {
+        ensure(self.evaluation == (mode == Claim::Evaluation), "actor Journal claim mode differs from writer")?;
+        let mut registry = self.registration.lock().unwrap();
+        if mode == Claim::CurriculumWave {
+            ensure(
+                matches!(registry.phase, Registration::Ready | Registration::ReadyForMoreWaves)
+                    && registry.explicit_training_cohort && !games.is_empty()
+                    && games.len() <= registry.games.len()
+                    && games.iter().all(|game| game.learner_viewers.is_some()),
+                "curriculum wave requires an original ready training actor Journal cohort",
+            )?;
+        } else {
+            ensure(
+                matches!(registry.phase, Registration::Ready) && registry.games.len() == games.len(),
+                "actor Journal claim requires the exact finalized cohort",
+            )?;
+        }
+        let mut live = self.owners.live.lock().unwrap();
+        if mode == Claim::CurriculumWave {
+            ensure(*live == 0, "previous curriculum actor Journal owners have not retired")?;
+        }
         let mut keys = std::collections::HashSet::with_capacity(games.len());
         let mut ordered = Vec::with_capacity(games.len());
         for game in games {
@@ -207,13 +250,17 @@ impl ActorJournals {
                     && bound.deadline == game.deadline,
                 "actor Journal claim differs from the registered game binding",
             )?;
-            if evaluation {
+            if mode != Claim::Training {
                 bound.active.writer.check_actor_context(game)?;
             }
             ordered.push(key);
         }
-        *self.owners.live.lock().unwrap() = ordered.len();
-        registry.phase = Registration::Claimed;
+        *live += ordered.len();
+        registry.phase = if ordered.len() == registry.games.len() {
+            Registration::Claimed
+        } else {
+            Registration::ReadyForMoreWaves
+        };
         Ok(ordered.into_iter().map(|key| {
             let bound = registry.games.remove(&key).expect("validated unique game binding");
             ActorJournal {
@@ -477,7 +524,7 @@ impl ActorJournal {
     pub(in crate::player_runtime::game) fn seal_turns(
         mut self, mailbox: &Mailbox, deadline: f64, spec: &GameSpec,
         histories: Option<[&History; 2]>,
-        mut trajectory: Option<&mut Trajectory>,
+        mut trajectories: Option<&mut [Option<Trajectory>; 2]>,
     ) -> Result<SealedActorJournal> {
         let control = self.active.control.at_deadline(deadline)?;
         control.check()?;
@@ -499,18 +546,18 @@ impl ActorJournal {
             control.check()?;
             let AdmittedTurn { id, viewer, input, acknowledgement, _reservation } = *turn;
             let seat = usize::from(viewer - 1);
+            let trajectory = trajectories.as_deref_mut().and_then(|seats| seats[seat].as_mut());
             let event_bytes = input.event_bytes();
             let (mut pending, decision, encoded_events) = input.seal(
                 &mut histories[seat], previous[seat].as_ref(),
                 (&self.key.0, &self.key.1, &self.key.2, &game, viewer, &spec.policies[seat]),
                 &self.budget, &control,
-                trajectory.is_some() && spec.learner_viewer == Some(viewer),
+                trajectory.is_some(),
             )?;
-            self.active.writer.retain_actor_encoded_events(encoded_events);
+            self.active.writer.retain_actor_encoded_events(seat, encoded_events);
             let prefix = histories[seat].prefix();
             if let (Some(trajectory), Some(ack)) =
-                (trajectory.as_deref_mut(), acknowledgement.as_ref())
-                && spec.learner_viewer == Some(viewer)
+                (trajectory, acknowledgement.as_ref())
                 && ack.value.value()["status"] != "aborted"
             {
                 trajectory.bind_row(
@@ -593,7 +640,7 @@ pub(crate) struct RolloutTerminal {
     _originals: Vec<Arc<Record>>,
     output: Mutex<Option<Output>>,
     report: Value,
-    proof: Mutex<Option<EvidenceOutput>>,
+    proof: Mutex<Option<Vec<EvidenceOutput>>>,
 }
 
 struct Output {
@@ -706,21 +753,24 @@ impl RolloutTerminal {
         Ok(PyBytes::new(py, &bytes))
     }
 
-    fn evidence_bytes(&self) -> PyResult<usize> {
+    #[pyo3(signature = (index=0))]
+    fn evidence_bytes(&self, index: usize) -> PyResult<usize> {
         let owner = self.proof.lock().unwrap();
         let proof = &owner
             .as_ref()
+            .and_then(|proof| proof.get(index))
             .ok_or_else(|| python_error(Error::Closed))?
             .evidence;
         Ok(proof.events.iter().map(|v| v.len()).sum::<usize>()
             + proof.rows.iter().map(|v| v.payload.len()).sum::<usize>())
     }
 
-    fn copy_evidence<'py>(&self, py: Python<'py>) -> PyResult<EvidencePayload<'py>> {
+    #[pyo3(signature = (index=0))]
+    fn copy_evidence<'py>(&self, py: Python<'py>, index: usize) -> PyResult<EvidencePayload<'py>> {
         let meta = py
             .detach(|| -> Result<Vec<u8>> {
                 let owner = self.proof.lock().unwrap();
-                let proof = &owner.as_ref().ok_or(Error::Closed)?.evidence;
+                let proof = &owner.as_ref().and_then(|proof| proof.get(index)).ok_or(Error::Closed)?.evidence;
                 let rows = proof
                     .rows
                     .iter()
@@ -736,6 +786,7 @@ impl RolloutTerminal {
         let owner = self.proof.lock().unwrap();
         let proof = &owner
             .as_ref()
+            .and_then(|proof| proof.get(index))
             .ok_or_else(|| python_error(Error::Closed))?
             .evidence;
         Ok((
@@ -946,10 +997,13 @@ impl RolloutWriter {
         let runtime_evidence = Arc::new(runtime_evidence);
         let mut staged = HashMap::with_capacity(episodes.len());
         let mut earliest_deadline = f64::MAX;
+        let mut explicit_training_cohort = !journals.evaluation;
         for episode in episodes {
             ensure(!episode.episode.is_empty(), "actor Journal episode identity required")?;
+            let seats = super::super::learning_seats(episode.learner_viewer, episode.learner_viewers.as_deref())?;
+            explicit_training_cohort &= episode.learner_viewers.is_some();
             ensure(
-                episode.learner_viewer.is_none() == journals.evaluation,
+                seats.contains(&true) != journals.evaluation,
                 "actor Journal cohort learner seat differs from its writer mode",
             )?;
             let key = (run.clone(), trial.clone(), episode.episode.clone());
@@ -982,7 +1036,7 @@ impl RolloutWriter {
             };
             let writer = EpisodeWriter::with_shared_declarations(
                 validator, headers, trial.clone(), episode.policies, episode.numeric_costs,
-                episode.clock, episode.learner_viewer, episode.deadline, rules.clone(),
+                episode.clock, seats, episode.deadline, rules.clone(),
                 classification.clone(), true,
             )?;
             let retained = self.mailbox.account.reserve(0, true)?;
@@ -993,7 +1047,7 @@ impl RolloutWriter {
             });
         }
         self.mailbox.with_open_actor_journals(journals, || {
-            journals.install_cohort(staged, earliest_deadline)
+            journals.install_cohort(staged, earliest_deadline, explicit_training_cohort)
         })?;
         contexts.validation = validation;
         Ok(())
@@ -1258,20 +1312,15 @@ impl RolloutWriter {
             .iter()
             .map(Member::capacity_bytes)
             .sum();
-        let evidence_bytes = evidence.as_ref().map_or(0, LearnerEvidence::retained_bytes);
+        let evidence_bytes = evidence.iter().flatten().map(LearnerEvidence::retained_bytes).sum::<usize>();
         let total = member_bytes
             .checked_add(evidence_bytes)
             .ok_or_else(|| Error::resource("rollout terminal recording bytes overflow"))?;
         active.retained.resize(total)?;
-        let proof = evidence
-            .map(|evidence| -> Result<_> {
-                let lease = active.retained.split(evidence_bytes)?;
-                Ok(EvidenceOutput {
-                    evidence,
-                    _retained: lease,
-                })
-            })
-            .transpose()?;
+        let proof = evidence.map(|items| items.into_iter().map(|evidence| {
+            let lease = active.retained.split(evidence.retained_bytes())?;
+            Ok(EvidenceOutput { evidence, _retained: lease })
+        }).collect::<Result<Vec<_>>>()).transpose()?;
         stages.terminal.observe(began);
         Ok(RolloutTerminal {
             record,
@@ -1409,17 +1458,20 @@ impl RolloutWriter {
                     .ok_or_else(|| error("actor Journal run identity required"))?;
                 Ok(((run.to_owned(), ctx.trial.clone(), ctx.episode.clone()), headers[0]["runtime_evidence"].clone()))
             }).transpose()?;
-            let writer = EpisodeWriter::new(
+            let seats = super::super::learning_seats(ctx.learner_viewer, ctx.learner_viewers.as_deref())?;
+            ensure(seats.contains(&true), "rollout context requires a learner")?;
+            let writer = EpisodeWriter::with_shared_declarations(
                 validation.clone(),
                 headers,
                 ctx.trial,
                 ctx.policies,
                 ctx.numeric_costs,
                 ctx.clock,
-                ctx.learner_viewer,
+                seats,
                 ctx.deadline,
-                ctx.rules,
-                ctx.classification,
+                Arc::new(ctx.rules),
+                Arc::new(ctx.classification),
+                false,
             )?;
             let retained = self.mailbox.account.reserve(0, true)?;
             control.check()?;
@@ -1710,6 +1762,76 @@ mod tests {
     }
 
     #[test]
+    fn curriculum_waves_claim_original_subset_atomically_and_keep_reader_until_last() {
+        use crate::player_runtime::game::rollout_journal::tests::prepared_actor_fixture;
+
+        let mailbox = Mailbox::new(8 << 20, 2).unwrap();
+        let rollout = RolloutWriter::with_actor_journals(mailbox.clone(), 64 << 20, 1, true).unwrap();
+        let journals = rollout.actor_journals.as_ref().unwrap();
+        let deadline = monotonic() + 30.;
+        let mut bindings = HashMap::new();
+        let games = ["first", "second", "third"].map(|episode| {
+            let (writer, mut game) = prepared_actor_fixture(Some(episode), Some(deadline));
+            game.learner_viewer = None;
+            game.learner_viewers = Some(vec![1]);
+            game.native_training = Some(true);
+            bindings.insert(
+                (game.run.clone(), game.trial.clone(), game.episode.clone()),
+                ActorBinding {
+                    runtime_evidence: Arc::new(game.runtime_evidence.clone()),
+                    deadline,
+                    active: Active {
+                        writer,
+                        originals: vec![],
+                        retained: mailbox.account.reserve(0, true).unwrap(),
+                        control: Control::new(deadline).unwrap(),
+                    },
+                },
+            );
+            game
+        });
+        assert!(journals.claim_curriculum_wave(&games[..1]).is_err());
+        journals.install_cohort(bindings, deadline, true).unwrap();
+        assert!(journals.claim_curriculum_wave(&games[..1]).is_err());
+        rollout.finish_registration().unwrap();
+        assert!(journals.claim(&games[..1]).is_err());
+        journals.require_prejoin_mode().unwrap();
+
+        let [first, second, third] = &games;
+        for invalid in [
+            { let mut game = second.clone(); game.policies[0].epoch += 1; game },
+            { let mut game = second.clone(); game.learner_viewers = Some(vec![2]); game },
+            { let mut game = second.clone(); game.episode = "foreign".into(); game },
+            { let mut game = second.clone(); game.learner_viewers = None; game.learner_viewer = Some(1); game },
+            first.clone(),
+        ] {
+            assert!(journals.claim_curriculum_wave(&[first.clone(), invalid]).is_err());
+            assert_eq!(journals.registration.lock().unwrap().games.len(), 3);
+            assert_eq!(*journals.owners.live.lock().unwrap(), 0);
+        }
+        assert!(journals.claim_curriculum_wave(&[]).is_err());
+        let claimed = mailbox.claim_curriculum_actor_journals(&[third.clone(), first.clone()])
+            .unwrap().unwrap();
+        assert_eq!(claimed.iter().map(|journal| journal.key.2.as_str()).collect::<Vec<_>>(),
+            ["third", "first"]);
+        assert_eq!(*journals.owners.live.lock().unwrap(), 2);
+        assert!(journals.claim_curriculum_wave(std::slice::from_ref(second)).is_err());
+        drop(claimed);
+
+        assert!(rollout.retire(false).is_err());
+        assert!(Arc::ptr_eq(&mailbox.open_actor_journals().unwrap(), journals));
+        assert!(journals.claim(std::slice::from_ref(second)).is_err());
+        assert!(journals.claim_evaluation(std::slice::from_ref(second)).is_err());
+        assert!(journals.require_prejoin_mode().is_err());
+        assert!(journals.claim_curriculum_wave(std::slice::from_ref(first)).is_err());
+        drop(journals.claim_curriculum_wave(std::slice::from_ref(second)).unwrap());
+        assert!(journals.claim_curriculum_wave(std::slice::from_ref(second)).is_err());
+        assert!(journals.require_prejoin_mode().is_err());
+        rollout.retire(false).unwrap();
+        assert!(mailbox.open_actor_journals().is_err());
+    }
+
+    #[test]
     fn evaluation_writer_requires_an_explicit_learner_free_cohort() {
         use crate::player_runtime::game::rollout_journal::tests::cohort_fixture;
         let (templates, input) = cohort_fixture();
@@ -1730,6 +1852,26 @@ mod tests {
         training.templates.lock().unwrap().extend(templates);
         assert!(training.bind_actor_cohort_inner(parse(&learner_free)).is_err());
         training.bind_actor_cohort_inner(parse(&input)).unwrap();
+    }
+
+    #[test]
+    fn actor_cohort_binds_two_training_viewers_explicitly() {
+        use crate::player_runtime::game::rollout_journal::tests::cohort_fixture;
+
+        let (templates, mut input) = cohort_fixture();
+        let training = RolloutWriter::with_actor_journals(
+            Mailbox::new(8 << 20, 1).unwrap(), 64 << 20, 1, true,
+        ).unwrap();
+        training.templates.lock().unwrap().extend(templates);
+        input["episodes"][0]["learner_viewers"] = serde_json::json!([1, 2]);
+        let parse = |value: &Value| serde_json::from_value(value.clone()).unwrap();
+        assert!(training.bind_actor_cohort_inner(parse(&input)).is_err());
+        input["episodes"][0].as_object_mut().unwrap().remove("learner_viewer");
+        input["episodes"][0]["learner_viewers"] = serde_json::json!([2, 1]);
+        assert!(training.bind_actor_cohort_inner(parse(&input)).is_err());
+        input["episodes"][0]["learner_viewers"] = serde_json::json!([1, 2]);
+        training.bind_actor_cohort_inner(parse(&input)).unwrap();
+        training.finish_registration().unwrap();
     }
 
     #[test]

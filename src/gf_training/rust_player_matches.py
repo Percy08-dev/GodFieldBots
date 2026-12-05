@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -92,7 +92,9 @@ class RustMatchPump:
                       http_diagnostics: HPODiagnosticsConfig | None = None,
                       operation_id: str | None = None,
                       progress: ProgressCallback | None = None,
-                      player_worker_threads: int = 1) -> RustMatchResult:
+                      player_worker_threads: int = 1,
+                      resident_waves: tuple[tuple[int, ...], ...] = (),
+                      bind_wave: Callable[[tuple[int, ...]], None] | None = None) -> RustMatchResult:
         """Caller already preflighted; errors return through its original cleanup."""
         accepted: list[Json] = []
         bound_contexts: dict[int, str] = {}
@@ -119,7 +121,7 @@ class RustMatchPump:
         evaluation = writer.evaluation
         if evaluation and (not shared or any(len(group.episodes) != 2 for group in groups)):
             raise ContractError("native evaluation requires whole pairs on one shared TestServer")
-        prejoin = (not evaluation and shared and full_wave and native_journal and writer._actor_owned_journal
+        prejoin = (not resident_waves and not evaluation and shared and full_wave and native_journal and writer._actor_owned_journal
                    and actions.generator == GROUPED_GENERATOR_V7)
         parallel_start = native_journal and player_worker_threads > 1
         next_group = 0
@@ -140,6 +142,8 @@ class RustMatchPump:
             try:
                 if evaluation:
                     self.runtime.start(specs, evaluation_pairs=True)
+                elif resident_waves and writer._actor_owned_journal:
+                    self.runtime.start(specs, curriculum_wave=True)
                 else:
                     self.runtime.start(specs)
             except Exception:
@@ -223,7 +227,7 @@ class RustMatchPump:
             group = groups[index]
             startup, receipt = startups[index], receipts[index]
             managed = self.servers[0 if shared else index]
-            bound_contexts[index] = digest([asdict(context) for context in real_contexts])
+            bound_contexts[index] = digest([context.wire() for context in real_contexts])
             info = startup['shared_test_server_info' if shared else 'test_server_info']
             fingerprint = seed_fingerprint(group.seed) if shared else info['seed_fingerprint']
             for episode in group.episodes:
@@ -243,8 +247,9 @@ class RustMatchPump:
                     'policies': [policy.native for policy in value['policies']],
                     'max_decisions': max_decisions, 'deadline': execution_deadline,
                     'cleanup_deadline': cleanup_deadline, 'runtime_evidence': receipt, 'server': native_server}
-                if 'learner_viewer' in value:
-                    current_specs[episode.episode_id]['learner_viewer'] = value['learner_viewer']
+                for key in ('learner_viewer', 'learner_viewers', 'native_training'):
+                    if key in value:
+                        current_specs[episode.episode_id][key] = value[key]
             if not prebind_all:
                 start_games([current_specs[group.episodes[0].episode_id]])
 
@@ -313,7 +318,8 @@ class RustMatchPump:
                     await settle(actors, primary)
                     raise
             else:
-                await asyncio.to_thread(writer.bind_contexts, all_contexts, shared=True)
+                await asyncio.to_thread(writer.bind_contexts, all_contexts, shared=True,
+                                        **({"curriculum_waves": True} if resident_waves else {}))
                 for index, actual in enumerate(cohort_contexts):
                     bind_specs(index, actual)
         elif parallel_start:
@@ -334,11 +340,32 @@ class RustMatchPump:
             for index in range(initial_groups):
                 await bind_group(index)
             next_group = initial_groups
-        else:
+        elif not resident_waves or prebind_all:
             while next_group < initial_groups:
                 await admit_group(next_group)
                 next_group += 1
-        if prebind_all and not prejoin:
+
+        remaining_wave_groups: Iterator[int] = iter(())
+
+        async def launch_wave(indices: tuple[int, ...]) -> list[tuple[str, str, str]]:
+            nonlocal remaining_wave_groups
+            assert bind_wave is not None
+            bind_wave(indices)
+            if prebind_all:
+                start_games([current_specs[ep.episode_id] for index in indices for ep in groups[index].episodes])
+            else:
+                initial = min(game_concurrency, len(indices))
+                remaining_wave_groups = iter(indices[initial:])
+                for index in indices[:initial]:
+                    await admit_group(index)
+            return [(run_id, batch_id, ep.episode_id) for index in indices for ep in groups[index].episodes]
+
+        waves = iter(resident_waves)
+        wave_keys: list[tuple[str, str, str]] = []
+        if resident_waves:
+            writer._finish_rollout_registration()
+            wave_keys = await launch_wave(next(waves))
+        elif prebind_all and not prejoin:
             # Native admission owns the game-concurrency semaphore, including
             # when a Shared TestServer plan has more slots than concurrent games.
             writer._finish_rollout_registration()
@@ -356,7 +383,7 @@ class RustMatchPump:
             try:
                 rollout = writer._begin_rollout_read()
                 actor_journal = rollout is not None and rollout.actor_owned()
-                defer_release = not evaluation and rollout is not None and full_wave
+                defer_release = not resident_waves and not evaluation and rollout is not None and full_wave
                 while terminal_count < total:
                     if rollout is None:
                         bundle, packet = self.runtime.next_storage(execution_deadline), None
@@ -370,9 +397,11 @@ class RustMatchPump:
                         writer.accept(bundle)
                     else:
                         writer.accept_rollout(bundle, packet)
-                    if defer_release:
+                    if defer_release or resident_waves and row["kind"] == "terminal":
                         owner = self.runtime._storage_ack_defer_release(bundle)
-                        if owner is not None:
+                        if owner is not None and resident_waves:
+                            self.runtime._settle_deferred_storage_releases([owner], execution_deadline)
+                        elif owner is not None:
                             deferred_releases.append(owner)
                     else:
                         self.runtime.storage_ack(bundle)
@@ -406,6 +435,7 @@ class RustMatchPump:
         drain = loop.run_in_executor(None, drain_storage)
         drain.add_done_callback(lambda _: terminal_ready.set())
         terminal_count = cursor = 0
+        wave_end = len(wave_keys)
         try:
             while terminal_count < total:
                 terminal_ready.clear()
@@ -440,8 +470,7 @@ class RustMatchPump:
                     if evaluation and progress is not None and positions[index] == len(group.episodes):
                         archived = sum(value == 2 for value in positions.values()) * 2
                         observe(progress, {"transient_games": archived})
-                    continue
-                if positions[index] == len(group.episodes):
+                elif positions[index] == len(group.episodes):
                     health = await managed.stop()
                     completed_groups[index] = {'runtime_evidence': receipts[index],
                         'startup': startups[index], 'expected_effective': managed.expected, 'process': clone(health)}
@@ -449,12 +478,30 @@ class RustMatchPump:
                                                         abnormal=index in abnormal_pairs)
                     if diagnostic is not None:
                         completed_groups[index]["http_diagnostics"] = diagnostic
-                    if next_group < len(groups):
+                    if resident_waves:
+                        check_drain()
+                        pending_group = next(remaining_wave_groups, None)
+                        if pending_group is not None:
+                            await admit_group(pending_group)
+                    elif next_group < len(groups):
                         check_drain()
                         await admit_group(next_group)
                         next_group += 1
                 elif not full_wave:
                     start_games([current_specs[group.episodes[positions[index]].episode_id]])
+                if resident_waves and terminal_count == wave_end:
+                    await asyncio.to_thread(self.runtime.wait, execution_deadline)
+                    wave_reports = self.runtime.completed_reports(wave_keys)
+                    if (len(wave_reports) != len(wave_keys)
+                            or any(row["report"]["end_kind"] != "natural"
+                                   or not row["report"]["storage_accepted"]
+                                   or not row["report"]["inference_released"]
+                                   or row["report"]["cleanup_errors"] or row["report"]["error"]
+                                   for row in wave_reports)):
+                        raise ContractError("original RAM-backed game wave failed before retirement")
+                    if terminal_count < total:
+                        wave_keys = await launch_wave(next(waves))
+                        wave_end += len(wave_keys)
             await asyncio.shield(drain)
         except BaseException as error:
             for cancel in (self.runtime.cancel, writer.cancel):

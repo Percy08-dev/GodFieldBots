@@ -855,6 +855,24 @@ def _require_independent_evaluation_pool(previous_pool: Any, receiving_pool: Any
 _EVALUATION_DATA_ISSUER = object()
 
 
+class ScopedRustEvaluationData:
+    """Only the dedicated live evaluator's readonly checkpoint and bounded job."""
+
+    def __init__(self, job: Any, provider: Any, request: Json) -> None:
+        if (job._live_scope is None
+                or job._live_scope["request_sha256"] != digest(request)
+                or request["schema_version"] != 2):
+            raise ContractError("actual scoped Rust evaluation custody required")
+        self.job, self.provider = job, provider
+        self.linkage, self.config_sha256 = request["linkage"], request["config_sha256"]
+
+    def require_plan(self, plan: Any, *, config_sha256: str) -> None:
+        self.job._require_open()
+        if (self.linkage != plan.linkage or self.config_sha256 != config_sha256
+                or self.job._live_scope is None):
+            raise ContractError("scoped evaluator differs from the original launch")
+
+
 class RustEvaluationData:
     """Independent Fresh-provider/FD/reference custody exported by a real Parent."""
     pool: Any

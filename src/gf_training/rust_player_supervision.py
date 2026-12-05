@@ -158,6 +158,53 @@ def _launch_original(fd: int) -> Json:
     return value
 
 
+class LiveEvaluationAdmission:
+    """One scoped evaluator launch authenticated against the live native supervisor."""
+
+    def __init__(self, fd: int, request: Json, *, request_sha256: str) -> None:
+        from gf_training.hpo_gpu_lease import _GLOBAL_ROOT, _boot_id
+
+        if (fd != 0 or request["schema_version"] != 2
+                or fcntl.fcntl(fd, LINUX_F_GET_SEALS) & LINUX_REQUIRED_LAUNCH_SEALS
+                    != LINUX_REQUIRED_LAUNCH_SEALS
+                or digest(request) != request_sha256
+                or os.pread(fd, os.fstat(fd).st_size, 0) != canonical(request).encode()):
+            raise ContractError("actual sealed live evaluation launch required")
+        ticket = hex_identity(request["linkage"]["gpu_ticket"], 32)
+        original, checksum = read_control_record(_GLOBAL_ROOT / "jobs" / ticket / "admission.json", _GLOBAL_ROOT)
+        validate_global_admission(original, ticket)
+        pointer, _ = read_control_record(_GLOBAL_ROOT / "current.json", _GLOBAL_ROOT)
+        if (pointer != {"schema_version": 1, "ticket": ticket, "admission_sha256": checksum}
+                or checksum != request["live_admission_sha256"] or original["boot_id"] != _boot_id()
+                or (_GLOBAL_ROOT / "jobs" / ticket / "termination.json").exists()
+                or original["context"]["kind"] != "training"
+                or original["context"]["run_id"] != request["linkage"]["left_parent"]["run_id"]
+                or original["context"]["campaign_id"] != request["linkage"]["campaign_id"]):
+            raise ContractError("original live global training admission differs")
+        supervisor = original["host_admission"]["supervisor"]
+        nested = os.getppid()
+        nested_status = Path(f"/proc/{nested}/status").read_text().splitlines()
+        parent = int(next(line.split()[1] for line in nested_status if line.startswith("PPid:")))
+        start = int(Path(f"/proc/{parent}/stat").read_text().rsplit(")", 1)[1].split()[19])
+        if (parent != supervisor["pid"] or start != supervisor["start_ticks"]
+                or os.stat(f"/proc/{nested}/exe") != os.stat(f"/proc/{parent}/exe")):
+            raise ContractError("live evaluator must have the actual dedicated native supervisor ancestry")
+        self.fd, self.request_sha256 = fd, request_sha256
+        self._request, self._original = clone(request), original
+        self._pid = os.getpid()
+        self._used = False
+
+    def consume(self) -> tuple[Json, Json]:
+        if self._used or self._pid != os.getpid():
+            raise ContractError("evaluator sublease is single use in its original process")
+        self._used = True
+        return self._request, self._original
+
+
+class RetiredEvaluationFailure(RuntimeError):
+    """A scoped evaluator failed after positively settling its own resources."""
+
+
 class _Capability:
     def __copy__(self) -> Any:
         raise TypeError("supervised live capabilities cannot be copied")
@@ -344,6 +391,7 @@ class HostControl(_Capability):
     """Fixed host's sole control owner, bound to original PID and thread."""
 
     def __init__(self, control_fd: int, launch_fd: int, *, phase: str) -> None:
+        self._safe_training_failure_sequence: int | None = None
         if phase not in ("host", "cold", "campaign-return"):
             raise ContractError("unknown fixed host phase")
         self.launch = _launch_original(launch_fd)
@@ -738,14 +786,14 @@ class HostControl(_Capability):
             return deadline_seconds(self.launch["session_deadlines"]["finish_bits"])
         return deadline_seconds(self.operation["deadlines"]["finish_bits"])
 
-    def _send(self, kind: str, sequence: int, payload: Json, *, fd: int | None = None) -> None:
+    def _send(self, kind: str, sequence: int, payload: Json, *, fd: int | None = None,
+              fds: tuple[int, ...] = ()) -> None:
         frame = {"v": 1, "kind": kind, **self._envelope, "seq": sequence, **payload}
         data = canonical(frame).encode()
         if len(data) > _LIMIT:
             raise ContractError("control packet exceeds compact bound")
-        ancillary = (
-            [] if fd is None else [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))]
-        )
+        descriptors = fds if fd is None else (fd,)
+        ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", descriptors))] if descriptors else []
         if self._socket.sendmsg(
             [data], ancillary, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL
         ) != len(data):
@@ -795,23 +843,77 @@ class HostControl(_Capability):
                 os.close(descriptor)
 
     def _request(
-        self, kind: str, payload: Json, reply: str, keys: set[str], *, fd: int | None = None
+        self, kind: str, payload: Json, reply: str, keys: set[str], *, fd: int | None = None,
+        fds: tuple[int, ...] = ()
     ) -> Json:
         self._require()
         if self._terminal:
             raise ContractError("accepted terminal host may only exit")
         sequence = self._next_sequence
         self._next_sequence += 1
-        self._send(kind, sequence, payload, fd=fd)
+        self._send(kind, sequence, payload, fd=fd, fds=fds)
         while True:
             response = self._receive(self._finish())
             if response["kind"] == "stop":
                 self._accept_stop(response)
                 continue
+            if kind == "run_parked_evaluation" and response["kind"] == "parked_evaluation_failed":
+                if response["seq"] != sequence:
+                    raise ContractError("out-of-order failed evaluator acknowledgement")
+                if set(response) == _HEADER:
+                    raise ContractError("original live evaluation retirement remains uncertain")
+                return closed(response, _HEADER | keys)
             closed(response, _HEADER | keys)
             if response["kind"] != reply or response["seq"] != sequence:
                 raise ContractError("out-of-order control acknowledgement")
             return response
+
+    def evaluate_parked(self, admission: HostAdmission, boundary: Json, *,
+                        request: int, originals: tuple[int, int], reply: int) -> Json:
+        admission.require()
+        if (admission is not self._admission or self._phase != "training"
+                or self._prepared or self._stopped or self.operation["operation_type"] != "hpo-train"):
+            raise ContractError("actual admitted live training boundary required")
+        self._safe_training_failure_sequence = None
+        parked = self._request("park_evaluation", {"boundary": boundary},
+            "parked_evaluation", {"boundary_sha256"})
+        checksum = digest(boundary)
+        if parked["boundary_sha256"] != checksum:
+            raise ContractError("original parked evaluation boundary changed")
+        result = self._request("run_parked_evaluation", {"boundary_sha256": checksum},
+            "parked_evaluation_retired", {"boundary_sha256", "retirement_sha256"},
+            fds=(request, *originals, reply))
+        if result["boundary_sha256"] != checksum:
+            raise ContractError("actual evaluation retirement differs from parked boundary")
+        retirement, actual = read_control_record(
+            self.root / f"live-evaluation-{boundary['evaluation_id']}.json", self.root)
+        if actual != result["retirement_sha256"] or retirement["boundary_sha256"] != checksum:
+            raise ContractError("actual evaluation retirement changed")
+        if result["kind"] == "parked_evaluation_failed":
+            scorer = retirement["result"]
+            os_retirement = retirement["evaluator_retirement"]
+            if (scorer["cleanup_confirmed"] is not True or scorer["error"] is None
+                    or scorer["pid"] != os_retirement["origin"]["pid"]
+                    or os_retirement["wait"]["exit_code"] != 1 or os_retirement["descendants_reaped"] is not True):
+                raise ContractError("failed evaluator lacks its exact positive retirement")
+            self._safe_training_failure_sequence = self._next_sequence
+            raise RetiredEvaluationFailure("original live scorer failed after confirmed retirement")
+        return retirement
+
+    def resume_parked_evaluation(self, admission: HostAdmission, boundary: Json, retirement: Json, *,
+                                 panel_path: Path, panel_sha256: str) -> None:
+        admission.require()
+        checksum = digest(boundary)
+        ack = self._request("resume_parked_evaluation", {"boundary_sha256": checksum,
+            "retirement_sha256": digest(retirement), "panel_path": str(panel_path), "panel_sha256": panel_sha256},
+            "resumed_parked_evaluation", {"boundary_sha256", "panel_sha256"})
+        if ack["boundary_sha256"] != checksum or ack["panel_sha256"] != panel_sha256 or self._stopped:
+            raise ContractError("retired panel did not receive the original live resume acknowledgement")
+        self._safe_training_failure_sequence = self._next_sequence
+
+    def training_failure_is_settled(self, admission: HostAdmission) -> bool:
+        admission.require()
+        return admission is self._admission and self._next_sequence == self._safe_training_failure_sequence
 
     def _accept_stop(self, frame: Json) -> None:
         closed(frame, _HEADER | {"reason"})
@@ -966,6 +1068,7 @@ class HostControl(_Capability):
         ):
             raise ContractError("actual admission record/ACK differs")
         self._admission = HostAdmission(_ISSUER, self, record, path)
+        self._safe_training_failure_sequence = self._next_sequence
         return self._admission
 
     def prepare(self, admission: HostAdmission, path: Path) -> PreparedResult:

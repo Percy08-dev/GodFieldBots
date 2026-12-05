@@ -10,6 +10,7 @@ import importlib
 import json
 import math
 import time
+from collections.abc import Iterable
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
@@ -953,17 +954,59 @@ def _verify_seed_evaluation_data(store: object, loaded: LoadedHPOConfig, campaig
     if term_sha != training['gpu_termination_sha256']:
         raise ContractError('training receipt does not bind exact actual termination')
     evaluation, eval_sha = store.get(folder + '/evaluation.json')
-    _receipt(evaluation, 'hpo-seed-evaluation', _EVALUATION_RECEIPT_FIELDS)
-    link = evaluation['linkage']
+    live_history = audit is not None and loaded.effective.get('training_opponents', {}).get('version') == '2'
+    if live_history and evaluation.get('schema_version') == 3:
+        from gf_cli.rust_player_evaluation import _live_objective
+
+        expected = _live_objective(store, loaded, campaign, proposal, training, train_sha, deadline=deadline, audit=audit)
+        if canonical(expected) != canonical(evaluation):
+            raise ContractError('saved v2 objective differs from the original qualified final-D panel')
+        projected = expected['projection']
+        raw_run = projected['run']
+        run = RunIdentity(**{**raw_run, 'games': tuple(GameIdentity(**value) for value in raw_run['games'])})
+        games = tuple(GameProjection(**{**value, 'identity': GameIdentity(**value['identity'])}) for value in projected['games'])
+        audit.require()
+        return SeedEvaluationProjection(run, projected['used_decisions'], projected['conditions_sha256'], games), train_sha, eval_sha
     if audit is None:
         final_reference, final_binding = _final_policy_reference(inspection, source_sha)
     else:
-        from gf_common.card_instance_collection import checked_hpo_evaluation_parent
-        from gf_training.rust_player_evaluation import final_policy_binding
-        label, final_binding = final_policy_binding(audit.state, audit.metadata)
-        final_reference = checked_hpo_evaluation_parent({'run_id': training['run_id'], 'run_path': training['run_path'],
-            'training_seed': seed, 'generation': training['generation'], 'generation_sha256': training['generation_sha256'],
-            'inference_sha256': training['inference_sha256'], 'source_receipt_sha256': source_sha, 'policy_label': label})
+        final_reference, final_binding = _rust_objective_policy(training, audit.state, audit.metadata)
+    projected = _verify_seed_objective_archive(store, loaded, campaign, folder, training, train_sha, evaluation,
+        final_reference, final_binding, deadline=deadline, audit=audit)
+    if live_history:
+        from gf_cli.rust_player_evaluation import _live_checkpoint_history
+
+        _live_checkpoint_history(store, loaded, campaign, proposal, seed, training['generation'],
+            deadline=deadline, qualified_terminal=False, cold_terminal=True, expected_run_id=training['run_id'])
+    raw_run = projected['run']
+    run = RunIdentity(**{**raw_run, 'games': tuple(GameIdentity(**value) for value in raw_run['games'])})
+    games = tuple(GameProjection(**{**value, 'identity': GameIdentity(**value['identity'])}) for value in projected['games'])
+    if audit is not None:
+        audit.require()
+    return SeedEvaluationProjection(run, projected['used_decisions'], projected['conditions_sha256'], games), train_sha, eval_sha
+
+
+def _rust_objective_policy(training: Json, state: Json, metadata: Json) -> tuple[Json, RuntimePolicyBinding]:
+    from gf_common.card_instance_collection import checked_hpo_evaluation_parent
+    from gf_training.rust_player_evaluation import final_policy_binding
+
+    label, binding = final_policy_binding(state, metadata)
+    reference = checked_hpo_evaluation_parent({**{key: training[key] for key in ('run_id', 'run_path',
+        'training_seed', 'generation', 'generation_sha256', 'inference_sha256', 'source_receipt_sha256')},
+        'policy_label': label})
+    return reference, binding
+
+
+def _verify_seed_objective_archive(store: Any, loaded: LoadedHPOConfig, campaign: Json, folder: str,
+                                   training: Json, train_sha: str, evaluation: Json,
+                                   final_reference: Json, final_binding: RuntimePolicyBinding, *,
+                                   deadline: float, audit: Any = None, offline_ownership: Any = None) -> Json:
+    """Verify the actual final-D archive, original GPU retirement and released policy pin."""
+    source_sha = training['source_receipt_sha256']
+    _receipt(evaluation, 'hpo-seed-evaluation', _EVALUATION_RECEIPT_FIELDS)
+    link = evaluation['linkage']
+    if loaded.effective.get('training_opponents', {}).get('version') == '2' and link['campaign_id'] != campaign['campaign_id']:
+        raise ContractError('cold objective differs from the original campaign')
     if (evaluation['training_receipt_sha256'] != train_sha or evaluation['conditions_sha256'] != campaign['conditions_sha256']
             or evaluation['linkage_sha256'] != digest(link) or link['purpose'] != 'objective'
             or link['conditions_sha256'] != campaign['conditions_sha256']
@@ -976,6 +1019,11 @@ def _verify_seed_evaluation_data(store: object, loaded: LoadedHPOConfig, campaig
     if canonical(manifest['policy_bindings'].get(final_reference['policy_label'])) != canonical(asdict(final_binding)):
         raise ContractError('original evaluated policy differs from the inspected final-D binding')
     expected_request, _ = store.get(folder + '/evaluation.intent.json')
+    if loaded.effective.get('training_opponents', {}).get('version') == '2' and (
+            expected_request.get('training_receipt_sha256') != train_sha
+            or expected_request.get('evaluation_id') != link['evaluation_id']
+            or expected_request.get('directory') != evaluation['directory']):
+        raise ContractError('cold objective differs from the original Fresh evaluation request')
     if (proof['manifest_sha256'] != evaluation['manifest_sha256'] or proof['source_set_sha256'] != evaluation['originals_digest']
             or manifest['config_hash'] != evaluation['config_sha256']
             or expected_request.get('evaluation_opponents') != link.get('baseline_opponents')
@@ -983,7 +1031,12 @@ def _verify_seed_evaluation_data(store: object, loaded: LoadedHPOConfig, campaig
         raise ContractError('seed evaluation original bytes differ from closed receipt')
     reference = {'run_id': training['run_id'], 'token': link['gpu_ticket'], 'generation': training['generation'],
         'inference_sha256': training['inference_sha256'], 'generation_sha256': training['generation_sha256']}
-    if audit is None:
+    if offline_ownership is not None:
+        from gf_training.lineage import require_hpo_run_owner
+
+        require_hpo_run_owner(Path(training['run_path']), offline_ownership)
+        _verify_checkpoint_pin(loaded, evaluation, final_reference, deadline=deadline)
+    elif audit is None:
         # Editable dependency paths must never supply a missing private runtime
         # implementation from another checkout.
         retention = owned_runtime_module('gf_training.hpo_retention', ('release_hpo_evaluation',))
@@ -996,7 +1049,7 @@ def _verify_seed_evaluation_data(store: object, loaded: LoadedHPOConfig, campaig
             raise ContractError('evaluation pin/release transaction receipt changed')
     else:
         from gf_training.rust_player_evaluation import validate_reference_inventory
-        validate_reference_inventory(audit.ownership, state_sha256=source['state_sha256'], pool=audit.pool,
+        validate_reference_inventory(audit.ownership, state_sha256=training['state_sha256'], pool=audit.pool,
             parent_budget=audit.parent_budget, deadline=deadline)
         journal = Path(training['run_path']) / 'evaluation-reference-receipts' / link['gpu_ticket']
         acquired = audit.read_data(journal / 'acquire.receipt.json', evaluation['pin_acquire_sha256'], protocol=False)
@@ -1012,12 +1065,7 @@ def _verify_seed_evaluation_data(store: object, loaded: LoadedHPOConfig, campaig
     projected = _projection(manifest, training, source_sha, campaign['conditions_sha256'])
     if canonical(projected) != canonical(evaluation['projection']):
         raise ContractError('saved score projection differs from actual natural terminal DTOs')
-    raw_run = projected['run']
-    run = RunIdentity(**{**raw_run, 'games': tuple(GameIdentity(**value) for value in raw_run['games'])})
-    games = tuple(GameProjection(**{**value, 'identity': GameIdentity(**value['identity'])}) for value in projected['games'])
-    if audit is not None:
-        audit.require()
-    return SeedEvaluationProjection(run, projected['used_decisions'], projected['conditions_sha256'], games), train_sha, eval_sha
+    return projected
 
 
 def aggregate_trial_evaluation(store: object, loaded: LoadedHPOConfig, campaign: Json, proposal: object,
@@ -1371,6 +1419,21 @@ def _closed_legacy_checkpoint(store: Any, loaded: LoadedHPOConfig, campaign: Jso
     return facts, termination, base, label, binding
 
 
+def live_checkpoint_due(descriptor: Json, scheduled: tuple[int, ...], generation: int, *,
+                        terminal: bool = False) -> bool:
+    """A v2 update boundary has one validation panel regardless of its triggers."""
+    return descriptor.get('version') == '2' and (
+        terminal or generation in scheduled or generation % descriptor['generation_interval_updates'] == 0)
+
+
+def live_panel_identity(conditions_sha256: str, inference_sha256: str, runtime: str,
+                        sampler: int | str, pairs: Iterable[tuple[str, str]]) -> str:
+    """Independent of an attempt ID or checkpoint/objective receipt wrapper."""
+    return digest({'kind': 'hpo-live-validation-panel-v2', 'conditions_sha256': conditions_sha256,
+        'inference_sha256': inference_sha256, 'runtime': runtime, 'sampler': sampler,
+        'pairs': [list(pair) for pair in pairs]})
+
+
 def _checkpoint_projection_config(base: LoadedConfig, loaded: LoadedHPOConfig, *,
                                   output: Path, evaluation_id: str, wall_seconds: float) -> LoadedConfig:
     from gf_common.hpo_checkpoint_evaluation import checkpoint_evaluation_concurrency
@@ -1535,6 +1598,16 @@ def verify_checkpoint_evaluation_receipt(store: Any, loaded: LoadedHPOConfig, ca
     from gf_cli.hpo_config import materialize_hpo_run
     from gf_common.rust_player import hex_identity
 
+    descriptor = loaded.effective.get('training_opponents', {})
+    if descriptor.get('version') == '2':
+        from gf_cli.rust_player_evaluation import _read_live_validation
+
+        if training_seed not in loaded.config.learning_seeds:
+            raise ContractError('live evaluation requires an original campaign training seed')
+        checkpoint, panel, checksum, _manifest = _read_live_validation(store, loaded, campaign,
+            proposal, training_seed, generation, deadline=deadline)
+        return {**checkpoint, **panel}, checksum
+
     schedule = loaded.config.checkpoint_evaluation
     if schedule is None or generation not in schedule.updates or training_seed not in loaded.config.learning_seeds:
         raise ContractError('checkpoint receipt differs from the declared evaluation generation or seed')
@@ -1605,10 +1678,36 @@ def _best_checkpoint(rows: tuple[Json, ...]) -> Json | None:
     return max(rows, key=lambda row: ((2 * row['wins'] + row['draws']) / row['games'], -row['generation']), default=None)
 
 
+def _final_checkpoint_receipt(store: Any, loaded: LoadedHPOConfig, campaign: Json, proposal: Any,
+                              seed: int, generation: int, training: Json, evaluation: Json) -> tuple[str, str]:
+    folder = f'proposals/{proposal.number:06}/seeds/{seed}'
+    durable_training, training_sha = store.get(folder + '/training.json')
+    path = folder + '/evaluation.json'
+    durable_evaluation, checksum = store.get(path)
+    link = evaluation['linkage']
+    if (canonical(durable_training) != canonical(training) or canonical(durable_evaluation) != canonical(evaluation)
+            or evaluation['training_receipt_sha256'] != training_sha
+            or link['purpose'] != 'objective' or link['conditions_sha256'] != campaign['conditions_sha256']
+            or link['campaign_id'] != campaign['campaign_id'] or link['game_seeds'] != list(loaded.config.evaluation_game_seeds)
+            or link['left_parent']['source_receipt_sha256'] != training['source_receipt_sha256']
+            or training['training_seed'] != seed or training['proposal_sha256'] != proposal.sha256
+            or training['used_decisions'] != loaded.config.decision_budget or training['generation'] != generation
+            or any(link['left_parent'][key] != training[key] for key in ('run_id', 'run_path',
+                'training_seed', 'generation', 'generation_sha256', 'inference_sha256'))):
+        raise ContractError('final-D checkpoint index must reference the original matching objective panel')
+    return path, checksum
+
+
 def persist_best_checkpoint(store: Any, loaded: LoadedHPOConfig, campaign: Json, proposal: Any,
                             training_seed: int, *, terminal_generation: int, deadline: float,
                             final_training: Json | None = None, final_evaluation: Json | None = None) -> Json:
     """Publish a terminal index from the seed's verified committed panels."""
+    if loaded.effective.get('training_opponents', {}).get('version') == '2':
+        from gf_cli.rust_player_evaluation import persist_live_checkpoint_index
+
+        return persist_live_checkpoint_index(store, loaded, campaign, proposal,
+            training_seed, terminal_generation, deadline=deadline, final_training=final_training,
+            final_evaluation=final_evaluation)
     schedule = loaded.config.checkpoint_evaluation
     if schedule is None or training_seed not in loaded.config.learning_seeds:
         raise ContractError('active checkpoint schedule and seed required')
@@ -1634,23 +1733,10 @@ def persist_best_checkpoint(store: Any, loaded: LoadedHPOConfig, campaign: Json,
     if (final_training is None) != (final_evaluation is None):
         raise ContractError('final-D checkpoint reference requires the pair of existing receipts')
     if final_training is not None and final_evaluation is not None:
-        durable_training, training_sha = store.get(folder + '/training.json')
-        path = folder + '/evaluation.json'
-        durable_evaluation, checksum = store.get(path)
-        link = final_evaluation['linkage']
-        if (canonical(durable_training) != canonical(final_training)
-                or canonical(durable_evaluation) != canonical(final_evaluation)
-                or final_evaluation['training_receipt_sha256'] != training_sha
-                or link['purpose'] != 'objective' or link['conditions_sha256'] != campaign['conditions_sha256']
-                or link['campaign_id'] != campaign['campaign_id'] or link['game_seeds'] != list(loaded.config.evaluation_game_seeds)
-                or link['left_parent']['source_receipt_sha256'] != final_training['source_receipt_sha256']
-                or final_training['training_seed'] != training_seed or final_training['proposal_sha256'] != proposal.sha256
-                or final_training['used_decisions'] != loaded.config.decision_budget
-                or final_training['generation'] != terminal_generation
-                or any(link['left_parent'][key] != final_training[key] for key in ('run_id', 'run_path',
-                    'training_seed', 'generation', 'generation_sha256', 'inference_sha256'))
-                or run_id not in (None, final_training['run_id'])):
+        if run_id not in (None, final_training['run_id']):
             raise ContractError('final-D checkpoint index must reference the original matching objective panel')
+        path, checksum = _final_checkpoint_receipt(store, loaded, campaign, proposal, training_seed, terminal_generation,
+            final_training, final_evaluation)
         if terminal_generation in schedule.updates:
             if progress_rows and progress_rows[-1]['generation'] == terminal_generation:
                 raise ContractError('terminal checkpoint has more than one evaluation')

@@ -73,6 +73,8 @@ pub struct RuntimeConfig {
     pub sequence_inference: bool,
     #[serde(default)]
     pub parallel_window_inference: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoint_queues: bool,
 }
 struct Completion {
     reports: Vec<GameReport>,
@@ -168,6 +170,7 @@ enum Submission {
     Games,
     Prejoin,
     EvaluationPairs,
+    CurriculumWave,
 }
 
 async fn run_evaluation_pair<T, F>(
@@ -382,7 +385,7 @@ fn check_evaluation_pairs(games: &[GameSpec]) -> Result<()> {
         let [first, second] = pair else { unreachable!("exact pairs") };
         ensure(
             [first, second].iter().all(|game| {
-                game.learner_viewer.is_none()
+                !game.has_learning_seats()
                     && game.actions["generator"] == super::GROUPED_GENERATOR_V7
             }) && first.policies[0] == second.policies[1]
                 && first.policies[1] == second.policies[0]
@@ -407,6 +410,14 @@ impl PlayerRuntime {
     fn submit_inner(&self, mut games: Vec<GameSpec>, submission: Submission) -> Result<()> {
         let prejoin = matches!(submission, Submission::Prejoin);
         let evaluation = matches!(submission, Submission::EvaluationPairs);
+        let curriculum = matches!(submission, Submission::CurriculumWave);
+        if curriculum {
+            ensure(
+                self.config.checkpoint_queues && !games.is_empty()
+                    && games.iter().all(|game| game.learner_viewers.is_some()),
+                "curriculum wave requires checkpoint queues and explicit learner viewers",
+            )?;
+        }
         // Validate the entire accepted wave before any native game admission.
         let mut incoming = HashSet::new();
         let mut credentials = http::SharedCredentials::new();
@@ -415,11 +426,9 @@ impl PlayerRuntime {
             if self.config.parallel_window_inference {
                 ensure(
                     !game.has_sequence()
-                        && game.learner_viewer.is_none_or(|viewer| {
-                            game.policies[usize::from(viewer - 1)]
-                                .model_version
-                                .as_deref()
-                                == Some("5")
+                        && (1..=2).all(|viewer| {
+                            !game.records_learner(viewer)
+                                || game.policies[usize::from(viewer - 1)].model_version.as_deref() == Some("5")
                         }),
                     "parallel window dispatcher requires Model5 on the native learner seat",
                 )?;
@@ -429,7 +438,7 @@ impl PlayerRuntime {
                     "sequence policies require sequence dispatcher and canonical Python Source",
                 )?;
                 ensure(
-                    !self.config.sequence_inference || game.learner_viewer.is_none(),
+                    !self.config.sequence_inference || !game.has_native_learner(),
                     "historical sequence dispatcher requires canonical Python Source",
                 )?;
             }
@@ -447,7 +456,19 @@ impl PlayerRuntime {
             incoming.iter().all(|k| !life.episodes.contains(k)),
             "planned episode already submitted",
         )?;
-        let prejoin_owner = prejoin.then(|| self.storage.open_actor_journals()).transpose()?;
+        if curriculum {
+            let done = self.shared.done.lock().unwrap();
+            ensure(
+                done.completed == self.shared.submitted.load(Ordering::Acquire)
+                    && done.errors.is_empty() && done.evaluation_unstarted.is_none(),
+                "preceding native wave has not settled",
+            )?;
+        }
+        let prejoin_owner = prejoin.then(|| -> Result<_> {
+            let owner = self.storage.open_actor_journals()?;
+            self.storage.with_open_actor_journals(&owner, || owner.require_prejoin_mode())?;
+            Ok(owner)
+        }).transpose()?;
         let actor_journal = prejoin_owner.is_some() || self.storage.actor_rollout_active();
         let shared_catalog = !credentials.is_empty() && attach_shared_catalog(&mut games);
         if evaluation {
@@ -472,7 +493,7 @@ impl PlayerRuntime {
                     && games.len() <= self.config.game_concurrency
                     && games.iter().all(|game| {
                         game.actions["generator"] == generator
-                            && game.learner_viewer.is_some()
+                            && game.has_native_learner()
                     }),
                 "grouped search requires a shared Model5 actor Journal training wave",
             )?;
@@ -491,7 +512,7 @@ impl PlayerRuntime {
                     && games.len() <= self.config.game_concurrency
                     && games.iter().all(|game| {
                         game.actions["generator"] == super::GROUPED_GENERATOR_V7
-                            && game.learner_viewer.is_some()
+                            && game.has_native_learner()
                     }),
                 "prejoin requires a shared grouped v7 actor Journal wave",
             )?;
@@ -502,7 +523,11 @@ impl PlayerRuntime {
                 owner.claim_evaluation(&games)
             })?.into_iter())
         } else {
-            let journals = self.storage.claim_actor_journals(&games)?.map(Vec::into_iter);
+            let journals = if curriculum {
+                self.storage.claim_curriculum_actor_journals(&games)
+            } else {
+                self.storage.claim_actor_journals(&games)
+            }?.map(Vec::into_iter);
             ensure(
                 journals.is_some() == actor_journal,
                 "actor Journal ownership changed during submission",
@@ -626,6 +651,9 @@ impl PlayerRuntime {
                                                 // Preserve the original cancellation report behavior
                                                 // for the ordinary single-game queue.
                                                 let key = (spec.run.clone(), spec.trial.clone(), spec.episode.clone());
+                                                if _permit.is_some() {
+                                                    dispatcher.metrics.game_lifecycle(&spec.episode, "admitted_ns");
+                                                }
                                                 let report = game::run(spec, client, dispatcher, storage, cancel, journal, prejoin).await;
                                                 shared.finish(key, report);
                                             }
@@ -738,15 +766,13 @@ impl PlayerRuntime {
             "parallel window requires the sequence dispatcher",
         )
         .map_err(crate::python_error)?;
-        let dispatcher = if config.sequence_inference {
-            Dispatcher::new_sequence
-        } else {
-            Dispatcher::new
-        }(
+        let dispatcher = Dispatcher::configured(
             config.game_concurrency,
             config.max_batch_size,
             config.formation_wait_ms,
             config.runtime_identity.clone(),
+            config.sequence_inference,
+            config.checkpoint_queues,
         )
         .map_err(crate::python_error)?;
         let storage = Mailbox::new_with_training_limit(config.storage_bytes, config.storage_queue,
@@ -801,6 +827,14 @@ impl PlayerRuntime {
         let pairs: Vec<[GameSpec; 2]> = serde_json::from_slice(encoded)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         py.detach(|| self.submit_inner(pairs.into_iter().flatten().collect(), Submission::EvaluationPairs))
+            .map_err(crate::python_error)
+    }
+
+    fn _start_curriculum_wave(&self, py: Python<'_>, encoded: &[u8]) -> PyResult<()> {
+        self.dispatcher.metrics.increment("pyo3_other", 1);
+        let games: Vec<GameSpec> = serde_json::from_slice(encoded)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        py.detach(|| self.submit_inner(games, Submission::CurriculumWave))
             .map_err(crate::python_error)
     }
 
@@ -1146,6 +1180,76 @@ mod tests {
             "policies": [{"kind": "random", "seed": 1}, {"kind": "random", "seed": 2}],
             "max_decisions": 4, "deadline": 1., "cleanup_deadline": 2.,
         })).unwrap()
+    }
+
+    #[test]
+    fn curriculum_scheduler_requires_opt_in_and_settled_waves_on_the_same_stock_writer() {
+        let (_fixture_mailbox, _fixture_writer, mut games) =
+            game::storage::rollout::registered_prejoin_wave_fixture(None);
+        for game in &mut games {
+            game.learner_viewer = None;
+            game.learner_viewers = Some(vec![1]);
+            game.native_training = Some(false);
+            let config = Config::parse(&game.actions, &game.rules).unwrap();
+            let binary = config.simulator_binary_sha256();
+            game.runtime_evidence = serde_json::json!({
+                "schema_version":2,
+                "action_contract":config.action_contract,
+                "source":{"dirty":false,"revision":config.action_contract["simulator_revision"]},
+                "build":{"spec_inventory_sha256":config.action_contract["spec_inventory_sha256"]},
+                "binary":{"sha256":binary},"executed":{"pid":1,"sha256":binary},
+            });
+            game.server = serde_json::json!({
+                "base_url":"http://127.0.0.1:9999","expected_fingerprint":"frozen",
+                "expected_effective":{},"startup_info":{},"request_seconds":1.,
+            });
+        }
+        let make_runtime = |checkpoint_queues| {
+            let config = serde_json::json!({
+                "scheduler":"tokio","player_worker_threads":1,"game_concurrency":1,
+                "max_batch_size":1,"formation_wait_ms":0,"storage_bytes":8 << 20,
+                "storage_queue":1,"runtime_identity":"test","checkpoint_queues":checkpoint_queues,
+            });
+            PlayerRuntime::new(&serde_json::to_vec(&config).unwrap()).unwrap()
+        };
+        let [first, second] = &games[..] else { panic!("two fixture games") };
+        let mode = Submission::CurriculumWave;
+        assert!(make_runtime(false).submit_inner(vec![first.clone()], mode).is_err());
+        let runtime = make_runtime(true);
+        assert!(runtime.submit_inner(vec![], mode).is_err());
+        let mut legacy = first.clone();
+        legacy.learner_viewers = None;
+        legacy.learner_viewer = Some(1);
+        legacy.native_training = None;
+        assert!(runtime.submit_inner(vec![legacy], mode).is_err());
+
+        let writer = game::storage::rollout::RolloutWriter::with_actor_journals(
+            runtime.storage.clone(), 64 << 20, 1, false,
+        ).unwrap();
+        let (send, mut receive) = mpsc::unbounded_channel();
+        {
+            let mut life = runtime.life.lock().unwrap();
+            life.started = true;
+            life.senders.push(send);
+        }
+        let next_game = |receive: &mut mpsc::UnboundedReceiver<_>| {
+            let ScheduledWork::Game(work) = receive.try_recv().unwrap() else { panic!("training game") };
+            assert!(work.journal.is_none() && work.prejoin.is_none());
+            work.spec.episode
+        };
+        runtime.submit_inner(vec![first.clone()], mode).unwrap();
+        assert_eq!(next_game(&mut receive), first.episode);
+        let failure = runtime.submit_inner(vec![second.clone()], mode).unwrap_err();
+        assert!(failure.to_string().contains("preceding native wave has not settled"));
+        assert!(receive.try_recv().is_err());
+        assert_eq!(runtime.shared.submitted.load(Ordering::Acquire), 1);
+        runtime.shared.done.lock().unwrap().completed = 1;
+        assert!(runtime.submit_inner(vec![first.clone()], mode).is_err());
+        runtime.submit_inner(vec![second.clone()], mode).unwrap();
+        assert_eq!(next_game(&mut receive), second.episode);
+        assert_eq!(runtime.shared.submitted.load(Ordering::Acquire), 2);
+        assert!(runtime.storage.native_rollout_active());
+        drop(writer);
     }
 
     #[test]

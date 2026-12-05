@@ -617,3 +617,53 @@ def test_cold_requires_applicable_pure_protection_outside_latest_pool(tmp_path, 
     finally:
         for loan in loans: loan.close()
         pool.close()
+
+
+@pytest.mark.parametrize('version,generation,removed,protected', [
+    ('2', 2, 'inference.json', True),
+    ('2', 2, 'weights.pt', True),
+    ('2', 2, 'resume.json', False),
+    ('2', 1, 'weights.pt', False),
+    ('1', 2, 'weights.pt', False),
+    (None, 2, 'weights.pt', False),
+])
+def test_fixed_generation_checkpoint_remains_rankable_outside_latest_and_pool(
+        tmp_path, monkeypatch, version, generation, removed, protected):
+    import traceback
+    from dataclasses import asdict
+
+    from gf_common.refresh_heuristic import RefreshOptions
+    from gf_common.training_opponents import parse_training_opponents
+    from gf_training import rust_player_retention as retention
+
+    spec = {'schema_version': 6}
+    if version == '2':
+        spec['training_opponents'] = parse_training_opponents({'version': version,
+            'generation_interval_updates': 2, 'weights': {'self': '0.5', 'gen-1': '0.5'}}, hpo6=True)
+    elif version == '1':
+        spec['training_opponents'] = parse_training_opponents({'version': version,
+            'preset': 'mixed-refresh-16-v1', 'refresh': asdict(RefreshOptions())}, hpo6=True)
+    control, state, registry, pool, _ = _artifact_inventory_data(tmp_path, hpo=True,
+        deleted_name=removed, deleted_generation=generation, count=5)
+    state['effective_config'] = {'hpo_spec': spec}
+    operating = {'resume_latest': 2, 'inference_latest': 2, 'inference_periodic_decisions': 10000}
+    monkeypatch.setattr(retention, '_retirement_history_data', lambda *a, **k: None)
+    loans = []
+    try:
+        if protected:
+            with pytest.raises(ContractError, match='required artifact') as rejected:
+                retention.audit_artifact_files(control, state, {}, registry, pool, loans, pool.deadline,
+                    hpo=True, operating=operating)
+            traceback.clear_frames(rejected.value.__traceback__)
+        else:
+            retention.audit_artifact_files(control, state, {}, registry, pool, loans, pool.deadline,
+                hpo=True, operating=operating)
+    finally:
+        for loan in loans: loan.close()
+        pool.close()
+
+    live = retention.protected_files(records(5), registry, generation=4, operating=operating,
+        curriculum=spec.get('training_opponents'))
+    assert live[1] == set()
+    assert live[2] == ({'inference.json', 'weights.pt'} if version == '2' else set())
+    assert live[3] == live[4] == {'inference.json', 'weights.pt', 'resume.json', 'resume.pt'}

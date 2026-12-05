@@ -1865,6 +1865,17 @@ runtime compatibility are deferred to Phase 9. LightGBM adds no runtime dependen
 
 ## MLP PPO, generations and fixed datasets
 
+Native HPO6 can declare a version 2 training-opponent curriculum. Its outer
+update schedule pins each game's opponent, checkpoint source update and
+learning viewers. The Rust actor records the two participant projections.
+The sealed Source selects both trajectories for self play and only the current
+policy seat for other opponents. An immutable checkpoint can back multiple
+logical roles. The selected viewer and source update remain part of every
+training and replay audit. Checkpoint-specific queues share the existing Torch
+serving recipes and participant-local RNG/sequence rules. Live validation
+parks the trainer and lends an isolated evaluator access to frozen weights
+under the original supervisor. [Design and verification status](adr/0121-hpo6-training-opponents-and-live-validation.md)
+
 [ADR0008](adr/0008-mlp-ppo-generations-and-fixed-data.md) pins the complete v1
 recipe. `gf_models.mlp` owns CPU categorical inference and public inference
 artifacts. Actor uses the common public-aggregate encoder with CPU signed log1p

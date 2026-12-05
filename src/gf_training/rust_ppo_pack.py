@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -55,8 +56,28 @@ def check_sealed_pack(descriptor_raw: bytes, database: OriginalFile, *,
     return observed
 
 
+def _check_resident_wave_report(connection: sqlite3.Connection, manifest: Json, budget: Any, *,
+                                max_source_file_bytes: int) -> None:
+    size = connection.execute("SELECT length(data) FROM controls WHERE name='report.json'").fetchone()
+    if size is None or not 0 < size[0] <= max_source_file_bytes:
+        raise ContractError('sealed original report exceeds the pinned Source file bound')
+    with budget.reserve(32 * size[0]):
+        raw, = connection.execute("SELECT data FROM controls WHERE name='report.json'").fetchone()
+        if hashlib.sha256(raw).hexdigest() != manifest['report_sha256']:
+            raise ContractError('sealed original report bytes differ from the writer receipt')
+        report = parse_json(raw, limit=max_source_file_bytes)
+        games = len(manifest['episodes'])
+        if (integer(report['schema_version'], 1, 1) != 1 or report['healthy'] is not True
+                or report['comparison_valid'] is not True or report['episodes'] != manifest['episodes']
+                or any(integer(report[key], games, games) != games for key in
+                    ('planned_games', 'recorded_games', 'natural_denominator'))):
+            raise ContractError('sealed original report differs from the completed resident wave cohort')
+
+
 def verify_saved_pack(path: Path, expected: Json, *, run_id: str, manifest_sha256: str,
-                      deadline: float, budget: Any, verify_hashes: bool | None = None) -> Json:
+                      deadline: float, budget: Any, verify_hashes: bool | None = None,
+                      audit_manifest: Callable[[Json], None] | None = None,
+                      max_source_file_bytes: int | None = None) -> Json:
     """Verify committed saved evidence under the caller's actual workspace."""
     witness = validate_pack_verification(expected, run_id=run_id)
     with budget.reserve(2 * 64 * 1024):
@@ -78,6 +99,20 @@ def verify_saved_pack(path: Path, expected: Json, *, run_id: str, manifest_sha25
                         verify_hashes=verify_hashes_enabled() if verify_hashes is None else verify_hashes)
                     with closing(sqlite3.connect(f'file:/proc/self/fd/{database.fd}?mode=ro', uri=True)) as connection:
                         seal = metadata(connection, sealed=True)['seal']
+                        if audit_manifest is not None:
+                            limit = integer(max_source_file_bytes, 1)
+                            size = connection.execute("SELECT length(data) FROM controls WHERE name='manifest.json'").fetchone()
+                            if size is None or not 0 < size[0] <= limit:
+                                raise ContractError('sealed v2 collection manifest exceeds the pinned Source file bound')
+                            with budget.reserve(32 * size[0]):
+                                manifest_raw, = connection.execute(
+                                    "SELECT data FROM controls WHERE name='manifest.json'").fetchone()
+                                if hashlib.sha256(manifest_raw).hexdigest() != manifest_sha256:
+                                    raise ContractError('sealed v2 manifest bytes differ from the writer receipt')
+                                manifest = parse_json(manifest_raw, limit=limit)
+                                if 'resident_waves' in manifest:
+                                    _check_resident_wave_report(connection, manifest, budget, max_source_file_bytes=limit)
+                                audit_manifest(manifest)
                     if seal != {'schema_version': 1, 'run_id': run_id, 'seal_id': witness['seal_id'],
                                 'logical_sha256': witness['logical_sha256']}:
                         raise ContractError('sealed PPO database metadata differs from the writer receipt')

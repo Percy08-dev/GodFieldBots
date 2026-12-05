@@ -28,6 +28,7 @@ from gf_common.hpo_checkpoint_evaluation import (
     normalize_evaluation_opponent,
 )
 from gf_common.refresh_heuristic import parse_refresh_options
+from gf_common.schedule import episode_seats
 
 if TYPE_CHECKING:
     from gf_common.structured import ActionConfigV2
@@ -52,6 +53,8 @@ FINAL_VALIDATION = GameCollectionRole('ppo-final-validation', 'validation', 64, 
 @dataclass(frozen=True)
 class HpoCollectionRole(GameCollectionRole):
     """Explicit variable-size exploratory role; no formal/final authority."""
+
+    schedule_schema: int = 4
 
 
 @dataclass(frozen=True)
@@ -84,12 +87,24 @@ def hpo_evaluation_role(games: int) -> HpoEvaluationRole:
     return HpoEvaluationRole('hpo-evaluation', 'validation', games, HPO_EVALUATION_LINKAGE_KEYS)
 
 
-def hpo_batch_role(games: int) -> HpoCollectionRole:
-    integer(games, 8, 65536)
-    if games % 8:
+def hpo_batch_role(games: int, *, explicit: bool = False) -> HpoCollectionRole:
+    integer(games, 1 if explicit else 8, 65536)
+    if not explicit and games % 8:
         raise ContractError('HPO collection games must preserve four opponent pairs')
     return HpoCollectionRole('hpo-ppo-batch', 'train', games,
-        PPO_BATCH.linkage_keys | {'selection_context'})
+        PPO_BATCH.linkage_keys | {'selection_context'}, 5 if explicit else 4)
+
+
+def hpo_recipe_role(recipe: Json) -> HpoCollectionRole:
+    return hpo_batch_role(recipe['collection_games'], explicit=recipe.get('version') == 'hpo-ppo-v2')
+
+
+def training_policy_label(label: str, *, run_id: str, checkpoint: str) -> str:
+    """Schedule alias for one committed policy while preserving its Journal label."""
+    generation = Path(checkpoint).name
+    if not generation.isascii() or not generation.isdigit():
+        raise ContractError('v2 training policy requires a committed update directory')
+    return f'hpo-training-v2-{digest({"policy": label, "run_id": run_id, "generation": int(generation)})}'
 PROJECTION_KEYS = {'recipe', 'parent_config_sha256', 'parent_config_inputs_sha256', 'projected_config_sha256'}
 INVOCATION_KEYS = {'started_unix', 'started_monotonic', 'caller_deadline_monotonic',
     'admission_deadline_monotonic', 'execution_deadline_monotonic', 'wall_deadline_monotonic'}
@@ -127,7 +142,7 @@ def checked_role(role: GameCollectionRole) -> GameCollectionRole:
             raise ContractError('closed HPO evaluation role required')
         return role
     if type(role) is HpoCollectionRole:
-        if role != hpo_batch_role(role.games):
+        if role != hpo_batch_role(role.games, explicit=role.schedule_schema == 5):
             raise ContractError('closed HPO collection role required')
         return role
     if role is not PPO_BATCH and role is not FINAL_VALIDATION:
@@ -170,7 +185,7 @@ def checked_linkage(value: Any, *, role: GameCollectionRole, schedule: list[Json
             name = spec['episode_id']
             if name in seats:
                 raise ContractError('duplicate original collection episode')
-            seats[name] = integer(spec.get('learner_viewer'), 1, 2)
+            seats[name] = episode_seats(spec, schema=role.schedule_schema if type(role) is HpoCollectionRole else 4)
     if (len(seats) != role.games or type(raw['learner_seats']) is not dict
             or canonical(raw['learner_seats']) != canonical(seats)
             or raw['schedule_digest'] != digest(schedule) or raw['policy_registry_digest'] != digest(registry)):

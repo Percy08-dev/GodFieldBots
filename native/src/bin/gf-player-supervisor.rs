@@ -16,6 +16,8 @@ use process::*;
 mod namespace;
 #[path = "gf_player_supervisor/records.rs"]
 mod records;
+#[path = "../hpo_training_opponents.rs"]
+mod hpo_training_opponents;
 #[path = "../python_formatter.rs"]
 mod python_formatter;
 
@@ -24,6 +26,9 @@ mod packet;
 
 #[path = "gf_player_supervisor/session.rs"]
 mod session;
+
+#[path = "gf_player_supervisor/live_evaluation.rs"]
+mod live_evaluation;
 
 #[cfg(feature = "allocator-mimalloc")]
 #[global_allocator]
@@ -92,6 +97,13 @@ fn deadline_from_bits(bits: &str) -> Result<(f64, Instant)> {
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--live-evaluation") {
+        if let Err(error) = live_evaluation::run_nested(&args[1..]) {
+            eprintln!("nested live evaluation supervision failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.len() == 1 && args[0] == "--build-info" {
         println!(
             "{}",

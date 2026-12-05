@@ -753,6 +753,7 @@ class GpuJob:
         self._poisoned, self._sealed = False, False
         self._receipt: TerminationReceipt | None = None
         self._ledger = _AuditedLedger(self, global_cuda_bytes, max_workers)
+        self._live_scope: Json | None = None
         self._capability = object()
         self._original_capability = self._capability
         lock._job = self
@@ -790,6 +791,8 @@ class GpuJob:
             raise ContractError('confirmed termination original resource history changed')
         services=ledger._service_retirement()
         if services!=getattr(receipt,'services',()):raise ContractError('shared termination history changed')
+        if self._live_scope is not None:
+            return receipt  # The native subreaper, not this local ledger, publishes the scoped retirement.
         path=self._lock.root/'jobs'/self.ticket/'termination.json'
         if _termination(_read(path),self._admission)!=receipt:
             raise ContractError('original confirmed durable termination receipt changed')
@@ -798,6 +801,8 @@ class GpuJob:
     def confirm_termination(self) -> TerminationReceipt:
         self._require_owner()
         if self._receipt is not None:
+            if self._live_scope is not None:
+                return self.require_confirmed_termination(self._receipt)
             path = self._lock.root / "jobs" / self.ticket / "termination.json"
             if _termination(_read(path), self._admission) != self._receipt:
                 raise ContractError("committed GPU receipt changed")
@@ -813,6 +818,12 @@ class GpuJob:
         services=ledger._service_retirement()
         self._sealed = True
         try:
+            if self._live_scope is not None:
+                self._receipt = TerminationReceipt(1, "hpo-live-evaluation-resources-v2", self.ticket,
+                    self._live_scope["global_admission_sha256"], digest(self._admission["context"]),
+                    self._admission["boot_id"], time.time(),
+                    tuple(token._proof for token in ledger._history if token._proof is not None))
+                return self._receipt
             path = self._lock.root / "jobs" / self.ticket
             if canonical(_read(path / "admission.json")) != canonical(self._admission):
                 raise ContractError("original GPU admission changed")
@@ -872,6 +883,30 @@ def admit_gpu_job(context: JobContext, *, global_cuda_bytes: int, max_workers: i
             "admission_sha256": digest(admission)}, immutable=False)
         lock._admission = admission
         return GpuJob(_ISSUER, lock, admission, global_cuda_bytes, max_workers)
+    except BaseException:
+        lock.close()
+        raise
+
+
+def borrow_live_evaluation_gpu_job(authority: Any, *, max_workers: int) -> GpuJob:
+    """The evaluation child receives only its bounded ledger and sealed launch FD."""
+    from gf_training.rust_player_supervision import LiveEvaluationAdmission
+
+    if type(authority) is not LiveEvaluationAdmission:
+        raise ContractError("authenticated scoped evaluation launch required")
+    request, original = authority.consume()
+    link = request["linkage"]
+    context = JobContext(link["campaign_id"], link["evaluation_id"], "evaluation",
+        link["left_parent"]["run_id"], link["evaluation_id"])
+    _context(asdict(context))
+    lock = _Lock.__new__(_Lock)
+    lock.file = os.fdopen(os.dup(authority.fd), "rb")
+    lock._job = None
+    lock._admission = {"ticket": original["ticket"], "boot_id": original["boot_id"], "context": asdict(context)}
+    try:
+        job = GpuJob(_ISSUER, lock, lock._admission, request["managed_cuda_bytes"], max_workers)
+        job._live_scope = {"request_sha256": authority.request_sha256, "global_admission_sha256": digest(original)}
+        return job
     except BaseException:
         lock.close()
         raise

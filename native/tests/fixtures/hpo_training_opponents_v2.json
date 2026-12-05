@@ -1,0 +1,26 @@
+{
+  "valid": [
+    {"weights":{"self":"0.5","gen-1":"0.5"},"games":4,"updates":0,"counts":[["self",4]]},
+    {"weights":{"self":"0.5","gen-1":"0.5"},"games":4,"updates":3,"counts":[["self",2],["gen-1",2]]},
+    {"weights":{"heuristic":"0.25","heuristic_refresh":"0.25","self":"0.25","gen-1":"0.25"},"games":8,"updates":1,"counts":[["heuristic",4],["heuristic_refresh",2],["self",2]]},
+    {"weights":{"heuristic":"0.25","heuristic_refresh":"0.25","self":"0.25","gen-1":"0.25"},"games":8,"updates":2,"counts":[["heuristic",2],["heuristic_refresh",2],["self",2],["gen-1",2]]},
+    {"weights":{"heuristic":"0.2","heuristic_refresh":"0.2","self":"0.4","gen-1":"0.1","gen-3":"0.1"},"games":10,"updates":0,"counts":[["heuristic",2],["heuristic_refresh",2],["self",6]]},
+    {"weights":{"heuristic":"0.2","heuristic_refresh":"0.2","self":"0.4","gen-1":"0.1","gen-3":"0.1"},"games":10,"updates":3,"counts":[["heuristic",2],["heuristic_refresh",2],["self",5],["gen-1",1]]},
+    {"weights":{"heuristic":"0.2","heuristic_refresh":"0.2","self":"0.4","gen-1":"0.1","gen-3":"0.1"},"games":10,"updates":7,"counts":[["heuristic",2],["heuristic_refresh",2],["self",4],["gen-1",1],["gen-3",1]]},
+    {"weights":{"heuristic":"0.49999999999999999999","self":"0.50000000000000000001"},"games":1,"updates":0,"counts":[["self",1]]},
+    {"weights":{"gen-10":"0.5","gen-2":"0.5"},"games":1,"updates":20,"counts":[["gen-2",1]]}
+  ],
+  "invalid": [
+    {},
+    {"self":"0.5","heuristic":"0.50000000000000000001"},
+    {"self":"1","random":"0"},
+    {"self":"1","gen-0":"0"},
+    {"self":"1","gen-01":"0"},
+    {"self":"1","gen-١":"0"},
+    {"self":"1","heuristic":"NaN"},
+    {"self":"1","heuristic":"-0.1"},
+    {"self":"1.1","heuristic":"0"},
+    {"self":"1","heuristic":true},
+    {"self":"0.50","heuristic":"0.5"}
+  ]
+}
