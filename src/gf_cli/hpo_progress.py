@@ -123,7 +123,7 @@ def render(value: Json) -> str:
         collection = _campaign_collection(snapshot)
         ended, planned = snapshot.get('batch_games_ended'), snapshot.get('batch_games_planned')
         generation = snapshot.get('evaluation_generation')
-        if generation is not None:
+        if snapshot['phase'] == 'evaluate' and generation is not None:
             kind = snapshot.get('evaluation_kind') or 'evaluation'
             archived = snapshot.get('evaluation_games_archived')
             transient = f' {kind} G{generation} archived={archived}/{snapshot.get("evaluation_games_planned")}'

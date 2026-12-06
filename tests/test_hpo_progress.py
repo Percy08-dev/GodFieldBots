@@ -68,6 +68,29 @@ def test_native_campaign_progress_does_not_carry_rates_to_another_commit(tmp_pat
     assert 'inference decisions/s' not in render(progress)
 
 
+def test_native_campaign_progress_shows_training_batch_after_evaluation(tmp_path):
+    from gf_cli.hpo_progress import campaign_publisher, read_progress, render
+
+    path = tmp_path / 'campaign'
+    with CampaignStore(path, mode='fresh', max_owned_bytes=8 * 1024**2) as store:
+        publish = campaign_publisher(store, mode='off')
+        publish({'run_id': 'r1', 'phase': 'evaluate', 'evaluation_generation': 50,
+                 'evaluation_kind': 'checkpoint', 'evaluation_games_archived': 4,
+                 'evaluation_games_planned': 4})
+        assert 'checkpoint G50 archived=4/4' in render(read_progress(path))
+
+        publish({'phase': 'collect', 'batch_games_ended': 1, 'batch_games_planned': 256,
+                 'evaluation_games_archived': None, 'evaluation_games_planned': None})
+        collected = read_progress(path)
+        assert collected['snapshot']['evaluation_generation'] == 50
+        assert 'collect running batch ended=1/256' in render(collected)
+
+        publish({'phase': 'update', 'batch_games_ended': 256})
+        updated = read_progress(path)
+        assert updated['snapshot']['evaluation_generation'] == 50
+        assert 'update running batch ended=256/256' in render(updated)
+
+
 def test_native_campaign_progress_reports_stale_as_last_observation(tmp_path, monkeypatch):
     from gf_cli.hpo_progress import campaign_publisher, read_progress, render
 
