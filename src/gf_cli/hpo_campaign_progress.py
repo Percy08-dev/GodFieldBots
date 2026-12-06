@@ -1,4 +1,4 @@
-"""Read-only chart inputs for an original Native HPO6 campaign."""
+"""Read-only progress records for an original Native HPO6 campaign."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from gf_cli.hpo_progress_records import (
     _READ_ERRORS,
     CommittedScalarHistory,
     ScalarUpdate,
+    _read_collection_progress,
     _read_generation,
     _record_scan,
     _run_state,
@@ -26,7 +27,7 @@ from gf_common.hpo_storage import safe_storage_path
 from gf_common.rust_player import hex_identity, validate_campaign_awaiting, validate_campaign_cursor
 from gf_common.schedule import serialize_schedule
 from gf_common.validation import result as validate_outcome
-from gf_models.structured_sealed import checksum
+from gf_models.structured_sealed import SealedScan, checksum
 
 # Campaign receipt JSON includes only controls and terminal projections.
 _RECORD_BYTES = 16 * 1024**2
@@ -111,27 +112,13 @@ class _History:
     evaluations: dict[tuple[str, int], ScalarUpdate] = field(default_factory=dict)
 
 
-class CampaignScalarHistory:
-    """One dashboard's verified parents, update suffixes and complete evaluation receipts."""
-
+class _CampaignBinding:
     def __init__(self, root: Path, campaign: Json) -> None:
         self.root, self.campaign = root.absolute(), campaign
         self.config = campaign['effective_config']
         self.parent_root = Path(self.config['storage']['parent_root'])
-        self.games = tuple(self.config['evaluation_game_seeds'])
         self.target = integer(self.config['operating']['max_updates'], 1)
         self.budget = integer(self.config['decision_budget'], 1)
-        schedule = self.config['operating'].get('checkpoint_evaluation') or {}
-        self.steps = tuple(integer(step, 0, self.target) for step in schedule.get('updates', ())) if schedule.get('enabled') else ()
-        curriculum = self.config.get('training_opponents') or {}
-        self._live_interval = (integer(curriculum['generation_interval_updates'], 1)
-                               if curriculum.get('version') == '2' else None)
-        self._histories: dict[str, tuple[CampaignParent, _History]] = {}
-        self._last_parent: CampaignParent | None = None
-        self._idle_key: tuple[str | None, int, int, int] | None = None
-        self._idle_scan: Generator[tuple[CampaignParent, Json] | None] | None = None
-        self._idle_parent: CampaignParent | None = None
-        self._idle_retry = 0.
 
     def _proposal(self, number: int, seed: int) -> tuple[Path, str, str]:
         if integer(seed) not in self.config['learning_seeds']:
@@ -156,23 +143,6 @@ class CampaignScalarHistory:
         return CampaignParent(number, seed, run_id, checksum(row['config_sha256']),
                               checksum(row['runtime_binding_sha256']), proposal_sha, settings_sha)
 
-    def _training(self, folder: Path) -> tuple[Json, str]:
-        from gf_training.rust_player_evaluation import validate_seed_training
-
-        row, sha = _control(self.root, folder / 'training.json')
-        validate_seed_training(row)
-        if row['used_decisions'] != self.budget:
-            raise ContractError('dashboard final training did not reach its decision budget')
-        return row, sha
-
-    def _boundary(self, folder: Path, number: int) -> tuple[Json, str]:
-        row, sha = _control(self.root, folder / 'checkpoint-evaluations' / str(number) / 'checkpoint.json')
-        _shape(row, 'hpo-checkpoint-boundary')
-        if (row['conditions_sha256'] != self.campaign['conditions_sha256'] or row['generation'] != number
-                or row['decision_budget'] != self.budget):
-            raise ContractError('dashboard checkpoint boundary differs from original conditions')
-        return row, sha
-
     def _current(self) -> tuple[CampaignParent | None, str | None]:
         # Pin the original workspace across an atomically replaced supervision cursor.
         _control(self.root, self.root / 'campaign.json', expected=self.campaign['manifest_file_sha256'])
@@ -196,6 +166,93 @@ class CampaignScalarHistory:
                 raise ContractError('dashboard awaiting record differs from its original cursor')
             return self._parent(row['proposal_no'], row['learning_seed'], row), cursor_sha
         return None, cursor_sha
+
+    def _bound_state(self, parent: CampaignParent, scan: SealedScan) -> Json:
+        state = _run_state(self.parent_root / parent.run_id, scan)
+        spec = state['effective_config']['hpo_spec']
+        if (state['run_id'] != parent.run_id or state['seed'] != parent.seed
+                or state['config_sha256'] != parent.config_sha or state['runtime_binding_sha256'] != parent.runtime_sha
+                or state['model_id'] != self.config['model_id']
+                or spec['campaign_config_sha256'] != self.campaign['loaded_config_sha256']
+                or spec['effective_settings_sha256'] != parent.settings_sha
+                or spec['decision_budget'] != self.budget
+                or state['effective_config']['training']['max_updates'] != self.target):
+            raise ContractError('Run5 differs from its original campaign, proposal or training record')
+        return state
+
+
+class CampaignCollectionProgress:
+    """Recover one verified active-parent commit for an older campaign publisher."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._binding: _CampaignBinding | None = None
+        self._commit: tuple[tuple[str, int, int, int, int], Json] | None = None
+
+    def read(self, snapshot: Json) -> Json | None:
+        run, proposal, seed = (snapshot.get(field) for field in ('run_id', 'proposal_no', 'seed'))
+        number, used = snapshot.get('committed_updates'), snapshot.get('committed_used')
+        if (type(run) is not str or type(proposal) is not int or seed is None
+                or number is None or number <= 0 or used is None):
+            return None
+        key = run, proposal, seed, number, used
+        if self._commit is not None and self._commit[0] == key:
+            return self._commit[1]
+        if snapshot.get('status') != 'running':
+            return None
+        try:
+            if self._binding is None:
+                campaign = read_native_campaign(self.root)
+                if campaign is None:
+                    return None
+                self._binding = _CampaignBinding(self.root, campaign)
+            parent, _ = self._binding._current()
+            if parent is None or (parent.run_id, parent.proposal, parent.seed) != (run, proposal, seed):
+                return None
+            scan = _record_scan()
+            state = self._binding._bound_state(parent, scan)
+            facts = _read_collection_progress(self._binding.parent_root / parent.run_id, state, number, used, scan)
+        except _READ_ERRORS:
+            return None
+        if facts is not None:
+            self._commit = key, facts
+        return facts
+
+
+class CampaignScalarHistory(_CampaignBinding):
+    """One dashboard's verified parents, update suffixes and complete evaluation receipts."""
+
+    def __init__(self, root: Path, campaign: Json) -> None:
+        super().__init__(root, campaign)
+        self.games = tuple(self.config['evaluation_game_seeds'])
+        schedule = self.config['operating'].get('checkpoint_evaluation') or {}
+        self.steps = tuple(integer(step, 0, self.target) for step in schedule.get('updates', ())) if schedule.get('enabled') else ()
+        curriculum = self.config.get('training_opponents') or {}
+        self._live_interval = (integer(curriculum['generation_interval_updates'], 1)
+                               if curriculum.get('version') == '2' else None)
+        self._histories: dict[str, tuple[CampaignParent, _History]] = {}
+        self._last_parent: CampaignParent | None = None
+        self._idle_key: tuple[str | None, int, int, int] | None = None
+        self._idle_scan: Generator[tuple[CampaignParent, Json] | None] | None = None
+        self._idle_parent: CampaignParent | None = None
+        self._idle_retry = 0.
+
+    def _training(self, folder: Path) -> tuple[Json, str]:
+        from gf_training.rust_player_evaluation import validate_seed_training
+
+        row, sha = _control(self.root, folder / 'training.json')
+        validate_seed_training(row)
+        if row['used_decisions'] != self.budget:
+            raise ContractError('dashboard final training did not reach its decision budget')
+        return row, sha
+
+    def _boundary(self, folder: Path, number: int) -> tuple[Json, str]:
+        row, sha = _control(self.root, folder / 'checkpoint-evaluations' / str(number) / 'checkpoint.json')
+        _shape(row, 'hpo-checkpoint-boundary')
+        if (row['conditions_sha256'] != self.campaign['conditions_sha256'] or row['generation'] != number
+                or row['decision_budget'] != self.budget):
+            raise ContractError('dashboard checkpoint boundary differs from original conditions')
+        return row, sha
 
     def _retired_candidates(self, directory: Path) -> Generator[tuple[CampaignParent, Json] | None]:
         numbers = []
@@ -313,16 +370,7 @@ class CampaignScalarHistory:
     def _read(self, parent: CampaignParent, *, retired: Json | None = None) -> list[ScalarUpdate] | None:
         directory = self.parent_root / parent.run_id
         scan = _record_scan()
-        state = _run_state(directory, scan)
-        spec = state['effective_config']['hpo_spec']
-        if (state['run_id'] != parent.run_id or state['seed'] != parent.seed
-                or state['config_sha256'] != parent.config_sha or state['runtime_binding_sha256'] != parent.runtime_sha
-                or state['model_id'] != self.config['model_id']
-                or spec['campaign_config_sha256'] != self.campaign['loaded_config_sha256']
-                or spec['effective_settings_sha256'] != parent.settings_sha
-                or spec['decision_budget'] != self.budget
-                or state['effective_config']['training']['max_updates'] != self.target):
-            raise ContractError('dashboard Run5 differs from its original campaign, proposal or training record')
+        state = self._bound_state(parent, scan)
         known = self._histories.get(parent.run_id)
         if known is None:
             history = _History(CommittedScalarHistory(directory, evaluation_steps=self.steps,

@@ -48,7 +48,7 @@ class HistoryFiles:
         (self.root / path).write_bytes(data)
         return sha256(data).hexdigest()
 
-    def generation(self, n, parent_sha, *, update_parent=None, learning_diagnostics=None):
+    def generation(self, n, parent_sha, *, update_parent=None, learning_diagnostics=None, game_actions=None):
         update_sha = None
         if n:
             metrics = {'total_loss': n / 10, 'policy_loss': -.03, 'value_mse': .4,
@@ -59,12 +59,15 @@ class HistoryFiles:
                     'pre_clip_grad_norm_max': 17, 'learning_rate': .001}
             if learning_diagnostics is not None:
                 metrics['learning_diagnostics'] = learning_diagnostics
-            data = encode_update({
+            update = {
                 'schema_version': 8, 'status': 'complete', 'run_id': self.root.name, 'model_id': 'mlp',
                 'generation': n, 'parent_sha256': update_parent or parent_sha,
                 'metrics': metrics, 'collection_seconds': 3.4, 'update_seconds': 1.2, 'actual_games': 5,
                 'used_decisions': 2,
-            }, compressed=self.compressed)
+            }
+            if game_actions is not None:
+                update['source_proof'] = {'accepted_decisions': game_actions}
+            data = encode_update(update, compressed=self.compressed)
             path = self.root / 'updates' / update_name(n, compressed=self.compressed)
             path.write_bytes(data)
             update_sha = sha256(data).hexdigest()
@@ -83,9 +86,9 @@ class HistoryFiles:
         self.state.update(updates=n, generation_sha256=self.hashes[n])
         self.write('run.json', self.state)
 
-    def add(self, n, *, publish=True, update_parent=None, learning_diagnostics=None):
+    def add(self, n, *, publish=True, update_parent=None, learning_diagnostics=None, game_actions=None):
         self.hashes[n] = self.generation(n, self.hashes[n - 1], update_parent=update_parent,
-            learning_diagnostics=learning_diagnostics)
+            learning_diagnostics=learning_diagnostics, game_actions=game_actions)
         self.commit_pointer(n, publish=publish)
 
 
@@ -546,7 +549,7 @@ class CampaignFiles:
     other_id = '83355bf4-1cf3-43c3-94be-9dae91de7290'
     game_seed = '10000000-0000-0000-0000-000000000001'
 
-    def __init__(self, tmp_path, *, budget=500, generation_interval=None):
+    def __init__(self, tmp_path, *, budget=500, generation_interval=None, compressed=False):
         self.seats = {'eval-p000000-seat0': 1, 'eval-p000000-seat1': 2}
         self.root = tmp_path / 'campaign'
         self.root.mkdir()
@@ -566,7 +569,7 @@ class CampaignFiles:
         self.put('campaign.json', {'schema_version': 1, 'kind': 'hpo-campaign', 'campaign_id': self.campaign_id,
             'loaded_config_sha256': self.loaded_sha, 'effective_config': self.config,
             'conditions': conditions, 'conditions_sha256': self.conditions_sha})
-        self.parent = self.new_run(self.run_id)
+        self.parent = self.new_run(self.run_id, compressed=compressed)
         self.select(self.parent)
         self.snapshot(self.parent)
 
@@ -577,8 +580,8 @@ class CampaignFiles:
         full.write_bytes(raw)
         return sha256(raw).hexdigest()
 
-    def new_run(self, run_id):
-        return HistoryFiles(self.root.parent / run_id, compressed=False, campaign_sha=self.loaded_sha,
+    def new_run(self, run_id, *, compressed=False):
+        return HistoryFiles(self.root.parent / run_id, compressed=compressed, campaign_sha=self.loaded_sha,
                             budget=self.config['decision_budget'])
 
     def select(self, run, *, proposal=0):
@@ -796,6 +799,97 @@ def test_campaign_history_after_host_retires_requires_linked_generation(tmp_path
     assert transient.step == 1
     assert transient.rows == []
     assert 'Last verified' in transient.markdown
+
+
+@pytest.mark.parametrize('legacy_field', [{}, {'latest_actual_inference_decisions': None}])
+def test_campaign_watch_reads_one_verified_legacy_update_for_text(tmp_path, legacy_field):
+    import json
+
+    from gf_cli.hpo_progress import watch
+
+    files = CampaignFiles(tmp_path, compressed=True)
+    expanded = {'schema_version': 1, 'update': {'progress/inference_decisions': 51}, 'epochs': [], 'opponents': {}}
+    files.parent.add(1)
+    files.parent.add(2, learning_diagnostics=expanded, game_actions=68)
+    (files.parent.root / 'generations/000001.json').unlink()
+    (files.parent.root / 'updates' / update_name(1, compressed=True)).unlink()
+    files.snapshot(files.parent, committed_updates=2, committed_used=4, **legacy_field)
+    output = io.StringIO()
+    assert asyncio.run(watch(files.root, once=True, output=output)) == 0
+    assert 'last collect=3.40s 1.47 games/s, 20.00 actions/s, 15.00 inference decisions/s' in output.getvalue()
+
+    output = io.StringIO()
+    assert asyncio.run(watch(files.root, once=True, as_json=True, output=output)) == 0
+    snapshot = json.loads(output.getvalue())['snapshot']
+    assert snapshot.get('latest_actual_inference_decisions') is None
+    assert 'latest_durations' not in snapshot
+
+
+def test_campaign_watch_legacy_updates_without_inference_still_show_available_rates(tmp_path):
+    from gf_cli.hpo_progress import watch
+
+    files = CampaignFiles(tmp_path)
+    files.parent.add(1, game_actions=68)
+    files.snapshot(files.parent, committed_updates=1, committed_used=2)
+    output = io.StringIO()
+    asyncio.run(watch(files.root, once=True, output=output))
+    assert 'last collect=3.40s 1.47 games/s, 20.00 actions/s' in output.getvalue()
+    assert 'inference decisions/s' not in output.getvalue()
+
+
+@pytest.mark.parametrize('fault', ['run', 'proposal', 'seed', 'generation', 'used', 'gap',
+                                  'update-parent', 'update-hash', 'ahead-of-run'])
+def test_campaign_watch_does_not_mix_legacy_updates_or_parents(tmp_path, fault):
+    from gf_cli.hpo_progress import watch
+
+    files = CampaignFiles(tmp_path)
+    expanded = {'schema_version': 1, 'update': {'progress/inference_decisions': 51}, 'epochs': [], 'opponents': {}}
+    files.parent.add(1, learning_diagnostics=expanded, game_actions=68,
+        publish=fault != 'ahead-of-run', update_parent='a' * 64 if fault == 'update-parent' else None)
+    snapshot_parent = files.new_run(files.other_id) if fault == 'run' else files.parent
+    if fault == 'gap':
+        files.select(None)
+    elif fault == 'update-hash':
+        (files.parent.root / 'updates' / update_name(1, compressed=False)).write_bytes(b'{}')
+    files.snapshot(snapshot_parent, proposal=int(fault == 'proposal'),
+        **({'seed': 18} if fault == 'seed' else {}),
+        committed_updates=2 if fault == 'generation' else 1, committed_used=3 if fault == 'used' else 2,
+        latest_durations={'collection_seconds': 3.4}, latest_actual_games=5, latest_actual_game_actions=68)
+    output = io.StringIO()
+    asyncio.run(watch(files.root, once=True, output=output))
+    assert '1.47 games/s, 20.00 actions/s' in output.getvalue()
+    assert 'inference decisions/s' not in output.getvalue()
+
+
+def test_campaign_watch_retries_transient_legacy_miss_and_caches_one_exact_commit(tmp_path, monkeypatch):
+    from gf_cli import hpo_progress
+
+    files = CampaignFiles(tmp_path)
+    expanded = {'schema_version': 1, 'update': {'progress/inference_decisions': 51}, 'epochs': [], 'opponents': {}}
+    files.parent.add(1, learning_diagnostics=expanded)
+    files.snapshot(files.parent, committed_updates=1, committed_used=2)
+    path = files.parent.root / 'updates' / update_name(1, compressed=False)
+    data = path.read_bytes()
+    path.unlink()
+    output = io.StringIO()
+
+    async def next_poll(_interval):
+        count = len(output.getvalue().splitlines())
+        if count == 1:
+            path.write_bytes(data)
+        elif count == 2:
+            path.unlink()
+            files.select(None)
+        elif count == 3:
+            files.snapshot(files.parent, committed_updates=2, committed_used=4)
+        else:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(hpo_progress.asyncio, 'sleep', next_poll)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(hpo_progress.watch(files.root, output=output, tensorboard=False))
+    assert ['15.00 inference decisions/s' in line for line in output.getvalue().splitlines()] == [
+        False, True, True, False]
 
 
 def test_campaign_interactive_watch_starts_before_parent_exists(tmp_path, monkeypatch):

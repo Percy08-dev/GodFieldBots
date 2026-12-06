@@ -154,6 +154,43 @@ def _read_update(
     return update
 
 
+def _matches_latest(root: Path, number: int, sha: str, scan: SealedScan) -> bool:
+    path = root / 'latest.json'
+    safe_storage_path(path)
+    latest = scan.object(path)
+    return type(latest.get('generation')) is int and latest == {'generation': number, 'sha256': sha}
+
+
+def _read_collection_progress(root: Path, state: Json, number: int, used: int, scan: SealedScan) -> Json | None:
+    effective = state['effective_config']
+    if (integer(state['updates'], 0, effective['training']['max_updates']) != number
+            or state['generation_sha256'] is None):
+        return None
+    sha = checksum(state['generation_sha256'])
+    if not _matches_latest(root, number, sha, scan):
+        return None
+    generation = _read_generation(root, state, number, sha, scan)
+    if integer(generation['used_decisions'], 0, effective['hpo_spec']['decision_budget']) != used:
+        return None
+    update = _read_update(root, state, number, generation, scan)
+    if update.get('parent_sha256') != checksum(generation['parent_sha256']):
+        return None
+    proof = update.get('source_proof')
+    metrics = update.get('metrics')
+    inference = None
+    if type(metrics) is dict and 'learning_diagnostics' in metrics:
+        try:
+            expanded = checked_learning_diagnostics(metrics['learning_diagnostics'], epochs=metrics.get('epochs'))
+        except ContractError:
+            pass
+        else:
+            inference = expanded['update'].get('progress/inference_decisions')
+    return {'latest_durations': {name: update.get(name) for name in _DURATIONS},
+        'latest_actual_games': update.get('actual_games'),
+        'latest_actual_game_actions': proof.get('accepted_decisions') if type(proof) is dict else None,
+        'latest_actual_inference_decisions': inference}
+
+
 @dataclass(frozen=True)
 class ScalarUpdate:
     step: int
@@ -212,10 +249,7 @@ class CommittedScalarHistory:
         effective = state['effective_config']
         number = integer(state['updates'], 0, effective['training']['max_updates'])
         sha = checksum(state['generation_sha256'])
-        latest_path = self.root / 'latest.json'
-        safe_storage_path(latest_path)
-        latest = scan.object(latest_path)
-        if type(latest.get('generation')) is not int or latest != {'generation': number, 'sha256': sha}:
+        if not _matches_latest(self.root, number, sha, scan):
             return None
         head = (state['run_id'], state['config_sha256'], number, sha)
         prior = self._head

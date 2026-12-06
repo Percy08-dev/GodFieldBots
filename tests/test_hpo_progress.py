@@ -23,7 +23,10 @@ def test_native_campaign_progress_crosses_host_boundary_and_remains_optional(tmp
                  'committed_used': 0, 'batch_games_ended': 2, 'batch_games_planned': 8})
         assert 'batch ended=2/8' in render(read_progress(path))
         publish({'phase': 'save', 'committed_updates': 1, 'committed_used': 10,
-                 'latest_metrics': {'total_loss': 1.}})
+                 'latest_metrics': {'total_loss': 1.},
+                 'latest_durations': {'collection_seconds': 4., 'update_seconds': 1.2},
+                 'latest_actual_games': 8, 'latest_actual_game_actions': 400,
+                 'latest_actual_inference_decisions': 300})
 
     with CampaignStore(path, mode='resume', max_owned_bytes=8 * 1024**2) as store:
         publish = campaign_publisher(store, mode='off', stream=stream)
@@ -35,6 +38,7 @@ def test_native_campaign_progress_crosses_host_boundary_and_remains_optional(tmp
         assert 'checkpoint G1 archived=2/4' in render(progress)
         assert 'updates=1/2' in render(progress)
         assert 'batch ended=' not in render(progress)
+        assert 'last collect=4.00s 2.00 games/s, 100.00 actions/s, 75.00 inference decisions/s' in render(progress)
 
         store._control = SimpleNamespace(_terminal=True, _require_campaign_borrower=lambda *args: None)
         with pytest.raises(ValueError, match='terminal'):
@@ -47,6 +51,21 @@ def test_native_campaign_progress_crosses_host_boundary_and_remains_optional(tmp
     publish({'phase': 'cleanup', 'status': 'failed'})
     assert read_progress(path)['snapshot'] == final['snapshot']
     assert stream.getvalue() == ''
+
+
+def test_native_campaign_progress_does_not_carry_rates_to_another_commit(tmp_path):
+    from gf_cli.hpo_progress import campaign_publisher, read_progress, render
+
+    path = tmp_path / 'campaign'
+    with CampaignStore(path, mode='fresh', max_owned_bytes=8 * 1024**2) as store:
+        publish = campaign_publisher(store, mode='off', stream=io.StringIO())
+        publish({'run_id': 'r1', 'phase': 'save', 'committed_updates': 1, 'committed_used': 10,
+            'latest_durations': {'collection_seconds': 4.}, 'latest_actual_inference_decisions': 300})
+        publish({'run_id': 'r1', 'phase': 'evaluate', 'committed_updates': 2, 'committed_used': 20,
+            'latest_durations': {'collection_seconds': 2.}})
+    progress = read_progress(path)
+    assert progress['snapshot']['latest_actual_inference_decisions'] is None
+    assert 'inference decisions/s' not in render(progress)
 
 
 def test_native_campaign_progress_reports_stale_as_last_observation(tmp_path, monkeypatch):
@@ -74,8 +93,38 @@ def test_native_campaign_plain_mode_renders_an_evaluation(tmp_path):
         publish = campaign_publisher(store, mode='plain', stream=stream)
         publish({'phase': 'evaluate', 'model': 'mlp', 'seed': 17, 'evaluation_generation': 0,
                  'evaluation_kind': 'checkpoint', 'evaluation_games_archived': 0,
-                 'evaluation_games_planned': 4})
+                 'evaluation_games_planned': 4,
+                 'latest_durations': {'collection_seconds': 8., 'update_seconds': 1.5},
+                 'latest_actual_games': 16, 'latest_actual_game_actions': 640,
+                 'latest_actual_inference_decisions': 0})
     assert 'checkpoint G0 archived=0/4' in stream.getvalue()
+    assert 'last collect=8.00s 2.00 games/s, 80.00 actions/s, 0.00 inference decisions/s' in stream.getvalue()
+    assert 'last update/save=1.50s' in stream.getvalue()
+
+
+@pytest.mark.parametrize(('seconds', 'expected_duration'), [(0., 'last collect=0.00s'), (None, ''), ('4', '')])
+def test_native_campaign_progress_omits_rates_without_positive_duration(seconds, expected_duration):
+    from gf_cli.hpo_progress import render
+
+    snapshot = {'campaign': True, 'phase': 'collect', 'status': 'running',
+        'latest_durations': {'collection_seconds': seconds}, 'latest_actual_games': 8,
+        'latest_actual_game_actions': 400, 'latest_actual_inference_decisions': 300}
+    text = render({'snapshot': snapshot, 'message': 'observation'})
+    assert ('last collect=' in text) == bool(expected_duration)
+    assert expected_duration in text
+    assert '/s' not in text
+
+
+def test_native_campaign_progress_omits_only_malformed_counts():
+    from gf_cli.hpo_progress import render
+
+    snapshot = {'campaign': True, 'phase': 'collect', 'status': 'running',
+        'latest_durations': {'collection_seconds': 4.}, 'latest_actual_games': 8,
+        'latest_actual_game_actions': -1, 'latest_actual_inference_decisions': '300'}
+    text = render({'snapshot': snapshot, 'message': 'observation'})
+    assert '2.00 games/s' in text
+    assert 'actions/s' not in text
+    assert 'inference decisions/s' not in text
 
 
 def test_live_watch_is_optional_free_read_only_even_with_lock(tmp_path):
@@ -816,7 +865,8 @@ def test_standalone_renders_only_the_available_committed_rates(games_rate, actio
         assert text.split('last collection=', 1)[1].split(' [')[0] == expected.removeprefix('last collection=')
 
 
-def test_standalone_commit_publishes_both_players_actions_after_registry_commit(tmp_path, monkeypatch):
+@pytest.mark.parametrize('standalone', [False, True])
+def test_native_commit_publishes_collection_counts_after_registry_commit(tmp_path, monkeypatch, standalone):
     import time
     from types import SimpleNamespace
 
@@ -837,8 +887,10 @@ def test_standalone_commit_publishes_both_players_actions_after_registry_commit(
     def observe(facts):
         emitted.append((recorded.copy(), facts))
 
-    owner._progress = _StandaloneTiming(observe, target=10, budget=1000)
-    update = {'collection_manifest_sha256': 'a' * 64, 'metrics': {'total_loss': .07},
+    owner._progress = _StandaloneTiming(observe, target=10, budget=1000) if standalone else observe
+    update = {'collection_manifest_sha256': 'a' * 64, 'metrics': {'total_loss': .07,
+        'learning_diagnostics': {'schema_version': 1, 'update': {'progress/inference_decisions': 300},
+                                 'epochs': [], 'opponents': {}}},
         'actual_games': 8, 'collection_seconds': 4., 'accepted_decisions': 60,
         'source_proof': {'accepted_decisions': 400}}
     assert owner.commit(tmp_path, state, None, generation=1, update=update, controls={},
@@ -846,7 +898,12 @@ def test_standalone_commit_publishes_both_players_actions_after_registry_commit(
     (published, snapshot), = emitted
     assert published == [1]
     assert snapshot['committed_used'] == 60
-    assert snapshot['last_collection_actions_per_second'] == 100.
+    if standalone:
+        assert snapshot['last_collection_actions_per_second'] == 100.
+        assert 'latest_actual_inference_decisions' not in snapshot
+    else:
+        assert snapshot['latest_actual_game_actions'] == 400
+        assert snapshot['latest_actual_inference_decisions'] == 300
 
 
 def test_bad_private_action_count_does_not_hide_valid_live_progress(tmp_path):

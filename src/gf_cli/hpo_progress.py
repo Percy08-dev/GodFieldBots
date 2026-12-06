@@ -19,6 +19,7 @@ from gf_common.domain import ContractError, Json
 from gf_common.hpo_progress import PHASES, ActiveRate, ProgressCallback, finite_number
 
 if TYPE_CHECKING:
+    from gf_cli.hpo_campaign_progress import CampaignCollectionProgress
     from gf_cli.hpo_storage import CampaignStore
     from gf_training.lineage import RunOwnership
     from gf_training.rust_player_supervision import HostControl
@@ -117,7 +118,9 @@ def render(value: Json) -> str:
     speed = f' rate={rate:.1f}/s eta={eta:.0f}s' if finite_number(rate) and finite_number(eta) else ''
     transient = f' collected-games={snapshot["transient_games"]}' if snapshot.get('transient_games') is not None else ''
     message = value['message']
+    collection = ''
     if snapshot.get('campaign') is True:
+        collection = _campaign_collection(snapshot)
         ended, planned = snapshot.get('batch_games_ended'), snapshot.get('batch_games_planned')
         generation = snapshot.get('evaluation_generation')
         if generation is not None:
@@ -138,8 +141,33 @@ def render(value: Json) -> str:
     fallback = 'campaign' if snapshot.get('campaign') is True else 'comparison'
     return (f'{model} {snapshot.get("proposal_kind") or fallback} '
         f'seed={snapshot.get("seed") if snapshot.get("seed") is not None else snapshot.get("left_seed")} '
-        f'{snapshot["phase"]} {snapshot["status"]}{committed}{transient}{speed}{loss}{pending} '
+        f'{snapshot["phase"]} {snapshot["status"]}{committed}{transient}{speed}{loss}{collection}{pending} '
         f'[{message}]')
+
+
+def _campaign_collection(snapshot: Json) -> str:
+    durations = snapshot.get('latest_durations')
+    if type(durations) is not dict:
+        return ''
+    from gf_cli.hpo_progress_records import collection_rate
+
+    seconds = durations.get('collection_seconds')
+    parts = []
+    if seconds is not None and finite_number(seconds) and seconds >= 0:
+        collect = f'last collect={seconds:.2f}s'
+        rates = []
+        for field, label in (('latest_actual_games', 'games/s'), ('latest_actual_game_actions', 'actions/s'),
+                             ('latest_actual_inference_decisions', 'inference decisions/s')):
+            rate = collection_rate(snapshot.get(field), seconds)
+            if rate is not None:
+                rates.append(f'{rate:.2f} {label}')
+        if rates:
+            collect += ' ' + ', '.join(rates)
+        parts.append(collect)
+    update = durations.get('update_seconds')
+    if update is not None and finite_number(update) and update >= 0:
+        parts.append(f'last update/save={update:.2f}s')
+    return ''.join(' ' + part for part in parts)
 
 
 def _standalone_running(live: Json | None, durable: Json | None, availability: str) -> bool:
@@ -466,6 +494,7 @@ class _StandaloneTiming:
         now = self.clock()
         snapshot = {**facts, 'invocation_elapsed_seconds': now - self.started}
         actions = snapshot.pop('latest_actual_game_actions', None)
+        snapshot.pop('latest_actual_inference_decisions', None)
         generation, used = facts.get('committed_updates'), facts.get('committed_used')
         if generation is not None and used is not None:
             update_eta = self.updates.commit(generation, now=now, budget=self.target)['eta_seconds']
@@ -497,6 +526,7 @@ def campaign_publisher(store: CampaignStore, *, mode: str, stream: TextIO | None
                 # Diagnostic carry-over only. The new host supplies the actual committed counters.
                 fields.update({key: previous.get(key) if same_commit else None for key in (
                     'latest_metrics', 'latest_durations', 'latest_actual_games', 'latest_actual_game_actions',
+                    'latest_actual_inference_decisions',
                 )})
                 fields.update(batch_games_ended=None, batch_games_planned=None, transient_games=None,
                     transient_learner_decisions=None, transient_total_game_actions=None,
@@ -562,6 +592,7 @@ async def watch(root: Path, *, interval: float = 1., once: bool = False,
     launch_dashboard = tensorboard and not (once or as_json) and output.isatty()
     dashboard: TensorBoardWatch | None = None
     campaign_dashboard = False
+    campaign_collection: CampaignCollectionProgress | None = None
     previous_line: str | None = None
     try:
         if enter:
@@ -580,7 +611,21 @@ async def watch(root: Path, *, interval: float = 1., once: bool = False,
                         and live.get('eta_seconds') is not None
                         and not _standalone_running(live, durable, value['availability'])):
                     live['eta_seconds'] = None
-            frame = json.dumps(value, allow_nan=False) if as_json else render(value)
+            if as_json:
+                frame = json.dumps(value, allow_nan=False)
+            else:
+                text_value = value
+                snapshot = value['snapshot']
+                if (snapshot is not None and snapshot.get('campaign') is True and snapshot.get('committed_updates')
+                        and snapshot.get('latest_actual_inference_decisions') is None):
+                    if campaign_collection is None:
+                        from gf_cli.hpo_campaign_progress import CampaignCollectionProgress
+
+                        campaign_collection = CampaignCollectionProgress(root)
+                    collection = campaign_collection.read(snapshot)
+                    if collection is not None:
+                        text_value = {**value, 'snapshot': {**snapshot, **collection}}
+                frame = render(text_value)
             if launch_dashboard and dashboard is None:
                 from gf_cli.hpo_campaign_progress import read_native_campaign
 

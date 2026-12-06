@@ -1370,6 +1370,9 @@ observations at the campaign directory using the existing progress monitor.
 Training and evaluation use the current authorized host's aggregate callbacks.
 Host transitions derive committed counts from verified run state and retain the
 existing training and evaluation authority.
+Terminal progress derives collection rates from the last committed counts and
+collection duration. For a running campaign with older telemetry, the watcher
+can recover the inference count from one verified update of the active parent.
 
 [ADR0114](adr/0114-rust-player-failure-diagnostics.md) reports bounded exception
 and operation context on the existing host stderr. Campaign telemetry retains

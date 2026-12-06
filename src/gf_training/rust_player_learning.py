@@ -838,19 +838,22 @@ class RustGameOperations:
         if update is not None:
             self.last_source_manifest_sha256 = update['collection_manifest_sha256']
         if self._progress is not None:
-            metrics = None if update is None else {
-                name: update['metrics'].get(name) for name in
+            update_metrics = None if update is None else update['metrics']
+            metrics = None if update_metrics is None else {
+                name: update_metrics.get(name) for name in
                 ('total_loss', 'policy_loss', 'value_mse', 'entropy', 'approx_kl')
             }
             durations = None if update is None else {
                 name: update.get(name) for name in ('collection_seconds', 'update_seconds')
             }
             proof = None if update is None else update.get('source_proof')
+            diagnostics = {} if update_metrics is None else update_metrics.get('learning_diagnostics') or {}
             observe(self._progress, {'committed_updates': row['generation'],
                 'committed_used': row['used_decisions'], 'committed_collected': row['collected_decisions'],
                 'latest_metrics': metrics, 'latest_durations': durations,
                 'latest_actual_games': None if update is None else update.get('actual_games'),
-                'latest_actual_game_actions': proof.get('accepted_decisions') if type(proof) is dict else None})
+                'latest_actual_game_actions': proof.get('accepted_decisions') if type(proof) is dict else None,
+                'latest_actual_inference_decisions': diagnostics.get('update', {}).get('progress/inference_decisions')})
         return row
 
     def close_batch(self) -> None:
