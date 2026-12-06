@@ -50,6 +50,7 @@ from gf_training.collection import (
     ordinary_rust_training_groups,
     training_groups,
 )
+from gf_training.hpo_storage_usage import native_hpo_owned_bytes
 from gf_training.journal import atomic_json
 from gf_training.lineage import (
     checkpoint_path,
@@ -521,6 +522,9 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
             ops = _structured_ops if _structured_ops is not None else structured_ppo
     with (ops.owned_invocation() if owned else nullcontext()):
         def measure_owned(deadline: float) -> int:
+            if rust and hpo:
+                return native_hpo_owned_bytes(directory, deadline, external_roots=ops.external_roots(state),
+                                              reference=owned_bytes)
             if game and (rust or state['schema_version'] == 4 or hpo and 'storage_binding' in state):
                 return owned_bytes(directory, deadline, external_roots=ops.external_roots(state))
             return owned_bytes(directory, deadline)
@@ -1090,8 +1094,23 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
             elif shared_invocation is None:state['invocations'].append(invocation_end)
             else:shared_invocation.update(invocation_end)
             state['elapsed_seconds'] = state['last_unix'] - state['created_unix']
+
+            def measure_final_owned() -> int | None:
+                nonlocal error
+                try:
+                    return measure_owned(wall)
+                except (ContractError, OSError) as failure:
+                    if not (rust and hpo):
+                        raise
+                    if error is None:
+                        error = failure
+                    else:
+                        error.add_note('Native HPO final storage observation: ' + str(failure))
+                    vars(error).setdefault('_hpo_storage_uncertain', str(directory))
+                    return None
+
             try:
-                storage_bytes = measure_owned(wall)
+                storage_bytes = measure_final_owned()
             except TimeoutError as failure:
                 storage_bytes = None
                 error = error or failure
@@ -1130,10 +1149,12 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                     ops.persist_control(directory / 'run.json', state, config, deadline=wall)
                 else:
                     atomic_json(directory / 'run.json', state)
-                if time.monotonic() >= wall or measure_owned(wall) > training.max_owned_bytes:
+                persisted_bytes = measure_final_owned() if time.monotonic() < wall else None
+                if persisted_bytes is None or persisted_bytes > training.max_owned_bytes:
                     if formal is not None:
                         raise RuntimeError('formal post-persistence wall/storage overrun')
-                    state.update(status='failed', failure='FinalPersistenceOverrun', quarantine=True)
+                    failure_name = type(error).__name__ if rust and hpo and error is not None else 'FinalPersistenceOverrun'
+                    state.update(status='failed', failure=failure_name, quarantine=True)
                     if ops:
                         ops.persist_control(directory / 'run.json', state, config, deadline=wall)
                     else:

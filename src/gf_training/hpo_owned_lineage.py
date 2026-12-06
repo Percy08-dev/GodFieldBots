@@ -12,22 +12,29 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from gf_common.artifacts import ArtifactPhaseAdmission, ArtifactReservation, json_bound
+from gf_common.artifacts import (
+    ArtifactPhaseAdmission,
+    ArtifactReservation,
+    _PhaseReservation,
+    json_bound,
+)
 from gf_common.domain import ContractError, Json, canonical, clone
 from gf_common.hpo import require_owned_record_version
 from gf_common.hpo_update_bytes import ENCODER_BYTES, encode_update
 from gf_models.pt import payload_files
-from gf_training.hpo_lineage import sync_hpo_ancestry
+from gf_training.hpo_lineage import hold_hpo_control_directories, sync_hpo_ancestry
 from gf_training.hpo_update_storage import compressed_updates, update_name
 from gf_training.lineage import checkpoint_path, generation_path, require_hpo_run_owner
 
 _TOKEN = object()
 _RETIREMENT_GAME_BLOCK = 128
 _ControlSink = Callable[[bytes | memoryview], None]
+_PublishedControl = tuple[tuple[int, int, int, int, int], str]
 
 
-def _identity(path: Path) -> tuple[int, int, int, int, int]:
-    value = path.lstat()
+def _identity(path: Path, directory_fd: int | None = None) -> tuple[int, int, int, int, int]:
+    value = (path.lstat() if directory_fd is None
+        else os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False))
     if not stat.S_ISREG(value.st_mode):
         raise ContractError('owned output must remain a regular original file')
     return value.st_dev,value.st_ino,value.st_size,value.st_mtime_ns,value.st_ctime_ns
@@ -76,6 +83,40 @@ class OwnedControlWriter:
                 raw = ((canonical(value)+'\n').encode() if update_compression is None else
                     encode_update(value, compressed=update_compression))
                 return self._publish(path, raw, deadline=deadline, immutable=immutable)
+        except BaseException as error:
+            self._mark_failed(path, error)
+            raise
+
+    def write_retirement_controls(self, entries: list[tuple[Path, Json]], *, deadline: float,
+                                  immutable: bool, grant: _PhaseReservation,
+                                  artifact_bytes: int) -> list[str]:
+        """Use the group's held grant, encoding one control at a time."""
+        paths = tuple(self._target(path, deadline) for path, _ in entries)
+        if grant.phase is not self.parent_budget or grant.closed:
+            raise ContractError('retirement controls require the actual held parent grant')
+        path = paths[0]
+        try:
+            directories = tuple(item.parent for item in paths)
+            published = []
+            with hold_hpo_control_directories(directories, ownership=self.owner,
+                    uncertain_closes=self._uncertain_closes) as held:
+                held.sync()
+                for path, (_, value) in zip(paths, entries, strict=True):
+                    if self.encoding_bytes(json_bound(value)) + artifact_bytes > grant.size:
+                        raise ContractError('retirement control exceeds admitted group peak')
+                    raw = (canonical(value) + '\n').encode()
+                    held.check_path(path.parent)
+                    published.append(self._publish_file(path, raw, deadline=deadline, immutable=immutable,
+                        directory_fd=held.fds[path.parent]))
+                    del raw
+                    held.check_path(path.parent)
+                held.sync()
+            for path, (identity, _) in zip(paths, published, strict=True):
+                held.check_path(path.parent)
+                if _identity(path) != identity:
+                    raise ContractError('owned output identity changed before completed durability barrier')
+            self._durability_deadline(deadline)
+            return [self._record_completed(path, result) for path, result in zip(paths, published, strict=True)]
         except BaseException as error:
             self._mark_failed(path, error)
             raise
@@ -141,23 +182,60 @@ class OwnedControlWriter:
             raise ContractError('owned control writer failed, expired or outside original parent')
         return path
 
+    @staticmethod
+    def encoding_bytes(bound: int, *, compressed: bool = False) -> int:
+        return 32 * (bound + 1) + 65536 + (ENCODER_BYTES if compressed else 0)
+
     def _reserve_encoding(self, value: Any, *, compressed: bool = False) -> ArtifactReservation:
-        allowance = 32*(json_bound(value)+1)+65536
-        if compressed:
-            allowance += ENCODER_BYTES
+        allowance = self.encoding_bytes(json_bound(value), compressed=compressed)
         if allowance>self.limit:
             raise ContractError('owned parent control envelope exceeded')
         return self.parent_budget.reserve(allowance)
 
     def _publish(self, path: Path, contents: bytes | Callable[[_ControlSink], None], *,
                  deadline: float, immutable: bool) -> str:
+        sync_hpo_ancestry(path.parent,ownership=self.owner)
+        result = self._publish_file(path, contents, deadline=deadline, immutable=immutable)
+        sync_hpo_ancestry(path.parent,ownership=self.owner)
+        self._durability_deadline(deadline)
+        return self._record_completed(path, result)
+
+    @staticmethod
+    def _durability_deadline(deadline: float) -> None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError('owned control durability deadline')
+
+    def _record_completed(self, path: Path, result: _PublishedControl) -> str:
+        identity, sha = result
+        self.files[path] = identity
+        self._completed[path] = OwnedControlWriteReceipt(_TOKEN,self,path,identity,sha)
+        return sha
+
+    def _publish_file(self, path: Path, contents: bytes | Callable[[_ControlSink], None], *,
+                      deadline: float, immutable: bool, directory_fd: int | None = None) -> _PublishedControl:
         descriptor = None
         try:
-            temporary = path.with_name('.owned-'+uuid.uuid4().hex+'.tmp')
-            sync_hpo_ancestry(path.parent,ownership=self.owner)
-            if (path.exists() or path.is_symlink()) and (immutable or path not in self.files or _identity(path)!=self.files[path]):
-                raise ContractError('foreign or replaced owned control output')
-            descriptor = os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            basename = '.owned-' + uuid.uuid4().hex + '.tmp'
+            if directory_fd is None:
+                temporary: str | Path = path.with_name(basename)
+                target: str | Path = path
+                file_at: dict[str, int] = {}
+                move_at: dict[str, int] = {}
+                if (path.exists() or path.is_symlink()) and (
+                        immutable or path not in self.files or _identity(path) != self.files[path]):
+                    raise ContractError('foreign or replaced owned control output')
+            else:
+                temporary, target = basename, path.name
+                file_at = {'dir_fd': directory_fd}
+                move_at = {'src_dir_fd': directory_fd, 'dst_dir_fd': directory_fd}
+                try:
+                    current = _identity(path, directory_fd)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if immutable or self.files.get(path) != current:
+                        raise ContractError('foreign or replaced owned control output')
+            descriptor = os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600, **file_at)
             fd = descriptor
             output_hash = hashlib.sha256()
 
@@ -187,19 +265,14 @@ class OwnedControlWriter:
                 self._uncertain_closes.append((fd,original,close_error))
                 raise
             if immutable:
-                os.link(temporary,path,follow_symlinks=False)
-                temporary.unlink()
+                os.link(temporary,target,follow_symlinks=False, **move_at)
+                os.unlink(temporary, **file_at)
             else:
-                os.replace(temporary,path)
-            published=_identity(path)
+                os.replace(temporary,target, **move_at)
+            published=_identity(path, directory_fd)
             if published[:4]!=original[:4]: raise ContractError('owned output identity changed at publication')
-            original=published  # Our link/rename advances this SAME inode's ctime.
-            sync_hpo_ancestry(path.parent,ownership=self.owner)
-            if time.monotonic()>=deadline: raise TimeoutError('owned control durability deadline')
-            self.files[path]=original
-            sha=output_hash.hexdigest()
-            self._completed[path]=OwnedControlWriteReceipt(_TOKEN,self,path,original,sha)
-            return sha
+            # Our link/rename advances this SAME inode's ctime.
+            return published, output_hash.hexdigest()
         except BaseException as error:
             if descriptor is not None:
                 try: os.close(descriptor)

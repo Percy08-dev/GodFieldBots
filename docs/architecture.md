@@ -1400,6 +1400,14 @@ statistics from its existing operands. The Source supplies opponent roles
 from the sealed schedule and selected learner endpoints. The companion
 projects the optional block onto update, epoch, and opponent scalar tags.
 
+[ADR0123](adr/0123-native-hpo-update-transition-durability.md) groups retirement
+of a generation's eligible Native HPO6 checkpoint files under the existing
+run owner. The writer synchronizes the shared directories once per barrier and
+publishes the existing per-file intents and receipts. Low grouped capacity uses
+the per-file path. Native HPO storage observations walk held directories and
+count each inode once per fresh observation, including external catalog files.
+[Verification](verification/native-hpo-update-transition.md)
+
 [ADR0113](adr/0113-model5-v7-default-entry-transition.md) permits the one-time
 Model5 v7 preset entry transition. Version 5 selects the evaluation runtime,
 concurrency and audit workers from version 4 with the base and output paths

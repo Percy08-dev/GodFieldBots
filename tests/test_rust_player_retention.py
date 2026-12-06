@@ -125,7 +125,7 @@ def run_retention_control(control, ownership):
     local = LocalGameLearner(loaded.config.model.architecture(layout=layout), 17, loaded.config.model.inference,
         'c' * 64, actions=loaded.config.actions, rules=card_instance_rules(), admission=admission)
     service = RustPlayerInference(device='cpu', cache_entries=1, cache_weight_bytes=2 * 1024**3)
-    state = {'run_id': actual['run_id'], 'updates': 12, 'config_sha256': loaded.sha256,
+    state = {'run_id': actual['run_id'], 'updates': 12, 'config_sha256': loaded.sha256, 'effective_config': loaded.effective,
         'identity': {'player_runtime': bound}, 'runtime_binding_sha256': digest(bound)}
     registry = RustRunRegistry(ownership, state, config=loaded.config, admission=admission,
         pool=pool, writer=writer, local=local, service=service)
@@ -667,3 +667,407 @@ def test_fixed_generation_checkpoint_remains_rankable_outside_latest_and_pool(
     assert live[1] == set()
     assert live[2] == ({'inference.json', 'weights.pt'} if version == '2' else set())
     assert live[3] == live[4] == {'inference.json', 'weights.pt', 'resume.json', 'resume.pt'}
+
+
+@pytest.fixture
+def recorded_retention_parent(tmp_path, monkeypatch):
+    """Real run lock, admission record and ledger with no learner or service use."""
+    import hashlib
+    import os
+    import socket
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from gf_common.domain import digest
+    from gf_common.rust_player import BUILD_KEYS, DEADLINE_KEYS, deadline_bits, runtime_binding
+    from gf_models.rust_player import RustPlayerInference
+    from gf_training.group_pack_pool import PackedArtifactPool
+    from gf_training.hpo_owned_lineage import OwnedControlWriter
+    from gf_training.lineage import run_lock
+    from gf_training.rust_player_lineage import record_fields
+    from gf_training.rust_player_registry import RustRunRegistry
+    from gf_training.rust_player_supervision import HostControl, write_control_record
+
+    def make_parent(ownership, *, keep_inference, parent_bytes, source_bytes, hpo=True, singleton=False):
+        parent = ownership.directory
+        deadline = time.monotonic() + 30
+        build = dict.fromkeys(BUILD_KEYS, 'fixture')
+        build.update(abi='cp314-gil', allocator='system', rustflags='',
+            native_source_sha256='1' * 64, cargo_lock_sha256='2' * 64)
+        producer = dict.fromkeys(('python_source_digest', 'python_runtime_digest', 'extension_sha256',
+            'supervisor_sha256', 'sampling_runtime_sha256'), 'a' * 64)
+        producer.update(schema_version=1, kind='rust-player-producer-v1', build=build)
+        binding = runtime_binding({'mode': 'rust-player-runtime-v1', 'scheduler': 'tokio',
+            'game_concurrency': 1, 'player_worker_threads': 1, 'max_batch_size': 1,
+            'formation_wait_ms': 0.0}, producer)
+        context = {'campaign_id': 'test-campaign', 'operation_id': 'test-operation',
+            'run_id': 'test-run', 'kind': 'training', 'evaluation_id': None}
+        deadlines = {key: deadline_bits(deadline + i) for i, key in enumerate(DEADLINE_KEYS)}
+        expected_context = context if hpo else None
+        ticket = '7' * 32 if hpo else None
+        envelope = {'supervision_id': '3' * 32, 'invocation_id': '4' * 32, 'nonce': '5' * 32}
+        operation = {'schema_version': 2, 'kind': 'rust-player-operation-v2',
+            'run_id': context['run_id'], 'operation_id': context['operation_id'],
+            'mode': 'hpo' if hpo else 'ordinary', 'operation_type': 'hpo-train' if hpo else 'ordinary-train',
+            'deadlines': deadlines, 'config_path': str(parent / 'config.json'),
+            'execution_request': {'mode': 'fresh', 'pause_after_update': None},
+            'parent_directory': str(parent), 'config_sha256': '6' * 64,
+            'runtime_binding_sha256': digest(binding), 'expected_context': expected_context}
+        budget = {'managed_ram_bytes': 2**30, 'managed_cuda_bytes': 0, 'source_workspace_bytes': 2**30,
+            'storage_bytes': 2**30, 'game_concurrency': 1, 'player_worker_threads': 1, 'max_batch_size': 1}
+        record = {**envelope, 'schema_version': 1, 'kind': 'rust-player-admission-v1',
+            'operation_id': operation['operation_id'], 'run_id': operation['run_id'],
+            'config_sha256': operation['config_sha256'], 'runtime_binding_sha256': digest(binding),
+            'context': expected_context, 'budget': budget, 'producer': producer, 'global_ticket': ticket,
+            'supervisor': {'pid': os.getppid(), 'start_ticks': 1},
+            'host': {'pid': os.getpid(), 'pgid': os.getpid(), 'start_ticks': 1},
+            'deadlines': deadlines}
+        operation_path = tmp_path / 'operation.json'
+        operation_sha = write_control_record(operation_path, operation)
+        path = tmp_path / 'admission.json'
+        checksum = write_control_record(path, record)
+        control = HostControl.__new__(HostControl)
+        control._socket = control_socket
+        control._pid, control._thread, control._parent_pid = os.getpid(), threading.get_ident(), os.getppid()
+        control._closed = control._prepared = control._terminal = False
+        control._admission, control._next_sequence = None, 1
+        control.root, control.operation, control._envelope = tmp_path, operation, envelope
+
+        def acknowledge(kind, payload, response, keys):
+            assert kind == 'admit' and response == 'admitted'
+            assert payload['context'] == expected_context and payload['producer'] == producer
+            assert keys == {'admission_path', 'admission_sha256', 'global_ticket'}
+            return {'admission_path': str(path), 'admission_sha256': checksum, 'global_ticket': ticket}
+
+        # The fault suite substitutes only supervisor transport. Admission
+        # validation, the same-thread run lock and artifact I/O are real.
+        monkeypatch.setattr(control, '_request', acknowledge)
+        admission = control.admit(budget, producer)
+        pool = PackedArtifactPool(max_owned_bytes=2**30, deadline=deadline)
+        writer = OwnedControlWriter(ownership, budget=pool.budget, limit=parent_bytes)
+        writer.budget.limit = writer.budget.used + source_bytes
+        service = RustPlayerInference.__new__(RustPlayerInference)  # No inference is exercised.
+        service.runtime = binding['sampling_runtime_sha256']
+        op = {'resume_latest': 1, 'inference_latest': 2 if keep_inference else 1,
+            'inference_periodic_decisions': 1000}
+        config = SimpleNamespace(hpo_spec={'schema_version': 6, 'operating': op} if hpo else {})
+        state = {'run_id': operation['run_id'], 'updates': 2, 'config_sha256': operation['config_sha256'],
+            'runtime_binding_sha256': digest(binding), 'identity': {'player_runtime': binding},
+            'effective_config': {}, 'invocations': {envelope['invocation_id']: {
+                'operation_path': str(operation_path), 'operation_sha256': operation_sha,
+                'admission_path': str(path), 'admission_sha256': checksum,
+                'execution_request': operation['execution_request']}}}
+        registry = RustRunRegistry(ownership, state, config=config, admission=admission, pool=pool,
+            writer=writer, local=SimpleNamespace(admission=admission), service=service)
+        registry.records.update(records(3))
+        generation_dir = parent / 'generations'
+        generation_dir.mkdir()
+        for generation, generation_record in registry.records.items():
+            source = parent / 'artifacts' / f'{generation:06}'
+            source.mkdir(parents=True)
+            files = generation_record['artifact_files']
+            if singleton and generation == 1:
+                del files['resume.pt']
+            rows = {}
+            for name in files:
+                payload = f'original {generation} {name}'.encode()
+                (source / name).write_bytes(payload)
+                files[name] = hashlib.sha256(payload).hexdigest()
+                rows[name] = {'sha256': files[name], 'status': 'retained',
+                    'deletion_intent': None, 'deletion_receipt': None}
+            record = dict.fromkeys(record_fields('generation', hpo=hpo))
+            record.update(schema_version=6 if hpo else 4, run_id=state['run_id'], generation=generation,
+                artifact_files=files, parent_controls=generation_record['parent_controls'],
+                inference_sha256=files['inference.json'], snapshot_identity=digest(files))
+            if hpo:
+                record.update(origin='producer-owned-v1', encoder='canonical-python',
+                    used_decisions=generation_record['used_decisions'])
+            writer.write(generation_dir / f'{generation:06}.json', record, immutable=True, deadline=deadline)
+            registry.registry['generations'][str(generation)] = {'files': rows,
+                'inference_sha256': record['inference_sha256'], 'snapshot_identity': record['snapshot_identity']}
+        writer.write(parent / 'artifact-registry.json', registry.registry, deadline=deadline)
+        return registry, deadline
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as control_socket, run_lock(
+            tmp_path / 'parent', create=True) as ownership:
+        yield lambda **options: make_parent(ownership, **options)
+
+
+@pytest.mark.parametrize('retired_count,budget_limit', [
+    (2, 'none'), (4, 'none'), (4, 'parent'), (4, 'source'),
+])
+def test_hpo_retirement_groups_one_generation_when_both_budgets_fit(
+        recorded_retention_parent, monkeypatch, retired_count, budget_limit):
+    import hashlib
+    import json
+    import os
+    import stat
+    from pathlib import Path
+
+    from gf_training.rust_player_retention import (
+        audit_artifact_files_data,
+        validate_retirement_pair,
+    )
+
+    registry, deadline = recorded_retention_parent(keep_inference=retired_count == 2,
+        parent_bytes=960 * 1024 if budget_limit == 'parent' else 2**24,
+        source_bytes=960 * 1024 if budget_limit == 'source' else 2**24)
+    parent = registry.directory
+    source = parent / 'artifacts' / '000001'
+    before = registry.budget.used
+    events = []
+    source_id, parent_id = source.stat().st_ino, parent.stat().st_ino
+    link, replace, rename, fsync = os.link, os.replace, os.rename, os.fsync
+
+    def record_link(old, new, **kwargs):
+        name = Path(new).name
+        events.append(name)
+        if name == 'receipt.json' and budget_limit == 'none':
+            assert all(owner.closed for owner in registry._retirement_owners)
+        return link(old, new, **kwargs)
+
+    def record_replace(old, new, **kwargs):
+        if Path(new).name == 'artifact-registry.json':
+            events.append('ledger')
+        return replace(old, new, **kwargs)
+
+    def record_rename(old, new, **kwargs):
+        if 'src_dir_fd' in kwargs:
+            events.append('move')
+        return rename(old, new, **kwargs)
+
+    def record_fsync(fd):
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode):
+            events.append('file-sync')
+        elif info.st_ino == source_id:
+            events.append('source-sync')
+        elif info.st_ino == parent_id:
+            events.append('run-sync')
+        return fsync(fd)
+
+    monkeypatch.setattr(os, 'link', record_link)
+    monkeypatch.setattr(os, 'replace', record_replace)
+    monkeypatch.setattr(os, 'rename', record_rename)
+    monkeypatch.setattr(os, 'fsync', record_fsync)
+    registry.retain_hpo(None, consumer_settlement_sha256='8' * 64, deadline=deadline)
+    if budget_limit == 'none':
+        assert events.count('ledger') == 2
+        assert events.count('source-sync') == 1
+        assert events.count('run-sync') == 8
+        assert events.count('file-sync') == 2 * retired_count + 2
+        assert max(index for index, event in enumerate(events) if event == 'intent.json') < events.index('ledger') < events.index('move')
+        assert max(index for index, event in enumerate(events) if event == 'move') < events.index('source-sync') < events.index('receipt.json')
+    else:
+        assert events.count('ledger') == 2 * retired_count
+        assert events.count('source-sync') == retired_count
+        assert events.index('receipt.json') < len(events) - 1 - events[::-1].index('intent.json')
+    assert registry.writer.parent_budget.used == 0
+    assert registry.budget.used == before
+    assert not registry._retirement_owners
+    saved = json.loads((parent / 'artifact-registry.json').read_bytes())
+    rows = saved['generations']['1']['files']
+    deleted = {name for name, row in rows.items() if row['status'] == 'deleted'}
+    assert deleted == ({'resume.json', 'resume.pt'} if retired_count == 2 else set(rows))
+    for name in deleted:
+        row = rows[name]
+        result = {}
+        for kind in ('intent', 'receipt'):
+            ref = row[f'deletion_{kind}']
+            raw = (parent / ref['path']).read_bytes()
+            assert hashlib.sha256(raw).hexdigest() == ref['sha256']
+            result[kind] = json.loads(raw)
+            assert result[kind]['file'] == name and result[kind]['invocation_id'] == '4' * 32
+        validate_retirement_pair(result['intent'], result['receipt'], intent_sha256=row['deletion_intent']['sha256'])
+    assert {path.name for path in source.iterdir()} == set(rows) - deleted
+    for generation in ('0', '2'):
+        assert all(row['status'] == 'retained' for row in saved['generations'][generation]['files'].values())
+    actual = registry.admission.observation
+    invocation = actual['invocation_id']
+    evidence = {'invocation_id': invocation, 'operation_id': actual['operation_id'],
+        'admission_sha256': registry.state['invocations'][invocation]['admission_sha256']}
+    loans = []
+    audit_artifact_files_data(registry.state, evidence, saved, registry.pool, loans, deadline, hpo=True,
+        operating=registry.config.hpo_spec['operating'], parent_directory=parent, record_root=parent.parent,
+        session_finish=actual['deadlines']['finish_bits'])
+    assert not loans
+    registry.pool.close()
+
+
+@pytest.mark.parametrize('hpo,retirements', [(True, 1), (False, 3)])
+def test_single_hpo_and_ordinary_use_individual_writes(recorded_retention_parent, monkeypatch, hpo, retirements):
+    import os
+    from pathlib import Path
+
+    registry, deadline = recorded_retention_parent(keep_inference=True, parent_bytes=2**24,
+        source_bytes=2**24, hpo=hpo, singleton=hpo)
+    replace = os.replace
+    writes = []
+
+    def ledger_write(old, new, **kwargs):
+        if Path(new).name == 'artifact-registry.json':
+            writes.append(new)
+        return replace(old, new, **kwargs)
+
+    monkeypatch.setattr(os, 'replace', ledger_write)
+    retain = registry.retain_hpo if hpo else registry.retain_ordinary
+    retain(None, consumer_settlement_sha256='8' * 64, deadline=deadline)
+    assert writes == [registry.directory / 'artifact-registry.json'] * (2 * retirements)
+    rows = registry.registry['generations']['1']['files']
+    assert len([row for row in rows.values() if row['status'] == 'deleted']) == retirements
+    registry.pool.close()
+
+
+@pytest.mark.parametrize('fault', ['second-intent', 'control-ancestor-swap', 'control-open-swap',
+    'control-fsync-and-close', 'deleting-ledger-sync',
+    'second-move', 'second-unlink', 'stage-fsync', 'after-rmdir-swap', 'member-close',
+    'second-receipt', 'receipt-final-sync', 'final-ledger-sync'])
+def test_hpo_retirement_quarantines_a_partially_published_generation(
+        recorded_retention_parent, monkeypatch, fault, tmp_path):
+    import errno
+    import os
+    import stat
+    from pathlib import Path
+
+    from gf_training.group_pack_resources import OwnedDescriptor
+
+    registry, deadline = recorded_retention_parent(keep_inference=False, parent_bytes=2**24, source_bytes=2**24)
+    parent = registry.directory
+    writer = registry.writer
+    link, rename, replace, fsync, unlink = os.link, os.rename, os.replace, os.fsync, os.unlink
+    close, mkdir, open_file, close_fd = OwnedDescriptor.close, os.mkdir, os.open, os.close
+    counts = dict.fromkeys(('intent.json', 'receipt.json', 'moves', 'ledger', 'unlink'), 0)
+    control_directories = []
+    injected = False
+    failed_fd = None
+    failed_close = False
+    outside = tmp_path / 'foreign'
+    outside.mkdir()
+
+    def record_mkdir(path, *args, **kwargs):
+        result = mkdir(path, *args, **kwargs)
+        if getattr(path, 'parent', None) == parent / 'retirement/artifacts':
+            control_directories.append(path)
+        return result
+
+    def fail_link(old, new, **kwargs):
+        name = Path(new).name
+        counts[name] += 1
+        if (fault, name, counts[name]) in {
+                ('second-intent', 'intent.json', 2), ('second-receipt', 'receipt.json', 2)}:
+            raise OSError(fault)
+        result = link(old, new, **kwargs)
+        if fault == 'control-ancestor-swap' and counts['intent.json'] == 1:
+            other = control_directories[1]
+            other.rename(tmp_path / 'old-control')
+            other.symlink_to(outside, target_is_directory=True)
+        return result
+
+    def swap_at_open(path, flags, *args, **kwargs):
+        nonlocal injected
+        if fault == 'control-open-swap' and not injected and Path(path).name.startswith('.owned-'):
+            injected = True
+            original = control_directories[0]
+            original.rename(tmp_path / 'old-control')
+            original.symlink_to(outside, target_is_directory=True)
+        return open_file(path, flags, *args, **kwargs)
+
+    def fail_rename(old, new, **kwargs):
+        counts['moves'] += 1
+        if fault == 'second-move' and counts['moves'] == 2:
+            raise OSError(fault)
+        return rename(old, new, **kwargs)
+
+    def record_replace(old, new, **kwargs):
+        counts['ledger'] += 1
+        return replace(old, new, **kwargs)
+
+    def fail_fsync(fd):
+        nonlocal injected, failed_fd
+        if not injected and stat.S_ISDIR(os.fstat(fd).st_mode):
+            if fault == 'control-fsync-and-close' and control_directories and os.fstat(fd).st_ino == control_directories[0].stat().st_ino:
+                injected = True
+                failed_fd = fd
+                raise OSError(fault)
+            if ((fault, counts['ledger']) in {('deleting-ledger-sync', 1), ('final-ledger-sync', 2)}
+                    or fault == 'receipt-final-sync' and counts['receipt.json'] == 4
+                    or fault == 'stage-fsync' and any(
+                        getattr(owner, 'fds', {}).get('stage') is not None and owner.fds['stage'].fd == fd
+                        for owner in registry._retirement_owners)):
+                injected = True
+                raise OSError(fault)
+            if fault == 'after-rmdir-swap' and any(
+                    owner.phase == 'removed' and owner.fds['parent'].fd == fd
+                    for owner in registry._retirement_owners):
+                injected = True
+                (parent / 'artifacts/000001/weights.pt').write_bytes(b'foreign file')
+        return fsync(fd)
+
+    def fail_unlink(name, **kwargs):
+        if 'dir_fd' in kwargs and not Path(name).name.startswith('.owned-'):
+            counts['unlink'] += 1
+            if fault == 'second-unlink' and counts['unlink'] == 2:
+                raise OSError(fault)
+        return unlink(name, **kwargs)
+
+    def fail_close(descriptor):
+        nonlocal injected
+        if fault == 'member-close' and not injected and any(
+                getattr(owner, 'fds', {}).get('original') is descriptor and owner.phase == 'removed'
+                for owner in registry._retirement_owners):
+            injected = True
+            raise OSError(errno.EIO, fault)
+        return close(descriptor)
+
+    def fail_close_fd(fd):
+        nonlocal failed_close
+        close_fd(fd)
+        if fd == failed_fd and not failed_close:
+            failed_close = True
+            raise OSError('uncertain ancestry descriptor close')
+
+    monkeypatch.setattr(os, 'link', fail_link)
+    monkeypatch.setattr(os, 'mkdir', record_mkdir)
+    monkeypatch.setattr(os, 'open', swap_at_open)
+    monkeypatch.setattr(os, 'close', fail_close_fd)
+    monkeypatch.setattr(os, 'rename', fail_rename)
+    monkeypatch.setattr(os, 'replace', record_replace)
+    monkeypatch.setattr(os, 'fsync', fail_fsync)
+    monkeypatch.setattr(os, 'unlink', fail_unlink)
+    monkeypatch.setattr(OwnedDescriptor, 'close', fail_close)
+    with pytest.raises((OSError, ContractError)) as caught:
+        registry.retain_hpo(None, consumer_settlement_sha256='8' * 64, deadline=deadline)
+    if fault not in ('control-ancestor-swap', 'control-open-swap', 'after-rmdir-swap'):
+        assert fault in str(caught.value)
+    assert registry.failed
+    assert all(owner.phase != 'complete' for owner in registry._retirement_owners)
+    assert all(row['status'] != 'deleted' and row['deletion_receipt'] is None
+        for row in registry.registry['generations']['1']['files'].values())
+    assert len(list((parent / 'retirement').rglob('intent.json'))) == {
+        'control-fsync-and-close': 0, 'control-open-swap': 0,
+        'second-intent': 1, 'control-ancestor-swap': 1}.get(fault, 4)
+    published_receipts = list((parent / 'retirement').rglob('receipt.json'))
+    assert len(published_receipts) == {'second-receipt': 1, 'receipt-final-sync': 4, 'final-ledger-sync': 4}.get(fault, 0)
+    if fault in ('second-receipt', 'receipt-final-sync'):
+        assert all(path not in writer._completed for path in published_receipts)
+    if fault == 'final-ledger-sync':
+        evidence = writer._completed[parent / 'artifact-registry.json']
+        with pytest.raises(ContractError):
+            evidence.require(writer, evidence.path, evidence.sha256)
+    if fault in ('second-intent', 'control-ancestor-swap', 'control-open-swap',
+            'control-fsync-and-close', 'deleting-ledger-sync'):
+        assert not list((parent / 'artifacts').glob('.prune-*'))
+    if fault in ('control-ancestor-swap', 'control-open-swap'):
+        assert not list(outside.iterdir())
+    if fault == 'control-fsync-and-close':
+        assert any(item[0] == failed_fd for item in writer._uncertain_closes)
+        assert any('uncertain ancestry descriptor close' in note for note in caught.value.__notes__)
+    if fault == 'after-rmdir-swap':
+        assert (parent / 'artifacts/000001/weights.pt').read_bytes() == b'foreign file'
+    with pytest.raises(ContractError):
+        registry.require()
+    assert hasattr(caught.value, 'cleanup_owner')
+    for owner in registry._retirement_owners:
+        owner.close()
+    registry.pool.close()

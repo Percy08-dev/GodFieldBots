@@ -11,7 +11,8 @@ import re
 import stat
 import uuid
 from bisect import bisect_left
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -693,6 +694,71 @@ def sync_hpo_ancestry(path: Path, *, ownership: RunOwnership) -> None:
         current = directory.lstat()
         if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != (device, inode):
             raise ContractError('HPO control ancestry changed during sync')
+
+
+class _HpoControlDirectories:
+    """Held original group ancestry, ordered from root to leaf."""
+
+    def __init__(self, ownership: RunOwnership) -> None:
+        self.ownership = ownership
+        self.fds: dict[Path, int] = {}
+        self.identities: dict[Path, tuple[int, int]] = {}
+
+    def _check(self, directory: Path) -> None:
+        current = directory.lstat()
+        if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != self.identities[directory]:
+            raise ContractError('HPO control ancestry changed during sync or publication')
+
+    def check_path(self, path: Path) -> None:
+        require_hpo_run_owner(self.ownership.directory, self.ownership)
+        for directory in (path, *path.parents):
+            self._check(directory)
+
+    def sync(self) -> None:
+        require_hpo_run_owner(self.ownership.directory, self.ownership)
+        for directory, fd in reversed(self.fds.items()):
+            self._check(directory)
+            os.fsync(fd)
+        for directory in self.fds:
+            self._check(directory)
+
+
+@contextmanager
+def hold_hpo_control_directories(paths: tuple[Path, ...], *, ownership: RunOwnership,
+                                 uncertain_closes: list[Any]) -> Iterator[_HpoControlDirectories]:
+    """Keep each exact ancestor through both barriers and positive close."""
+    require_hpo_run_owner(ownership.directory, ownership)
+    if any(not path.is_relative_to(ownership.directory) for path in paths):
+        raise ContractError('HPO synchronization target is outside the owned parent')
+    ancestors = dict.fromkeys(directory for path in paths for directory in (path, *path.parents))
+    held = _HpoControlDirectories(ownership)
+    primary = None
+    try:
+        for directory in sorted(ancestors, key=lambda item: len(item.parts)):
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            fd = (os.open(directory.name, flags, dir_fd=held.fds[directory.parent])
+                if directory != directory.parent else os.open(directory, flags))
+            held.fds[directory] = fd
+            info = os.fstat(fd)
+            held.identities[directory] = (info.st_dev, info.st_ino)
+        yield held
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        first_close = None
+        for directory, fd in reversed(held.fds.items()):
+            try:
+                os.close(fd)
+            except BaseException as cleanup:  # noqa: BLE001 -- retain uncertainty without losing the primary I/O error.
+                uncertain_closes.append((fd, held.identities.get(directory), cleanup))
+                previous = primary if primary is not None else first_close
+                if previous is None:
+                    first_close = cleanup
+                else:
+                    previous.add_note(f'owned control ancestry close {directory}: {cleanup}')
+        if first_close is not None:
+            raise first_close
 
 
 def write_hpo_control(path: Path, value: Json, *, scan: _ChainScan, immutable: bool = False,

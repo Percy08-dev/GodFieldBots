@@ -14,6 +14,8 @@
 
 ## 一覧
 
+[0123](0123-native-hpo-update-transition-durability.md) — Native HPO の旧チェックポイント整理と容量確認を短縮する。
+
 [0122](0122-hpo-learning-diagnostics.md) — 確定 PPO 更新に Epoch・対戦相手別の学習診断を加える。
 
 [0121](0121-hpo6-training-opponents-and-live-validation.md) — HPO6 の対戦割合、学習席、固定世代、常駐評価の契約。

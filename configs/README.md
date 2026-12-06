@@ -7,6 +7,8 @@
 従来の対戦構成を使う Model5 W8 HPO は [版6](hpo/model5-w8-grouped-v7.toml) と
 [版6のuv環境](uv/model5-v7/pyproject.toml) を使う。学習相手v2と縮小Eagerを使う新規実行には、
 [版7](hpo/model5-w8-grouped-v7-compact-eager.toml) と[対応wheelを固定したuv環境](uv/model5-v7-opponents-v2/pyproject.toml)を使う。
+現在の Native HPO 実装では、この入口から旧チェックポイントの一括整理と容量走査の改善が有効になる。
+[更新間隔の実測](../docs/verification/native-hpo-update-transition.md)
 版2〜5の記録と設定は当時の Git リビジョンから参照する。
 [入口の統一と過去の設定の参照先](../docs/adr/0117-model5-v7-canonical-fixed-preset.md)
 プリセットの版は TOML の `schema_version`、モデルの版、Simulator リビジョンとは独立している。

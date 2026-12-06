@@ -9,12 +9,22 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from gf_common.artifacts import json_bound
 from gf_common.domain import ContractError, Json, closed, integer
 from gf_common.rust_player import hex_identity
-from gf_training.group_pack_resources import OwnedDescriptor, close_resources, retain_cleanup
+from gf_training.group_pack_resources import (
+    OwnedDescriptor,
+    close_resources,
+    remaining,
+    retain_cleanup,
+)
 
 _COMMON = {'schema_version', 'kind', 'run_id', 'operation_id', 'invocation_id', 'retirement_id',
     'generation', 'file', 'sha256', 'original_identity', 'runtime_binding_sha256'}
+_RETIREMENT_OWNER_BYTES = 128 * 1024
+_PT_RETIREMENT_FILES = frozenset(('inference.json', 'weights.pt', 'resume.json', 'resume.pt'))
+_SHA256_PLACEHOLDER = '0' * 64
+_RETIREMENT_ID_PLACEHOLDER = '0' * 32
 
 
 def validate_retirement_record(value: Json, *, receipt: bool) -> Json:
@@ -84,6 +94,22 @@ def _identity(info: os.stat_result) -> list[int]:
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
+def _intent_record(state: Json, actual: Json, generation: int, name: str, checksum: str,
+                   retirement_id: str, original: list[int], parent: list[int], source: list[int],
+                   stage: list[int]) -> Json:
+    return {'schema_version': 1, 'run_id': state['run_id'], 'operation_id': actual['operation_id'],
+        'invocation_id': actual['invocation_id'], 'retirement_id': retirement_id, 'generation': generation,
+        'file': name, 'sha256': checksum, 'original_identity': original,
+        'runtime_binding_sha256': state['runtime_binding_sha256'], 'kind': 'rust-player-artifact-retirement-intent-v1',
+        'staging_basename': '.prune-' + retirement_id, 'parent_identity': parent,
+        'source_directory_identity': source, 'stage_directory_identity': stage}
+
+
+def _receipt_record(intent: Json, intent_sha256: str, completed: float) -> Json:
+    return {**{key: intent[key] for key in _COMMON}, 'kind': 'rust-player-artifact-retirement-receipt-v1',
+        'intent_sha256': intent_sha256, 'completed_unix': completed}
+
+
 class RustArtifactRetirement:
     """One actual owner's private same-filesystem move, never replayed from JSON."""
     def __init__(self, registry: Any, generation: int, name: str, row: Json, deadline: float) -> None:
@@ -107,7 +133,6 @@ class RustArtifactRetirement:
 
     def check(self) -> None:
         self.registry.require()
-        from gf_training.group_pack_resources import remaining
         remaining(self.deadline)
 
     def _open(self, role: str, path: Any, flags: int, *, parent: str | None = None) -> int:
@@ -152,80 +177,102 @@ class RustArtifactRetirement:
             raise ContractError('retirement original grew during hash')
         return checksum.hexdigest()
 
+    def _hold(self, actual: Json) -> Json:
+        self.check()
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        self._open('run', self.registry.directory, flags)
+        self._directory('run')
+        self._open('parent', 'artifacts', flags, parent='run')
+        parent = self._directory('parent')
+        self._open('source', f'{self.generation:06}', flags, parent='parent')
+        source = self._directory('source')
+        self._open('original', self.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, parent='source')
+        self.original_identity = _identity(os.fstat(self.fds['original'].fd))
+        self._original()
+        if self._hash_original() != self.row['sha256']:
+            raise ContractError('retirement original SHA differs from declared artifact')
+        self._original()
+        os.mkdir(self.staging, 0o700, dir_fd=self.fds['parent'].fd)
+        self.phase = 'held'
+        self._open('stage', self.staging, flags, parent='parent')
+        stage = self._directory('stage')
+        if stage[0] != parent[0]:
+            raise ContractError('retirement requires same filesystem staging')
+        intent = _intent_record(self.registry.state, actual, self.generation, self.name, self.row['sha256'],
+            self.retirement_id, self.original_identity, parent, source, stage)
+        validate_retirement_record(intent, receipt=False)
+        return intent
+
+    def _control_path(self, kind: str) -> Path:
+        return self.registry.directory / 'retirement' / 'artifacts' / self.retirement_id / (kind + '.json')
+
+    def _ref(self, path: Path, checksum: str) -> Json:
+        return {'path': str(path.relative_to(self.registry.directory)), 'sha256': checksum}
+
+    def _move_and_unlink(self) -> None:
+        for role in ('run', 'parent', 'source', 'stage'):
+            self._directory(role)
+        self._original()
+        self.phase = 'rename_requested'
+        os.rename(self.name, self.name, src_dir_fd=self.fds['source'].fd, dst_dir_fd=self.fds['stage'].fd)
+        self._original(staged=True)
+        self._directory('source')
+        self._directory('stage')
+        self.phase = 'unlink_requested'
+        os.unlink(self.name, dir_fd=self.fds['stage'].fd)
+        self.phase = 'unlinked'
+
+    def _sync(self, role: str) -> None:
+        self._directory(role)
+        os.fsync(self.fds[role].fd)
+
+    def _empty_stage(self) -> None:
+        if os.listdir(self.fds['stage'].fd):
+            raise ContractError('retirement held stage is not empty')
+
+    def _remove_stage(self) -> None:
+        self._directory('stage')
+        os.rmdir(self.staging, dir_fd=self.fds['parent'].fd)
+        self.phase = 'removed'
+
+    def _confirm_absence(self) -> None:
+        for role, name in (('source', self.name), ('parent', self.staging)):
+            self._directory(role)
+            try:
+                os.stat(name, dir_fd=self.fds[role].fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            raise ContractError('retirement artifact or stage reappeared before closure')
+
     def run(self) -> None:
         if self.phase != 'unstarted' or self.closed:
             raise ContractError('actual artifact retirement is single use; JSON/retry grants no authority')
         registry = self.registry
+        registry_path = registry.directory / 'artifact-registry.json'
         try:
             self.check()
-            self.reservation = registry.writer.parent_budget.reserve(128 * 1024)
-            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-            self._open('run', registry.directory, flags)
-            self._directory('run')
-            self._open('parent', 'artifacts', flags, parent='run')
-            parent = self._directory('parent')
-            self._open('source', f'{self.generation:06}', flags, parent='parent')
-            source = self._directory('source')
-            self._open('original', self.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, parent='source')
-            self.original_identity = _identity(os.fstat(self.fds['original'].fd))
-            self._original()
-            if self._hash_original() != self.row['sha256']:
-                raise ContractError('retirement original SHA differs from declared artifact')
-            self._original()
-            os.mkdir(self.staging, 0o700, dir_fd=self.fds['parent'].fd)
-            self.phase = 'held'
-            self._open('stage', self.staging, flags, parent='parent')
-            stage = self._directory('stage')
-            if stage[0] != parent[0]:
-                raise ContractError('retirement requires same filesystem staging')
-            actual = registry.admission.observation
-            common = {'schema_version': 1, 'run_id': registry.state['run_id'],
-                'operation_id': actual['operation_id'], 'invocation_id': actual['invocation_id'],
-                'retirement_id': self.retirement_id, 'generation': self.generation, 'file': self.name,
-                'sha256': self.row['sha256'], 'original_identity': self.original_identity,
-                'runtime_binding_sha256': registry.state['runtime_binding_sha256']}
-            intent = {**common, 'kind': 'rust-player-artifact-retirement-intent-v1',
-                'staging_basename': self.staging, 'parent_identity': parent,
-                'source_directory_identity': source, 'stage_directory_identity': stage}
-            validate_retirement_record(intent, receipt=False)
-            directory = registry.directory / 'retirement' / 'artifacts' / self.retirement_id
-            directory.mkdir(parents=True, exist_ok=False)
-            path = directory / 'intent.json'
+            self.reservation = registry.writer.parent_budget.reserve(_RETIREMENT_OWNER_BYTES)
+            intent = self._hold(registry.admission.observation)
+            path = self._control_path('intent')
+            path.parent.mkdir(parents=True, exist_ok=False)
             checksum = registry.writer.write(path, intent, deadline=self.deadline, immutable=True)
-            self.row.update(status='deleting', deletion_intent={'path': str(path.relative_to(registry.directory)), 'sha256': checksum})
+            self.row.update(status='deleting', deletion_intent=self._ref(path, checksum))
             self.phase = 'intent'
-            registry.writer.write(registry.directory / 'artifact-registry.json', registry.registry, deadline=self.deadline)
-            for role in ('run', 'parent', 'source', 'stage'):
-                self._directory(role)
-            self._original()
-            self.phase = 'rename_requested'
-            os.rename(self.name, self.name, src_dir_fd=self.fds['source'].fd, dst_dir_fd=self.fds['stage'].fd)
-            self._original(staged=True)
-            self._directory('source')
-            self._directory('stage')
-            self.phase = 'unlink_requested'
-            os.unlink(self.name, dir_fd=self.fds['stage'].fd)
-            self.phase = 'unlinked'
-            for role in ('source', 'stage'):
-                self._directory(role)
-                os.fsync(self.fds[role].fd)
-            if os.listdir(self.fds['stage'].fd):
-                raise ContractError('retirement held stage is not empty')
-            self._directory('parent')
-            os.fsync(self.fds['parent'].fd)
-            self._directory('stage')
-            os.rmdir(self.staging, dir_fd=self.fds['parent'].fd)
-            self.phase = 'removed'
-            self._directory('parent')
-            os.fsync(self.fds['parent'].fd)
+            registry.writer.write(registry_path, registry.registry, deadline=self.deadline)
+            self._move_and_unlink()
+            self._sync('source')
+            self._sync('stage')
+            self._empty_stage()
+            self._sync('parent')
+            self._remove_stage()
+            self._sync('parent')
             self.close()  # positive closure is part of the receipt barrier
-            receipt = {**common, 'kind': 'rust-player-artifact-retirement-receipt-v1',
-                'intent_sha256': checksum, 'completed_unix': time.time()}
+            receipt = _receipt_record(intent, checksum, time.time())
             validate_retirement_record(receipt, receipt=True)
-            receipt_path = directory / 'receipt.json'
+            receipt_path = self._control_path('receipt')
             receipt_sha = registry.writer.write(receipt_path, receipt, deadline=self.deadline, immutable=True)
-            self.row.update(status='deleted', deletion_receipt={'path': str(receipt_path.relative_to(registry.directory)), 'sha256': receipt_sha})
-            registry.writer.write(registry.directory / 'artifact-registry.json', registry.registry, deadline=self.deadline)
+            self.row.update(status='deleted', deletion_receipt=self._ref(receipt_path, receipt_sha))
+            registry.writer.write(registry_path, registry.registry, deadline=self.deadline)
             self.phase = 'complete'
             registry._retirement_owners.remove(self)
         except BaseException as error:
@@ -260,6 +307,159 @@ class RustArtifactRetirement:
         if self.reservation is not None:
             self.reservation.close()
         self.closed = True
+
+
+class _RustArtifactRetirementGroup:
+    """Hold one admitted generation through both existing v1 retirement barriers."""
+
+    def __init__(self, registry: Any, generation: int, deadline: float) -> None:
+        self.registry, self.generation, self.deadline = registry, generation, deadline
+        self.members: list[RustArtifactRetirement] = []
+        self._cleanup_children: list[Any] = []
+        self.reservation: Any = None
+        self.phase = 'group'
+
+    @classmethod
+    def run_if_admitted(cls, registry: Any, generation: int, names: list[str], *, deadline: float) -> bool:
+        if len(names) < 2 or not _PT_RETIREMENT_FILES.issuperset(names):
+            return False
+        registry.require()
+        remaining(deadline)
+        group = cls(registry, generation, deadline)
+        actual = registry.admission.observation
+        artifact_bytes = len(names) * _RETIREMENT_OWNER_BYTES
+        peak = group._peak_bytes(names, actual, artifact_bytes)
+        try:
+            group.reservation = registry.writer.parent_budget.reserve(peak)
+        except ValueError as refusal:
+            # The Rust registry uses PackedArtifactPool's StorageBudget. With
+            # a positive, computed request, a plain ValueError is its or the
+            # phase budget's capacity refusal. Expiry/stopped admission is terminal.
+            if type(refusal) is not ValueError:
+                raise
+            remaining(deadline)
+            return False
+        try:
+            group._run(names, actual, artifact_bytes)
+        except BaseException as error:
+            registry.failed = True
+            registry._retirement_owners.append(group)
+            retain_cleanup(group, error)
+            for member in group.members:
+                if member.phase in ('unstarted', 'held', 'intent'):
+                    try:
+                        member.retire_unmoved()
+                    except BaseException as cleanup:  # noqa: BLE001 -- original error and outstanding owners stay reachable.
+                        error.add_note('retirement cleanup remains owned: ' + str(cleanup))
+            if all(member.closed for member in group.members):
+                try:
+                    group.close()
+                except BaseException as cleanup:  # noqa: BLE001 -- retain failed grant release with the group.
+                    error.add_note('retirement group grant cleanup remains owned: ' + str(cleanup))
+            raise
+        return True
+
+    def _peak_bytes(self, names: list[str], actual: Json, artifact_bytes: int) -> int:
+        # Linux stat has at most 64-bit device, inode, size and time_t;
+        # a timestamp in nanoseconds can need 93 bits before JSON encoding.
+        directory_identity = [2**64 - 1] * 2
+        original_identity = [2**64 - 1] * 3 + [2**93 - 1] * 2
+        ledger_bound = json_bound(self.registry.registry)
+        delete_start = delete_finish = ledger_bound
+        intent_bound = receipt_bound = 0
+        rows = self.registry.registry['generations'][str(self.generation)]['files']
+        for name in names:
+            row = rows[name]
+            intent = _intent_record(self.registry.state, actual, self.generation, name, row['sha256'],
+                _RETIREMENT_ID_PLACEHOLDER, original_identity, directory_identity, directory_identity,
+                directory_identity)
+            receipt = _receipt_record(intent, _SHA256_PLACEHOLDER, 0.)
+            intent_bound = max(intent_bound, json_bound(intent))
+            receipt_bound = max(receipt_bound, json_bound(receipt))
+            stem = f'retirement/artifacts/{_RETIREMENT_ID_PLACEHOLDER}'
+            intent_ref = {'path': f'{stem}/intent.json', 'sha256': _SHA256_PLACEHOLDER}
+            receipt_ref = {'path': f'{stem}/receipt.json', 'sha256': _SHA256_PLACEHOLDER}
+            row_bound = json_bound(row)
+            delete_start += json_bound({**row, 'status': 'deleting', 'deletion_intent': intent_ref}) - row_bound
+            delete_finish += json_bound({**row, 'status': 'deleted', 'deletion_intent': intent_ref,
+                'deletion_receipt': receipt_ref}) - row_bound
+        encoding = self.registry.writer.encoding_bytes
+        # At most one JSON encoding lives at a time. Receipt writes follow
+        # positive closure of every original and its directory descriptors.
+        return max(artifact_bytes + encoding(max(intent_bound, delete_start)),
+            encoding(max(receipt_bound, delete_finish)))
+
+    def _write(self, entries: list[tuple[Path, Json]], *, immutable: bool, artifact_bytes: int) -> list[str]:
+        return self.registry.writer.write_retirement_controls(entries, deadline=self.deadline,
+            immutable=immutable, grant=self.reservation, artifact_bytes=artifact_bytes)
+
+    def _shared_directory(self, role: str) -> int:
+        first = self.members[0]
+        expected = first._directory(role)
+        for member in self.members[1:]:
+            if member._directory(role) != expected:
+                raise ContractError('retirement group no longer holds one shared directory')
+        return first.fds[role].fd
+
+    def _run(self, names: list[str], actual: Json, artifact_bytes: int) -> None:
+        registry = self.registry
+        rows = registry.registry['generations'][str(self.generation)]['files']
+        ledger = registry.directory / 'artifact-registry.json'
+        intents = []
+        for name in names:
+            member = RustArtifactRetirement(registry, self.generation, name, rows[name], self.deadline)
+            self.members.append(member)
+            intent = member._hold(actual)
+            path = member._control_path('intent')
+            path.parent.mkdir(parents=True, exist_ok=False)
+            intents.append((path, intent))
+        checksums = self._write(intents, immutable=True, artifact_bytes=artifact_bytes)
+        for member, (path, _), checksum in zip(self.members, intents, checksums, strict=True):
+            member.row.update(status='deleting', deletion_intent=member._ref(path, checksum))
+            member.phase = 'intent'
+        self._write([(ledger, registry.registry)], immutable=False, artifact_bytes=artifact_bytes)
+
+        self._shared_directory('source')
+        self._shared_directory('parent')
+        for member in self.members:
+            member._move_and_unlink()
+        os.fsync(self._shared_directory('source'))
+        for member in self.members:
+            member._sync('stage')
+            member._empty_stage()
+        os.fsync(self._shared_directory('parent'))
+        for member in self.members:
+            member._remove_stage()
+        os.fsync(self._shared_directory('parent'))
+        for member in self.members:
+            member._confirm_absence()
+        close_resources(self, self.members)
+
+        receipts = []
+        for member, (_, intent), checksum in zip(self.members, intents, checksums, strict=True):
+            receipt = _receipt_record(intent, checksum, time.time())
+            validate_retirement_record(receipt, receipt=True)
+            receipts.append((member._control_path('receipt'), receipt))
+        checksums = self._write(receipts, immutable=True, artifact_bytes=0)
+        terminal_rows = {member.name: {**member.row, 'status': 'deleted',
+            'deletion_receipt': member._ref(path, checksum)}
+            for member, (path, _), checksum in zip(self.members, receipts, checksums, strict=True)}
+        generations = registry.registry['generations']
+        key = str(self.generation)
+        terminal = {**registry.registry, 'generations': {**generations,
+            key: {**generations[key], 'files': {**rows, **terminal_rows}}}}
+        self._write([(ledger, terminal)], immutable=False, artifact_bytes=0)
+        self.close()
+        for member in self.members:
+            member.row.update(terminal_rows[member.name])
+            member.phase = 'complete'
+            registry._retirement_owners.remove(member)
+
+    def close(self) -> None:
+        close_resources(self, self.members)
+        if self.reservation is not None:
+            self.reservation.close()
+            self.reservation = None
 
 
 def validate_retirement_pair(intent: Json, receipt: Json, *, intent_sha256: str) -> None:

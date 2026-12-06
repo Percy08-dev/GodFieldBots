@@ -809,7 +809,11 @@ class RustRunRegistry:
 
 
     def _retain_artifact_files(self, *, deadline: float) -> None:
-        from gf_training.rust_player_retention import RustArtifactRetirement, protected_files
+        from gf_training.rust_player_retention import (
+            RustArtifactRetirement,
+            _RustArtifactRetirementGroup,
+            protected_files,
+        )
         self.require()
         pending = [self.pending.parent.generation] if self.pending is not None else []
         protected = protected_files(self.records, self.registry, generation=self.state['updates'],
@@ -827,9 +831,10 @@ class RustRunRegistry:
                     policy.close()
                     del self.policies[generation]
         for generation, record in self.records.items():
-            for name in record['artifact_files']:
-                row = self.registry['generations'][str(generation)]['files'][name]
-                if name in protected[generation] or row['status'] == 'deleted':
-                    continue
-                retirement = RustArtifactRetirement(self, generation, name, row, deadline)
-                retirement.run()
+            rows = self.registry['generations'][str(generation)]['files']
+            names = [name for name in record['artifact_files']
+                if name not in protected[generation] and rows[name]['status'] != 'deleted']
+            if self.hpo and _RustArtifactRetirementGroup.run_if_admitted(self, generation, names, deadline=deadline):
+                continue
+            for name in names:
+                RustArtifactRetirement(self, generation, name, rows[name], deadline).run()
