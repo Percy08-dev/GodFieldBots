@@ -7,6 +7,8 @@ Native HPO6 で、同じ世代の旧 PT チェックポイントを一括で整�
 [compact Eager プリセット](../../configs/hpo/model5-w8-grouped-v7-compact-eager.toml)を
 `gf-bots hpo run --config` に指定すると、対応する Native ランタイムが使う。
 公開設定と固定 Native wheel は既存の版を使う。
+[版8](../../configs/hpo/model5-w8-grouped-v7-compact-eager-v8.toml)は、
+登録済み版7の学習・評価設定を、新しい保存先で使用する。
 [ADR0123](../adr/0123-native-hpo-update-transition-durability.md)
 
 ## 256試合の CUDA 対照
@@ -62,3 +64,30 @@ Join は最初の試合の両席が参加した時点。時刻は監視出力の
 - 公開設定の `gf-bots hpo validate --config` と
   `tools/check_config_presets.py --base-ref 27c3782` を実行した。
   台帳の HPO 23件、通常訓練19件、固定ファイル90件が一致した。
+- 版8を追加したチェックアウトでは、台帳の HPO 24件、通常訓練19件、
+  固定ファイル92件を検証した。版7と版8は実行名・保存先をそろえると
+  TOML の設定値が一致した。版8から作った分離構成で CUDA の8試合、
+  1更新と保存・評価を実行し、CLI は exit 0。
+  [版8の起動確認](/mnt/gf_data/gfb-hpo-transition-preset-v8-o8rtivir/)
+
+## 試合作成を先行させる比較
+
+CUDA の実行を両方式で各7更新、1更新256試合とした。一括整理と高速な
+容量走査を両方に適用した。G3–G6の次の収集では、どちらの writer にも
+実験専用の同じ8 GiBを割り当てた。並行側は、新世代公開後に既存の
+prejoin で Create を開始し、親スレッドで整理を完了してから Join を
+解放した。PPO 更新の戻りから次のモデル応答の最初の受理までと、
+その次の PPO 更新の戻りまでを単調時計で測った。
+
+| G3–G6 の中央値 | 直列 | 並行 |
+| --- | ---: | ---: |
+| PPO 更新の戻りから次の最初のモデル応答まで | 3.602秒 | 3.617秒 |
+| PPO 更新の戻りから次の更新の戻りまで | 16.363秒 | 14.745秒 |
+
+両方式は exit 0。採用判断数は直列18,214、並行17,923。更新周期の
+比較には学習・収集量の差も含まれる。4回の切り替えでは
+初回モデル応答の中央値が改善しなかった。通常の writer が確保する
+Source 予算を減らさずに退役処理も実行する方式は未確立のため、
+この試作は正式経路で有効にしなかった。
+[直列の生記録](/mnt/gf_data/gfb-hpo-transition-prejoin-serial-matched-m21e6jax/) ·
+[並行の生記録](/mnt/gf_data/gfb-hpo-transition-prejoin-overlap-matched-6xa2sr6_/)

@@ -2,7 +2,9 @@
 
 対象は Native HPO6 の学習経路。旧成果物の一括整理と長い run の容量走査は
 [ADR0123](../../adr/0123-native-hpo-update-transition-durability.md)で採用。
-試合作成の先行は独立の比較対象として扱う。
+試合作成の先行は独立に比較した。初回モデル応答と既存 writer 予算の
+採用条件から、通常経路は直列を使う。
+[検証記録](../../verification/native-hpo-update-transition.md)
 
 ## 測定と採用順
 

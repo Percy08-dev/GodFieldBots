@@ -44,13 +44,13 @@
 
 **Files:** `src/gf_training/{ppo_run,rust_player_learning,rust_player_registry,rust_player_collection,rust_player_matches}.py`, focused Native HPO coordinator and match tests.
 
-- [ ] Review the exact proposed ownership, headroom, admission and fallback before edits. Write failures for early Create followed by retirement error, for terminal/pause/evaluation, and for a writer grant without overlap capacity.
-- [ ] Route eligible HPO6 prejoin through distinct ownership of Create and old file retirement after publication. Journal readiness and successful retirement both precede Join. Preserve normal timing for evaluation, tight capacity, non-prejoin, and stop paths.
-- [ ] Compare with serial adoption in fixed 256-game rounds that retire two and four files. Measure optimizer completion to first learner decision and full update period. Verify saved Source/audit and pause/resume. Only use the candidate as the default if the real launch and fault gates pass and it improves the relevant interval.
+- [x] Review ownership, headroom, admission and fallback. Approve a controlled comparison with identical explicit writer grants. Keep the ordinary launch on its full grant.
+- [x] Compare with serial adoption in fixed 256-game rounds that retire two and four files. Measure optimizer completion to first learner decision and full update period.
+- [x] Record the adoption decision. The prototype did not improve the first model response at the median in the matched pair. A production callback would also require a capacity-preserving writer design, so the normal launch keeps its serial retirement.
 
 ## Task 4: Release
 
 **Files:** `docs/architecture.md`, an ADR and verification record, launch/preset documentation as needed.
 
 - [x] Run static preset checks on the clean accepted workspace and exercise the actual compact Eager configuration and launch path. Use isolated destinations for bounded experiments and preserve all referenced public settings.
-- [ ] Record runtime scope, timing and failure/recovery evidence, residual work, and completion status. Root stages and commits only the accepted milestone files, then integrates them without changing the user's other edits.
+- [x] Record runtime scope, timing and failure/recovery evidence, residual work, and completion status. Root stages and commits only the accepted milestone files, then integrates them without changing the user's other edits.
