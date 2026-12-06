@@ -1415,6 +1415,13 @@ the per-file path. Native HPO storage observations walk held directories and
 count each inode once per fresh observation, including external catalog files.
 [Verification](verification/native-hpo-update-transition.md)
 
+[ADR0125](adr/0125-native-hpo-generation-control-sync.md) synchronizes the
+three mutable generation controls together for Native HPO6 with the
+canonical-Rust Source. The parent issues the live generation only after
+the shared durability barrier, using the existing held-directory writer.
+The earlier immutable records and the inference publication have their
+existing durability boundaries.
+
 [ADR0113](adr/0113-model5-v7-default-entry-transition.md) permits the one-time
 Model5 v7 preset entry transition. Version 5 selects the evaluation runtime,
 concurrency and audit workers from version 4 with the base and output paths

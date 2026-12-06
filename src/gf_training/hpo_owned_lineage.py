@@ -77,7 +77,8 @@ class OwnedControlWriter:
     def write(self, path: Path, value: Json, *, deadline: float, immutable: bool = False,
               update_compression: bool | None = None) -> str:
         path = self._target(path, deadline)
-        reservation = self._reserve_encoding(value, compressed=bool(update_compression))
+        allowance = self.encoding_bytes(json_bound(value), compressed=bool(update_compression))
+        reservation = self._reserve_encoding(allowance)
         try:
             with reservation:
                 raw = ((canonical(value)+'\n').encode() if update_compression is None else
@@ -87,6 +88,13 @@ class OwnedControlWriter:
             self._mark_failed(path, error)
             raise
 
+    def write_mutable_controls(self, entries: list[tuple[Path, Json]], *, deadline: float) -> list[str]:
+        """Replace same-thread controls in order using one encoding allowance."""
+        paths = tuple(self._target(path, deadline) for path, _ in entries)
+        allowance = max(self.encoding_bytes(json_bound(value)) for _, value in entries)
+        with self._reserve_encoding(allowance):
+            return self._write_control_group(paths, entries, deadline=deadline, immutable=False)
+
     def write_retirement_controls(self, entries: list[tuple[Path, Json]], *, deadline: float,
                                   immutable: bool, grant: _PhaseReservation,
                                   artifact_bytes: int) -> list[str]:
@@ -94,6 +102,12 @@ class OwnedControlWriter:
         paths = tuple(self._target(path, deadline) for path, _ in entries)
         if grant.phase is not self.parent_budget or grant.closed:
             raise ContractError('retirement controls require the actual held parent grant')
+        return self._write_control_group(paths, entries, deadline=deadline, immutable=immutable,
+                                         retirement_encoding_limit=grant.size - artifact_bytes)
+
+    def _write_control_group(self, paths: tuple[Path, ...], entries: list[tuple[Path, Json]], *,
+                             deadline: float, immutable: bool,
+                             retirement_encoding_limit: int | None = None) -> list[str]:
         path = paths[0]
         try:
             directories = tuple(item.parent for item in paths)
@@ -102,7 +116,8 @@ class OwnedControlWriter:
                     uncertain_closes=self._uncertain_closes) as held:
                 held.sync()
                 for path, (_, value) in zip(paths, entries, strict=True):
-                    if self.encoding_bytes(json_bound(value)) + artifact_bytes > grant.size:
+                    if (retirement_encoding_limit is not None
+                            and self.encoding_bytes(json_bound(value)) > retirement_encoding_limit):
                         raise ContractError('retirement control exceeds admitted group peak')
                     raw = (canonical(value) + '\n').encode()
                     held.check_path(path.parent)
@@ -127,7 +142,7 @@ class OwnedControlWriter:
         path = self._target(path, deadline)
 
         def emit_json(sink: _ControlSink, value: Any, *, list_interior: bool = False) -> None:
-            with self._reserve_encoding(value):
+            with self._reserve_encoding(self.encoding_bytes(json_bound(value))):
                 if time.monotonic() >= deadline:
                     raise TimeoutError('owned control write deadline')
                 with memoryview(canonical(value).encode()) as data:
@@ -186,8 +201,7 @@ class OwnedControlWriter:
     def encoding_bytes(bound: int, *, compressed: bool = False) -> int:
         return 32 * (bound + 1) + 65536 + (ENCODER_BYTES if compressed else 0)
 
-    def _reserve_encoding(self, value: Any, *, compressed: bool = False) -> ArtifactReservation:
-        allowance = self.encoding_bytes(json_bound(value), compressed=compressed)
+    def _reserve_encoding(self, allowance: int) -> ArtifactReservation:
         if allowance>self.limit:
             raise ContractError('owned parent control envelope exceeded')
         return self.parent_budget.reserve(allowance)

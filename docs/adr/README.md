@@ -14,6 +14,8 @@
 
 ## 一覧
 
+[0125](0125-native-hpo-generation-control-sync.md) — Native HPO の可変3ファイルの同期を世代確定でまとめる。
+
 [0124](0124-native-hpo-prejoin-retirement.md) — 専用の writer 枠を指定した Native HPO で試合作成と旧ファイル整理を重ねる。
 
 [0123](0123-native-hpo-update-transition-durability.md) — Native HPO の旧チェックポイント整理と容量確認を短縮する。
