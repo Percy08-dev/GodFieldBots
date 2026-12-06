@@ -490,21 +490,10 @@ class RustRunRegistry:
                 "snapshot_identity": policy.identity, "files": {name: {"sha256": value,
                     "status": "retained", "deletion_intent": None, "deletion_receipt": None}
                     for name, value in pair.files.items()}}
-            registry_path = self.directory / "artifact-registry.json"
-            latest_path = self.directory / "latest.json"
-            run_path = self.directory / "run.json"
-            latest = {"generation": generation, "sha256": checksum}
-            if self.hpo and row["encoder"] == "canonical-rust":
-                pending_state = dict(self.state, updates=generation, generation_sha256=checksum)
-                self.writer.write_mutable_controls([
-                    (registry_path, self.registry), (latest_path, latest), (run_path, pending_state),
-                ], deadline=deadline)
-                self.state.update(updates=generation, generation_sha256=checksum)
-            else:
-                self.writer.write(registry_path, self.registry, deadline=deadline)
-                self.writer.write(latest_path, latest, deadline=deadline)
-                self.state.update(updates=generation, generation_sha256=checksum)
-                self.writer.write(run_path, self.state, deadline=deadline)
+            self.writer.write(self.directory / "artifact-registry.json", self.registry, deadline=deadline)
+            self.writer.write(self.directory / "latest.json", {"generation": generation, "sha256": checksum}, deadline=deadline)
+            self.state.update(updates=generation, generation_sha256=checksum)
+            self.writer.write(self.directory / "run.json", self.state, deadline=deadline)
             policy.commit(self.writer, path, checksum)
             policy.retire_resume()
             self.current, self.records[generation] = policy, clone(row)

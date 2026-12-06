@@ -1,6 +1,7 @@
 # 0125 Native HPO の世代確定ファイルをまとめて同期する
 
-状態は Accepted。
+状態は Superseded。[ADR0126](0126-native-hpo-generation-sync-rollback.md) で
+全体時間を基準に再評価し、世代確定の個別同期に戻した。
 
 ## 背景
 
