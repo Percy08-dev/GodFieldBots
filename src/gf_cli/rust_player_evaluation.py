@@ -1107,16 +1107,19 @@ class LiveRustValidation:
         self._last: tuple[int, str] | None = None
         self._skipped: tuple[int, str] | None = None
 
-    async def __call__(self, ops: Any, state: Json, *, terminal: bool) -> None:
+    def due(self, ops: Any, state: Json, *, terminal: bool = False) -> bool:
         from gf_cli.hpo_evaluation import live_checkpoint_due
 
         if state["used_decisions"] == ops.config.hpo_spec["decision_budget"]:
-            return
+            return False
         schedule = self.loaded.config.checkpoint_evaluation
-        generation = state["updates"]
-        if not live_checkpoint_due(ops.config.hpo_spec["training_opponents"],
-                () if schedule is None else schedule.updates, generation, terminal=terminal):
+        return live_checkpoint_due(ops.config.hpo_spec["training_opponents"],
+            () if schedule is None else schedule.updates, state["updates"], terminal=terminal)
+
+    async def __call__(self, ops: Any, state: Json, *, terminal: bool) -> None:
+        if not self.due(ops, state, terminal=terminal):
             return
+        generation = state["updates"]
         if self._last == (generation, state["generation_sha256"]):
             return  # One successful panel for the coincident schedule triggers.
         if self._skipped is not None and self._skipped[0] == generation:

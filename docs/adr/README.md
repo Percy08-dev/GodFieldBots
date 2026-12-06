@@ -14,6 +14,8 @@
 
 ## 一覧
 
+[0124](0124-native-hpo-prejoin-retirement.md) — 専用の writer 枠を指定した Native HPO で試合作成と旧ファイル整理を重ねる。
+
 [0123](0123-native-hpo-update-transition-durability.md) — Native HPO の旧チェックポイント整理と容量確認を短縮する。
 
 [0122](0122-hpo-learning-diagnostics.md) — 確定 PPO 更新に Epoch・対戦相手別の学習診断を加える。

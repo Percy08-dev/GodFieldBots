@@ -45,6 +45,13 @@ class RustMatchResult:
     total: int
 
 
+def uses_prejoin(*, shared: bool, generator: str, games: int, game_concurrency: int,
+                 native_journal: bool, actor_owned_journal: bool, resident_waves: bool,
+                 evaluation: bool = False) -> bool:
+    return (not resident_waves and not evaluation and shared and 0 < games <= game_concurrency
+            and native_journal and actor_owned_journal and generator == GROUPED_GENERATOR_V7)
+
+
 def _shared_health_error(message: str, *, stopped: bool, health: Json, diagnostic: Json | None) -> ContractError:
     error = ContractError(message)
     with suppress(BaseException):
@@ -94,7 +101,8 @@ class RustMatchPump:
                       progress: ProgressCallback | None = None,
                       player_worker_threads: int = 1,
                       resident_waves: tuple[tuple[int, ...], ...] = (),
-                      bind_wave: Callable[[tuple[int, ...]], None] | None = None) -> RustMatchResult:
+                      bind_wave: Callable[[tuple[int, ...]], None] | None = None,
+                      retire_before_join: Callable[[], None] | None = None) -> RustMatchResult:
         """Caller already preflighted; errors return through its original cleanup."""
         accepted: list[Json] = []
         bound_contexts: dict[int, str] = {}
@@ -121,8 +129,11 @@ class RustMatchPump:
         evaluation = writer.evaluation
         if evaluation and (not shared or any(len(group.episodes) != 2 for group in groups)):
             raise ContractError("native evaluation requires whole pairs on one shared TestServer")
-        prejoin = (not resident_waves and not evaluation and shared and full_wave and native_journal and writer._actor_owned_journal
-                   and actions.generator == GROUPED_GENERATOR_V7)
+        prejoin = uses_prejoin(shared=shared, generator=actions_spec.get("generator", ""), games=total,
+            game_concurrency=game_concurrency, native_journal=native_journal,
+            actor_owned_journal=writer._actor_owned_journal, resident_waves=bool(resident_waves), evaluation=evaluation)
+        if retire_before_join is not None and not prejoin:
+            raise ContractError("pending parent retirement requires the original prejoin cohort")
         parallel_start = native_journal and player_worker_threads > 1
         next_group = 0
         drain_error: BaseException | None = None
@@ -283,12 +294,18 @@ class RustMatchPump:
                     launch = asyncio.create_task(asyncio.to_thread(self.runtime.start, specs, prejoin=True))
                     retained.append(launch)
                     await asyncio.shield(launch)
+                    if retire_before_join is not None:
+                        # The run lock and original retirement writer belong to this thread.
+                        retire_before_join()
                     # Native actors can now run through post-Create attest
                     # while the writer binds their Journal cohort.
                     binding = asyncio.create_task(asyncio.to_thread(writer.bind_contexts, all_contexts, shared=True))
                     retained.append(binding)
                     await asyncio.shield(binding)
                     writer._finish_rollout_registration()
+                    if retire_before_join is not None:
+                        await asyncio.sleep(0)
+                        remaining(execution_deadline)
                     self.runtime.activate_prejoin()
                 except BaseException as primary:
                     cancel_owner(self.runtime.cancel, primary)

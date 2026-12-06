@@ -15,9 +15,11 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from gf_common.card_instance import (
+    GROUPED_GENERATOR_V7,
     ActionConfigV3,
     action_config_v3,
     is_shared_contract,
@@ -126,6 +128,30 @@ def _path(value: Any) -> None:
         raise ContractError("HPO persisted destination requires an absolute path")
 
 
+def prejoin_retirement_workspace_bytes(value: Any) -> int:
+    try:
+        return integer(value, 1, 2**63 - 1)
+    except ContractError as error:
+        raise ContractError("operating.prejoin_retirement_workspace_bytes requires positive integer bytes") from error
+
+
+def require_prejoin_retirement_budget(workspace_bytes: int, *, parent_budget_bytes: int, source_mib: int) -> None:
+    if workspace_bytes + parent_budget_bytes > source_mib * 1024**2:
+        raise ContractError("prejoin_retirement_workspace_bytes and parent_budget_bytes exceed the Source hard cap")
+
+
+def require_prejoin_retirement_profile(*, actions: ActionConfigV3, runtime: Json, server: Any, model: Any,
+                                       staged: bool, encoder: str, curriculum: bool) -> None:
+    from gf_common.rust_player import actor_owned_journal_profile
+
+    if (encoder != "canonical-rust" or actions.generator != GROUPED_GENERATOR_V7
+            or not staged or not curriculum or not actor_owned_journal_profile(runtime, server, model)):
+        raise ContractError(
+            "operating.prejoin_retirement_workspace_bytes requires grouped v7 Model5 W8 staged Native HPO6 "
+            "with a Tokio actor-owned Journal on the pinned shared TestServer and training_opponents version 2"
+        )
+
+
 def hpo_spec(state: Json) -> Json:
     """Parse the sole immutable spec; this grants no live or original authority."""
     if state.get("run_variant") == "hpo-ppo-owned-rust-player-v1":
@@ -158,13 +184,13 @@ def _checked_hpo_spec(state: Json) -> Json:
         "operating", "storage", "selection_version", "deadline_version", "deadline_inputs"} | ({"training_opponents"} if mixed is not None else set()) | ({"runtime"} if resident or rust_player else set()) | ({"origin","encoder"} if owned else set()))
     expected_schema = 6 if rust_player else 5 if state.get('run_variant')=='hpo-ppo-owned-shared-v1' else 4 if owned else 3 if resident else 2 if mixed is not None else 1
     integer(spec["schema_version"], expected_schema, expected_schema)
-    if expected_schema in (5, 6) and (
-        not is_shared_contract(action_config_v3(config['actions']).action_contract)
-        or expected_schema == 5 and config['model'].get('model_id') != 'mlp'
-        or config['model'].get('inference', {}).get('device') != 'cuda:0'
-        or config['preprocessing'].get('backend') != 'python'
-    ):
-        raise ContractError('shared HPO requires the adopted-profile Python CUDA contract')
+    if expected_schema in (5, 6):
+        actions = action_config_v3(config['actions'])
+        if (not is_shared_contract(actions.action_contract)
+                or expected_schema == 5 and config['model'].get('model_id') != 'mlp'
+                or config['model'].get('inference', {}).get('device') != 'cuda:0'
+                or config['preprocessing'].get('backend') != 'python'):
+            raise ContractError('shared HPO requires the adopted-profile Python CUDA contract')
     if rust_player:
         from gf_common.rust_player import (
             player_runtime,
@@ -198,13 +224,31 @@ def _checked_hpo_spec(state: Json) -> Json:
     for name in ("effective_settings_sha256", "base_config_sha256", "campaign_config_sha256", "study_identity"):
         checksum(spec[name])
     timed_native = rust_player and 'post_host_seconds' in spec['operating']
+    operating_options = {'checkpoint_evaluation'} if expected_schema in (4, 5, 6) else set()
+    if rust_player:
+        operating_options.add('prejoin_retirement_workspace_bytes')
     operating = closed(spec["operating"], _OPERATING | ({'post_host_seconds'} if timed_native else set()),
-        {'checkpoint_evaluation'} if expected_schema in (4, 5, 6) else None)
+        operating_options)
     for name, value in operating.items():
         if name == 'post_host_seconds':
             _number(value, positive=True)
-        elif name != 'checkpoint_evaluation':
+        elif name not in {'checkpoint_evaluation', 'prejoin_retirement_workspace_bytes'}:
             integer(value, 1, 2**63 - 1)
+    if expected_schema == 6 and 'prejoin_retirement_workspace_bytes' in operating:
+        workspace = prejoin_retirement_workspace_bytes(operating['prejoin_retirement_workspace_bytes'])
+        require_prejoin_retirement_budget(workspace, parent_budget_bytes=operating['parent_budget_bytes'],
+            source_mib=integer(config['preprocessing'].get('memory_budget_mib'), 1))
+        model_fields = config['model']
+        temporal_fields = model_fields.get('temporal', {})
+        server_fields = config['server']
+        require_prejoin_retirement_profile(actions=actions, runtime=spec['runtime'],
+            server=SimpleNamespace(simulator_revision=server_fields.get('simulator_revision'),
+                shared_max_active_games=server_fields.get('shared_max_active_games')),
+            model=SimpleNamespace(version=model_fields.get('version'),
+                temporal=SimpleNamespace(kind=temporal_fields.get('kind'),
+                    window_size=temporal_fields.get('window_size'))),
+            staged=type(config['storage'].get('collection_work_root')) is str, encoder=encoder,
+            curriculum=mixed is not None and mixed['version'] == '2')
     integer(operating["game_concurrency"], 1, 2**63 - 1)
     integer(operating["max_participant_workers"], 1, 2**63 - 1)
     integer(operating["trial_concurrency"], 1, 1)

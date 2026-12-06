@@ -166,6 +166,8 @@ def _hpo_features(path: Path) -> tuple[set[str], tuple[Json, ...], ServerConfig]
         assert isinstance(run.config, HPOExperimentConfig)
         if run.config.hpo_spec.get("training_opponents", {}).get("version") == "2":
             features.add("training-opponents-v2")
+        if "prejoin_retirement_workspace_bytes" in run.config.hpo_spec["operating"]:
+            features.add("prejoin-retirement-overlap")
         if source_mode(run.effective) is not None:
             features.add("native-ppo-source")
         try:

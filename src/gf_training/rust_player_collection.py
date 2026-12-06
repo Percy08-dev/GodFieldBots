@@ -11,6 +11,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import asdict
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +36,7 @@ from gf_models.structured_runtime import own_game_worker_settings_v3
 from gf_simulator_client.card_instance_runtime import CardInstanceRuntimeEvidence
 from gf_simulator_client.rust_player import RustPlayerRuntime
 from gf_training.rust_player_lineage import validate_record_shape
-from gf_training.rust_player_matches import RustMatchPump
+from gf_training.rust_player_matches import RustMatchPump, uses_prejoin
 from gf_training.rust_player_registry import RustRunRegistry
 from gf_training.rust_player_source import RustPlayerOriginals
 from gf_training.rust_player_storage import (
@@ -526,6 +527,29 @@ class RustPlayerCollector:
         return (room - (account.host_fixed_bytes - profile.fixed_bytes) < floor
                 or room < account.host_fixed_bytes + max(post_update, account.learner_tensor_bytes) + publication)
 
+    def _writer_workspace(self, plan: Any, *, native_rollout: bool, actor_owned_journal: bool,
+                          waves: bool, reserve_parent: bool) -> tuple[int, Callable[[], None] | None]:
+        budget = self.registry.budget
+        parent_guard = self.registry.writer.parent_budget.limit if reserve_parent else 0
+        available = budget.limit - budget.used
+        cap = getattr(self.config, "hpo_spec", {}).get("operating", {}).get("prejoin_retirement_workspace_bytes")
+        if cap is None or self.registry.pending_artifact_retirement is None:
+            return available - parent_guard, None
+        retire = partial(self.registry.finish_artifact_retirement, plan.linkage["collection_generation"],
+                         deadline=plan.execution_deadline)
+        parent = self.registry.writer.parent_budget
+        # Phase reservations already in budget.used need no second charge.
+        if (cap + parent.limit - parent.used <= available
+                and uses_prejoin(
+                    shared=getattr(self.config.server, "shared_max_active_games", None) is not None,
+                    generator=self.config.actions.generator, games=sum(len(group.episodes) for group in plan.groups),
+                    game_concurrency=self.declaration["game_concurrency"], native_journal=native_rollout,
+                    actor_owned_journal=actor_owned_journal, resident_waves=waves,
+                )):
+            return cap, retire
+        retire()
+        return budget.limit - budget.used - parent_guard, None
+
     async def _collect_owned(self, plan: Any, *,
                              progress: ProgressCallback | None = None) -> RustCollectedBatch:
         from gf_common.card_instance_rules import rule_signature
@@ -669,10 +693,10 @@ class RustPlayerCollector:
             for group in plan.groups)
         if configured_work is None and hasattr(self.config, 'hpo_spec'):
             check_collection_destinations(plan.output, db_directory, catalog_root=originals)
-        grant = self.registry.budget.limit - self.registry.budget.used
-        if waves or self._learner_needs_residency():
-            # One writer remains live while the parent publishes wave receipts.
-            grant -= self.registry.writer.parent_budget.limit
+        # One writer remains live while the parent publishes wave receipts.
+        grant, retire_before_join = self._writer_workspace(plan, native_rollout=native_rollout,
+            actor_owned_journal=actor_owned_journal, waves=bool(waves),
+            reserve_parent=bool(waves) or self._learner_needs_residency())
         if waves and wave_inputs is not None:
             from gf_models.pt import pt_decode_bytes
 
@@ -738,6 +762,7 @@ class RustPlayerCollector:
                 batch_id=plan.linkage["batch_id"], evidence=evidence, progress=progress,
                 player_worker_threads=self.declaration["player_worker_threads"],
                 resident_waves=waves, bind_wave=bind_wave if waves else None,
+                retire_before_join=retire_before_join,
                 **({} if http_diagnostics is None else {"http_diagnostics": http_diagnostics,
                     "operation_id": actual["operation_id"]}))
             accepted, bound_contexts, completed_groups = execution.accepted, execution.bound_contexts, execution.completed_groups

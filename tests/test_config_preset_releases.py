@@ -393,6 +393,8 @@ def test_model5_fixed_entry_retires_the_old_launch_paths(model5_legacy_repo: Pat
         1: OLD_HPO,
         6: MODEL5_DEFAULT,
         7: MODEL5_COMPACT_EAGER,
+        8: "configs/hpo/model5-w8-grouped-v7-compact-eager-v8.toml",
+        9: "configs/hpo/model5-w8-grouped-v7-compact-eager-v9.toml",
     }
 
     catalog = repo / CATALOG

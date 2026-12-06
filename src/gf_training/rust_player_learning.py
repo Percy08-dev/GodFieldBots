@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from copy import deepcopy
@@ -1352,6 +1353,7 @@ class RustHpoOperations(RustGameOperations):
     registry_schema = 8
     _is_hpo = True
     resume_audit: Any
+    live_checkpoint: Any
 
     def __init__(self, control: Any, loaded: Any, admission: HostAdmission) -> None:
         super().__init__(control, loaded, admission)
@@ -1491,6 +1493,20 @@ class RustHpoOperations(RustGameOperations):
             overshoot_decisions=proof['selection']['collected_decisions'] - proof['selection']['used_decisions'],
             expected_optimizer_step_delta=proof['expected_optimizer_step_delta'])
 
-    def retain(self, directory: Path, generation: int, config: Any, deadline: float) -> None:
+    def retain(self, directory: Path, generation: int, config: Any, deadline: float, *,
+               next_collection_admission: float | None = None, pause_after_update: int | None = None) -> None:
+        state = self.registry.state
+        if directory != self.registry.directory or generation != state['updates']:
+            raise ContractError('actual current HPO generation retention required')
+        operating = config.hpo_spec['operating']
+        defer = (
+            operating.get('prejoin_retirement_workspace_bytes') is not None
+            and next_collection_admission is not None and time.monotonic() < next_collection_admission
+            and generation != pause_after_update and generation < config.training.max_updates
+            and state['used_decisions'] != config.hpo_spec['decision_budget']
+            and generation not in operating.get('checkpoint_evaluation', {}).get('updates', ())
+            and (self.live_checkpoint is None or not self.live_checkpoint.due(self, state))
+        )
         self.registry.retain_hpo(self.collector.runtime,
-            consumer_settlement_sha256=self.last_consumer_settlement_sha256, deadline=deadline)
+            consumer_settlement_sha256=self.last_consumer_settlement_sha256, deadline=deadline,
+            defer_artifacts=defer)

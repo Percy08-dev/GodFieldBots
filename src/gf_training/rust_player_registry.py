@@ -371,6 +371,7 @@ class RustRunRegistry:
         self.cache: dict[int, Any] = {}
         self.released_references: Json = {}
         self.pending: Any = None
+        self.pending_artifact_retirement: int | None = None
         self._retirement_owners: list[Any] = []
         self._cleanup_children: list[Any] = []
         self._restored_metadata_loans: list[Any] = []
@@ -425,6 +426,8 @@ class RustRunRegistry:
 
     def commit(self, pair: Any, *, controls: Json, update: Json | None, deadline: float) -> Json:
         self.require()
+        if self.pending_artifact_retirement is not None:
+            raise ContractError("previous physical artifact retirement must finish before commit")
         generation = self.state["updates"] + int(update is not None)
         if pair._owner is not self.local:
             raise ContractError("save differs from actual local numerical owner")
@@ -751,14 +754,26 @@ class RustRunRegistry:
         self._retain_inference_cache(runtime, consumer_settlement_sha256=consumer_settlement_sha256, deadline=deadline)
         self._retain_artifact_files(deadline=deadline)
 
-    def retain_hpo(self, runtime: Any, *, consumer_settlement_sha256: str, deadline: float) -> None:
+    def retain_hpo(self, runtime: Any, *, consumer_settlement_sha256: str, deadline: float,
+                   defer_artifacts: bool = False) -> None:
         self.require()
-        if not self.hpo:
+        if not self.hpo or self.pending_artifact_retirement is not None:
             raise ContractError('HPO retention requires its exact spec6 recipe')
         self._retain_inference_cache(runtime, consumer_settlement_sha256=consumer_settlement_sha256, deadline=deadline)
-        self._retain_artifact_files(deadline=deadline)
+        self._retain_artifact_files(deadline=deadline, defer=defer_artifacts)
         if self.curriculum is not None:
             self._make_history_room(0)
+
+    def finish_artifact_retirement(self, generation: int, *, deadline: float) -> None:
+        self.require()
+        if generation != self.pending_artifact_retirement or generation != self.state['updates']:
+            raise ContractError('pending artifact retirement requires the same committed generation')
+        try:
+            self._retain_artifact_files(deadline=deadline)
+        except BaseException:
+            self.failed = True
+            raise
+        self.pending_artifact_retirement = None
 
     def _retain_inference_cache(self, runtime: Any, *, consumer_settlement_sha256: str, deadline: float,
                                 keep: set[int] | None = None,
@@ -808,7 +823,7 @@ class RustRunRegistry:
                 del self.policies[number]
 
 
-    def _retain_artifact_files(self, *, deadline: float) -> None:
+    def _retain_artifact_files(self, *, deadline: float, defer: bool = False) -> None:
         from gf_training.rust_player_retention import (
             RustArtifactRetirement,
             _RustArtifactRetirementGroup,
@@ -834,6 +849,11 @@ class RustRunRegistry:
             rows = self.registry['generations'][str(generation)]['files']
             names = [name for name in record['artifact_files']
                 if name not in protected[generation] and rows[name]['status'] != 'deleted']
+            if defer:
+                if names:
+                    self.pending_artifact_retirement = self.state['updates']
+                    return
+                continue
             if self.hpo and _RustArtifactRetirementGroup.run_if_admitted(self, generation, names, deadline=deadline):
                 continue
             for name in names:

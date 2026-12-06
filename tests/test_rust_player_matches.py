@@ -190,12 +190,12 @@ def pump_fixture(tmp_path, monkeypatch, *, failure=None, concurrency=2, http_dia
     if shared:
         server_config.shared_max_active_games = shared_capacity
         server_config.shared_tokio_workers = 3
-    def execute(*, batch_id='batch', output=tmp_path):
+    def execute(*, batch_id='batch', output=tmp_path, **options):
         return pump.execute(groups, contexts, writer, server=server_config, actions=actions,
             max_decisions=11, output=output, execution_deadline=execution, cleanup_deadline=cleanup,
             game_concurrency=concurrency, run_id='run', batch_id=batch_id, evidence=Evidence(),
             **({} if player_worker_threads is None else {'player_worker_threads': player_worker_threads}),
-            **({} if http_diagnostics is None else {'http_diagnostics': http_diagnostics}))
+            **({} if http_diagnostics is None else {'http_diagnostics': http_diagnostics}), **options)
     return pump, runtime, writer, contexts, servers, events, execute
 
 
@@ -288,6 +288,93 @@ def test_prejoin_bind_failure_settles_original_actors_before_server_stop(tmp_pat
             < events.index(("actors-settled",)) < events.index(("stop", 0)))
     if cleanup_failure:
         assert "prejoin worker settled with TimeoutError" in caught.value.__notes__
+
+
+@pytest.mark.parametrize("outcome", ["success", "retirement-fault", "retirement-cancel", "registration-cancel", "deadline"])
+def test_prejoin_parent_retirement_gates_join(tmp_path, monkeypatch, outcome):
+    from gf_training import rust_player_matches as module
+
+    _, runtime, writer, _, servers, events, execute = pump_fixture(
+        tmp_path, monkeypatch, concurrency=6, shared_capacity=6, native_rollout=True, prejoin=True,
+    )
+    owner = threading.get_ident()
+    primary = OSError('original retirement failure')
+    joined = OSError('passed Join gate')
+    deadline = time.monotonic() + 30
+
+    def launch(specs, *, prejoin):
+        assert prejoin and len(specs) == 6 and not writer.contexts
+        events.append(('prejoin-launched',))
+
+    def settle(_deadline):
+        assert runtime.cancelled and not servers[0].stopped
+        events.append(('actors-settled',))
+
+    def cancel_current():
+        task = asyncio.current_task()
+        assert task is not None
+        asyncio.get_running_loop().call_soon(task.cancel, 'retirement-boundary cancellation')
+
+    def finish_registration():
+        events.append(('registration',))
+        if outcome == 'registration-cancel':
+            cancel_current()
+
+    def activate():
+        events.append(('join',))
+        # Stop at the requested boundary. Other tests exercise terminal drain.
+        raise joined
+
+    def retire():
+        nonlocal deadline
+        assert threading.get_ident() == owner
+        assert events[-1] == ('prejoin-launched',)
+        events.append(('retire',))
+        if outcome == 'retirement-fault':
+            raise primary
+        if outcome == 'retirement-cancel':
+            cancel_current()
+        if outcome == 'deadline':
+            deadline = 0
+
+    # Keep real task scheduling for the cancellation race while running the
+    # fake Native owners inline, as in the binding error coverage above.
+    async def inline(call, *args, **kwargs):
+        return call(*args, **kwargs)
+
+    original_remaining = module.remaining
+
+    def remaining(actual_deadline):
+        return original_remaining(min(deadline, actual_deadline))
+
+    monkeypatch.setattr(module.asyncio, 'to_thread', inline)
+    monkeypatch.setattr(module, 'remaining', remaining)
+    monkeypatch.setattr(runtime, 'start', launch)
+    monkeypatch.setattr(runtime, 'wait', settle)
+    monkeypatch.setattr(writer, '_finish_rollout_registration', finish_registration)
+    monkeypatch.setattr(runtime, 'activate_prejoin', activate, raising=False)
+
+    async def run():
+        try:
+            return await execute(retire_before_join=retire)
+        finally:
+            if servers:
+                await servers[0].stop()
+
+    expected = {'success': OSError, 'retirement-fault': OSError, 'deadline': TimeoutError,
+        'retirement-cancel': asyncio.CancelledError, 'registration-cancel': asyncio.CancelledError}[outcome]
+    with pytest.raises(expected) as error:
+        asyncio.run(run())
+    if outcome == 'success':
+        assert error.value is joined
+        assert events.index(('retire',)) < events.index(('registration',)) < events.index(('join',))
+    else:
+        assert ('join',) not in events
+    if outcome == 'retirement-fault':
+        assert error.value is primary
+        assert not writer.contexts
+    assert events.count(('prejoin-launched',)) == 1
+    assert events.index(('actors-settled',)) < events.index(('stop', 0))
 
 
 @pytest.mark.parametrize("actor_owned", [False, True], ids=["mailbox", "actor-owned"])
@@ -826,9 +913,11 @@ def test_collector_keeps_original_preflight_try_cleanup_order_aliases_and_loans(
         server=SimpleNamespace(binary='binary', source_dir='source'),
         actions=ActionConfigV3(action_contract=defense_v3_card_instance_contract()),
         run=SimpleNamespace(max_decisions=10))
-    collector.registry = SimpleNamespace(require=lambda: None, budget=budget, state={'updates': 0, 'run_id': 'run'},
+    collector.registry = SimpleNamespace(require=lambda: None, budget=budget, curriculum=None,
+        state={'updates': 0, 'run_id': 'run'},
         current=SimpleNamespace(files={'inference.json': 'current'}),
-        service=SimpleNamespace(bind_collection=lambda *args, **kwargs: None, sequence_enabled=False),
+        service=SimpleNamespace(bind_collection=lambda *args, **kwargs: None, sequence_enabled=False,
+            device_account=None),
         admission=SimpleNamespace(observation={'deadlines': {'execution_bits': deadline_bits(deadline)}}))
     monkeypatch.setattr(collector, '_contexts', lambda plan: {})
     monkeypatch.setattr(collector, '_counters', dict)

@@ -535,6 +535,8 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
         model, training = ops.validate_config(config) if ops else config.model, config.training
         scheduled = config.hpo_spec['operating'].get('checkpoint_evaluation', {}).get('updates', ()) if hpo else ()
         live_checkpoint = getattr(ops, 'live_checkpoint', None) if rust and hpo else None
+        prejoin_retirement = rust and hpo and (
+            config.hpo_spec['operating'].get('prejoin_retirement_workspace_bytes') is not None)
         initial_pause = (mode == 'fresh' and type(pause_after_update) is int
             and pause_after_update == 0 and 0 in scheduled)
         ordinary_games = ordinary_ppo_update(training).collection_games if rust and not hpo else 16
@@ -745,6 +747,11 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                     check_clock()
                     usage = measure_owned(execution)
                     if hpo:
+                        if prejoin_retirement and ops.registry.pending_artifact_retirement is not None and (
+                                usage + training.admission_reservation_bytes > training.max_owned_bytes
+                                or time.monotonic() >= admission):
+                            ops.registry.finish_artifact_retirement(state['updates'], deadline=execution)
+                            usage = measure_owned(execution)
                         if ops.stop(state,config,usage,time.monotonic(),execution,admission):
                             final_status='complete' if state['used_decisions']==config.hpo_spec['decision_budget'] else 'incomplete'
                             break
@@ -1009,7 +1016,11 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                             if not hpo and getattr(ops,'shared_controller',None) is not None:
                                 generation_scope.close()
                                 ops.shared_controller.after_commit(next_generation)
-                            ops.retain(directory, next_generation, config, execution)
+                            if prejoin_retirement:
+                                ops.retain(directory, next_generation, config, execution,
+                                    next_collection_admission=admission, pause_after_update=pause_after_update)
+                            else:
+                                ops.retain(directory, next_generation, config, execution)
                         else:
                             commit_generation(directory, state, generation=next_generation, update=update, controls=_controls(rng, pool, next_generation), deadline=execution)
                             retain(directory, next_generation, deadline=execution)
@@ -1022,6 +1033,10 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                     if time.monotonic() >= execution:
                         raise RuntimeError('PPO commit/retention execution/storage overrun')
                     usage = measure_owned(execution)
+                    if (prejoin_retirement and usage > training.max_owned_bytes
+                            and ops.registry.pending_artifact_retirement is not None):
+                        ops.registry.finish_artifact_retirement(next_generation, deadline=execution)
+                        usage = measure_owned(execution)
                     if usage > training.max_owned_bytes:
                         raise RuntimeError('PPO commit/retention execution/storage overrun')
                     if pause_after_update == next_generation:
@@ -1032,6 +1047,8 @@ async def _run_ppo(loaded: Any, collector: Any, directory: Path, *, mode: str = 
                         else:
                             final_status = 'paused'
                         break
+                if prejoin_retirement and ops.registry.pending_artifact_retirement is not None:
+                    raise ContractError('pending physical artifact retirement remains at PPO completion')
             except BaseException as failure:  # noqa: BLE001 - persist failure after owned cleanup
                 error = failure
             finally:

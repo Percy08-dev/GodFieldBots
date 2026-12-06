@@ -2,6 +2,9 @@
 
 状態は Accepted。対象は Native HPO6 の新規実行。
 
+[ADR0124](0124-native-hpo-prejoin-retirement.md) が、writer 専用枠を明示した
+Native HPO6 に限って試合作成と整理の並行経路を追加する。
+
 ## 背景
 
 Model5 W8 の CUDA 学習では、次の試合群を起動する前に、旧成果物を

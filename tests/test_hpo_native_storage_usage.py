@@ -8,7 +8,7 @@ import stat
 import sys
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -296,8 +296,8 @@ def native_coordinator(tmp_path, monkeypatch):
     monkeypatch.setattr(ppo_run, 'source_identity', lambda _: {})
     monkeypatch.setattr(ppo_run, 'owned_bytes', forbidden)
 
-    def run():
-        return asyncio.run(ppo_run._run_ppo(loaded, forbidden, parent, _game_ops=ops))
+    def run(collector=forbidden):
+        return asyncio.run(ppo_run._run_ppo(loaded, collector, parent, _game_ops=ops))
 
     return run, ops, parent, wal
 
@@ -318,6 +318,87 @@ def test_common_native_hpo_loop_uses_fresh_descriptor_observations(native_coordi
     ops.persist_control, ops.stop = persist, stop
     with pytest.raises(RuntimeError, match='PPO run failed original limits'):
         run()
+
+
+@pytest.mark.parametrize('cap,reservation', [(10, 0), (15, 5)])
+def test_native_hpo_admission_flushes_and_remeasures_actual_storage(native_coordinator, cap, reservation):
+    run, ops, _, wal = native_coordinator
+    ops.config.training.max_owned_bytes = cap
+    ops.config.training.admission_reservation_bytes = reservation
+    ops.config.hpo_spec['operating']['prejoin_retirement_workspace_bytes'] = 8
+
+    def retire(generation, *, deadline):
+        assert generation == 0 and deadline > time.monotonic()
+        # Simulate the retirement receipt using real owned storage. The
+        # result differs from subtracting the removed inode's size.
+        wal.write_bytes(b'new')
+        ops.registry.pending_artifact_retirement = None
+
+    def stop(state, _config, usage, *_):
+        assert usage == 6 and ops.registry.pending_artifact_retirement is None
+        return True
+
+    ops.registry = SimpleNamespace(pending_artifact_retirement=0, finish_artifact_retirement=retire)
+    ops.stop = stop
+    assert run()['status'] == 'complete'
+
+
+@pytest.mark.parametrize('after_retirement', [b'new', b'durable receipts still exceed cap'])
+def test_native_hpo_postcommit_hard_cutoff_uses_post_retirement_storage(native_coordinator, after_retirement):
+    from gf_common.domain import EpisodeGroup, EpisodeSpec, RuntimePolicyBinding
+    from gf_common.schedule import serialize_schedule
+
+    run, ops, _, wal = native_coordinator
+    config = ops.config
+    config.hpo_spec['decision_budget'] = 2
+    config.hpo_spec['operating'].update(prejoin_retirement_workspace_bytes=8, pool_every_decisions=10)
+    config.training.admission_reservation_bytes = 0
+    binding = RuntimePolicyBinding('mlp')
+    groups = (EpisodeGroup('seed', (EpisodeSpec('game', ('policy', 'policy'), (1, 2), 'pair', 1),)),)
+    stops = []
+
+    async def collect(plan, _ledger):
+        manifest = {'schedule': serialize_schedule(plan.groups, 4),
+            'policy_bindings': {tag: asdict(value) for tag, value in plan.bindings.items()}}
+        return SimpleNamespace(directory=plan.output, comparison_valid=True, schedule_and_bindings=lambda: manifest)
+
+    @contextmanager
+    def project(*args):
+        yield 1, {'selection': {'collected_decisions': 1}, 'manifest_sha256': 'manifest', 'games': 1}, {
+            'rollout.json': 'numeric'}, object()
+
+    def commit(_directory, state, _config, *, generation, **kwargs):
+        state['updates'] = generation
+        if generation == 1:
+            wal.write_bytes(b'commit exceeded the hard cap')
+
+    def retain(_directory, generation, *_args, **_kwargs):
+        ops.registry.pending_artifact_retirement = generation
+
+    def retire(generation, *, deadline):
+        assert generation == 1 and deadline > time.monotonic()
+        wal.write_bytes(after_retirement)
+        ops.registry.pending_artifact_retirement = None
+
+    def stop(state, _config, usage, *_args):
+        stops.append((state['updates'], usage))
+        return state['updates'] == 1
+
+    vars(ops).update(initialize_state=lambda state, _: state.update(used_decisions=0, collected_decisions=0),
+        make_child=lambda *_args, **_kwargs: (object(), object()), binding=lambda *_: ('policy', binding),
+        groups=lambda *_: groups, linkage=lambda *_: {'learner_seats': {'game': 1}},
+        validate_owned_collection=lambda *_args, **_kwargs: None, accept_collection=lambda *_: None,
+        project=project, update_local=lambda *_args, **_kwargs: {'metrics': {'optimizer_steps': 1}, 'timings': {}},
+        update_record=lambda *_: None, commit=commit, retain=retain, stop=stop,
+        registry=SimpleNamespace(pending_artifact_retirement=None, finish_artifact_retirement=retire))
+    if len(after_retirement) + 3 <= config.training.max_owned_bytes:
+        assert run(collect)['status'] == 'incomplete'
+        assert stops == [(0, 11), (1, 6)]
+    else:
+        with pytest.raises(RuntimeError, match='PPO commit/retention execution/storage overrun'):
+            run(collect)
+        assert stops == [(0, 11)]
+    assert wal.read_bytes() == after_retirement
 
 
 @pytest.mark.parametrize('learning_failed', [False, True])

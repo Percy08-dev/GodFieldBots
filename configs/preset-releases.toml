@@ -97,6 +97,13 @@ features = ["checkpoint-evaluation", "hpo-training", "http-diagnostics", "native
 support_files = ["configs/uv/model5-v7-opponents-v2/pyproject.toml", "configs/uv/model5-v7-opponents-v2/uv.lock"]
 
 [[hpo]]
+lineage = "mlp-convergence"
+version = 9
+entry = "configs/hpo/model5-w8-grouped-v7-compact-eager-v9.toml"
+features = ["checkpoint-evaluation", "hpo-training", "http-diagnostics", "native-batched-evaluation", "native-ppo-source", "native-saved-evaluation-audit", "prejoin-retirement-overlap", "staged-collection", "training-opponents-v2", "weighted-evaluation-opponents"]
+support_files = ["configs/uv/model5-v7-opponents-v2/pyproject.toml", "configs/uv/model5-v7-opponents-v2/uv.lock"]
+
+[[hpo]]
 lineage = "mlp-shared-inference"
 version = 1
 entry = "configs/hpo/mlp-shared-inference.toml"
@@ -357,3 +364,5 @@ features = ["ppo-training"]
 "configs/uv/model5-v7/uv.lock" = "ba4c38fb23d2c45193fa5c6e5a0bfe2801054c37f4e484dceeb191933a78843a"
 "configs/hpo/model5-w8-grouped-v7-compact-eager-v8.toml" = "2f64fa708682c8bfc5ea51f4e8862ed03218a8d6f8daafeb11d9d6bcb8d3196b"
 "configs/experiments/hpo-rust-model5-w8-grouped-v7-compact-eager-v8-base.toml" = "6cdf1003e19af042adf22f3f5f45811e617c07daf4ce7545d35fbfbb6869459f"
+"configs/hpo/model5-w8-grouped-v7-compact-eager-v9.toml" = "43026f3e81db8a507b18f07c814f9f695c1b9fbd66478ab3c50fc816022eef52"
+"configs/experiments/hpo-rust-model5-w8-grouped-v7-compact-eager-v9-base.toml" = "241abb39c5f2bfaf071fc3e4adf0617020aba365c8eba2d3c9ba97feb28ec15f"

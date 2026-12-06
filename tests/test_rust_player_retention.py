@@ -895,6 +895,116 @@ def test_hpo_retirement_groups_one_generation_when_both_budgets_fit(
     registry.pool.close()
 
 
+def test_pending_retirement_rechecks_protected_references_before_unlink(recorded_retention_parent):
+    from gf_common.domain import ContractError
+
+    registry, deadline = recorded_retention_parent(keep_inference=False, parent_bytes=2**24,
+        source_bytes=2**24)
+    paths = registry.directory / 'artifacts' / '000001'
+    registry.retain_hpo(None, consumer_settlement_sha256='8' * 64, deadline=deadline,
+        defer_artifacts=True)
+    assert registry.pending_artifact_retirement == 2
+    assert {path.name for path in paths.iterdir()} == {'inference.json', 'weights.pt', 'resume.json', 'resume.pt'}
+    with pytest.raises(ContractError):
+        registry.finish_artifact_retirement(1, deadline=deadline)
+
+    # An active service reference acquired for the next plan protects
+    # inference files while leaving expired resume files eligible.
+    registry.registry['service_references']['next'] = {'status': 'active', 'binding': {'generation': 1}}
+    registry.finish_artifact_retirement(2, deadline=deadline)
+    assert registry.pending_artifact_retirement is None
+    assert {path.name for path in paths.iterdir()} == {'inference.json', 'weights.pt'}
+    with pytest.raises(ContractError):
+        registry.finish_artifact_retirement(2, deadline=deadline)
+
+    registry.retain_hpo(None, consumer_settlement_sha256='8' * 64, deadline=deadline,
+        defer_artifacts=True)
+    assert registry.pending_artifact_retirement is None
+    registry.pool.close()
+
+
+@pytest.mark.parametrize('source_mib,parent_in_use_mib,prejoin,option,reserve_parent,expected_mib,overlaps', [
+    (24, 0, True, True, False, 8, True),
+    (12, 2, True, True, False, 8, True),
+    (12, 2, True, True, True, 8, True),
+    (11, 2, True, True, True, 5, False),
+    (10, 0, True, True, False, 10, False),
+    (6, 0, True, True, False, 6, False),
+    (24, 0, False, True, False, 24, False),
+    (24, 0, True, False, False, 24, False),
+])
+def test_collection_workspace_switch_uses_actual_parent_source(
+        recorded_retention_parent, source_mib, parent_in_use_mib, prejoin, option,
+        reserve_parent, expected_mib, overlaps):
+    from types import SimpleNamespace
+
+    from gf_common.card_instance import GROUPED_GENERATOR_V7
+    from gf_training.rust_player_collection import RustPlayerCollector
+
+    mib = 2**20
+    registry, deadline = recorded_retention_parent(keep_inference=False,
+        parent_bytes=4*mib, source_bytes=source_mib*mib)
+    registry.config.server = SimpleNamespace(shared_max_active_games=2 if prejoin else None)
+    registry.config.actions = SimpleNamespace(generator=GROUPED_GENERATOR_V7)
+    if option:
+        registry.config.hpo_spec['operating']['prejoin_retirement_workspace_bytes'] = 8*mib
+    registry.retain_hpo(None, consumer_settlement_sha256='8' * 64, deadline=deadline, defer_artifacts=option)
+    collector = RustPlayerCollector.__new__(RustPlayerCollector)
+    collector.registry, collector.config = registry, registry.config
+    collector.declaration = {'game_concurrency': 2}
+    plan = SimpleNamespace(groups=[SimpleNamespace(episodes=[None, None])], execution_deadline=deadline,
+        linkage={'collection_generation': 2})
+    original = registry.directory / 'artifacts' / '000001' / 'resume.pt'
+    with registry.writer.parent_budget.reserve(parent_in_use_mib*mib):
+        grant, retirement = collector._writer_workspace(plan, native_rollout=True,
+            actor_owned_journal=True, waves=False, reserve_parent=reserve_parent)
+        assert grant == expected_mib*mib
+        assert original.exists() is overlaps
+        if overlaps:
+            assert retirement is not None
+            # Use the same Source loan the writer would reserve at startup.
+            with registry.budget.reserve(grant):
+                retirement()
+            assert not original.exists()
+        else:
+            assert retirement is None
+    assert registry.pending_artifact_retirement is None
+    registry.pool.close()
+
+
+@pytest.mark.parametrize('boundary', ['continuing', 'pause', 'explicit', 'live-cadence', 'budget', 'updates', 'time', 'v8'])
+def test_hpo_commit_boundary_defers_only_continuing_updates(recorded_retention_parent, boundary):
+    import time
+    from types import SimpleNamespace
+
+    from gf_cli.rust_player_evaluation import LiveRustValidation
+    from gf_training.rust_player_learning import RustHpoOperations
+
+    registry, deadline = recorded_retention_parent(keep_inference=False, parent_bytes=2**24,
+        source_bytes=2**24)
+    config = registry.config
+    config.training = SimpleNamespace(max_updates=2 if boundary == 'updates' else 3)
+    config.hpo_spec.update(decision_budget=100,
+        training_opponents={'version': '2', 'generation_interval_updates': 2 if boundary == 'live-cadence' else 3})
+    if boundary != 'v8':
+        config.hpo_spec['operating']['prejoin_retirement_workspace_bytes'] = 2**20
+    if boundary == 'explicit':
+        config.hpo_spec['operating']['checkpoint_evaluation'] = {'updates': (2,), 'retain_updates': ()}
+    registry.state['used_decisions'] = 100 if boundary == 'budget' else 20
+    ops = RustHpoOperations.__new__(RustHpoOperations)
+    validation = LiveRustValidation(None, SimpleNamespace(config=SimpleNamespace(checkpoint_evaluation=None)),
+        None, None)
+    vars(ops).update(config=config, registry=registry, collector=SimpleNamespace(runtime=None),
+        last_consumer_settlement_sha256='8' * 64, live_checkpoint=validation)
+    ops.retain(registry.directory, 2, config, deadline,
+        next_collection_admission=time.monotonic() - 1 if boundary == 'time' else deadline,
+        pause_after_update=2 if boundary == 'pause' else None)
+    old = registry.directory / 'artifacts' / '000001' / 'resume.pt'
+    assert old.exists() is (boundary == 'continuing')
+    assert registry.pending_artifact_retirement == (2 if boundary == 'continuing' else None)
+    registry.pool.close()
+
+
 @pytest.mark.parametrize('hpo,retirements', [(True, 1), (False, 3)])
 def test_single_hpo_and_ordinary_use_individual_writes(recorded_retention_parent, monkeypatch, hpo, retirements):
     import os

@@ -319,6 +319,13 @@ v7 game actor to complete Create while Journal registration runs. A shared
 admission signal releases Join only after the complete cohort is validated and
 assigned. The original actor and managed server own cleanup of their Create work.
 
+[ADR0124](adr/0124-native-hpo-prejoin-retirement.md) optionally uses this
+prejoin window for the preceding committed generation's physical retirement.
+The writer and the same-thread parent retirement share the admitted Source
+account. The parent only uses the configured dedicated workspace when both
+owners fit. Join follows both retirement and Journal registration. Evaluation,
+pause, and stopping boundaries keep retirement serial.
+
 [ADR0096](adr/0096-actor-journal-terminal-encoding.md) moves encoding for this
 actor-owned path to the end of each game. During play the actor owns an
 append-only event bank per seat and binds the candidate table, selection,

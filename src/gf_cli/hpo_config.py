@@ -129,6 +129,32 @@ class RustPlayerCheckpointEvaluationOperatingConfig(RustPlayerPublicOperatingCon
     pass
 
 
+@dataclass(frozen=True, kw_only=True)
+class _PrejoinRetirementOperatingConfig(HPOOperatingConfig):
+    prejoin_retirement_workspace_bytes: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class _PublicPrejoinRetirementOperatingConfig(
+    RustPlayerPublicOperatingConfig, _PrejoinRetirementOperatingConfig,
+):
+    pass
+
+
+@dataclass(frozen=True, kw_only=True)
+class _CheckpointPrejoinRetirementOperatingConfig(
+    CheckpointEvaluationOperatingConfig, _PrejoinRetirementOperatingConfig,
+):
+    pass
+
+
+@dataclass(frozen=True, kw_only=True)
+class _PublicCheckpointPrejoinRetirementOperatingConfig(
+    RustPlayerCheckpointEvaluationOperatingConfig, _PrejoinRetirementOperatingConfig,
+):
+    pass
+
+
 @dataclass(frozen=True)
 class HPOStorageConfig:
     parent_root: str = "runs/hpo"
@@ -418,8 +444,13 @@ def materialize_hpo_run(loaded_campaign: LoadedHPOConfig, settings: Any, *, lear
     if isinstance(campaign, _RustPPODataCampaign):
         data_run_cls = RustPPODataPublicHpoRun if isinstance(run, RustPlayerPublicHpoRunConfigV2) else RustPPODataHpoRun
         run = data_run_cls(**asdict(run), ppo_source=campaign.ppo_source)
-    source_mib=min(base.preprocessing.memory_budget_mib,operating.source_budget_bytes//1024**2)
+    source_mib = _projected_source_mib(base.preprocessing.memory_budget_mib, operating)
     _validate_hpo_source_codec(source_mib)
+    if isinstance(operating, _PrejoinRetirementOperatingConfig):
+        from gf_training.hpo_lineage import require_prejoin_retirement_budget
+
+        require_prejoin_retirement_budget(operating.prejoin_retirement_workspace_bytes,
+            parent_budget_bytes=operating.parent_budget_bytes, source_mib=source_mib)
     preprocessing=preparation_config(asdict(replace(base.preprocessing,memory_budget_mib=source_mib)))
     training=replace(base.training,device='cuda:0',seeds=(learning_seed,),max_updates=operating.max_updates,
         max_owned_bytes=storage.destination_capacity_bytes,admission_reservation_bytes=storage.admission_reservation_bytes)
@@ -473,6 +504,10 @@ def _merge(base: Json, override: Any) -> Json:
 def _validate_hpo_source_codec(source_mib: int) -> None:
     if source_mib > 12 * 1024:
         raise ContractError('HPO current original snapshot codec supports at most12GiB; select a narrower base preprocessing envelope')
+
+
+def _projected_source_mib(base_mib: int, operating: HPOOperatingConfig) -> int:
+    return min(base_mib, operating.source_budget_bytes // 1024**2)
 
 
 def normalized_rust_player_hpo(effective: Json, *, inputs: tuple[Json, ...]) -> LoadedConfig:
@@ -564,13 +599,20 @@ def normalized_rust_player_hpo(effective: Json, *, inputs: tuple[Json, ...]) -> 
 
 
 def _operating(value: Any, *, rust_player: bool = False) -> HPOOperatingConfig:
-    """Validate existing resource controls; callers separately own checkpoint configuration."""
-    if type(value) is dict and 'checkpoint_evaluation' in value:
-        value = {key: item for key, item in value.items() if key != 'checkpoint_evaluation'}
-    post = 'post_host_seconds' in value if type(value) is dict else False
-    if post and rust_player:
-        p = finite_number(value['post_host_seconds'], 0, 1e12, strict_low=True)
-        value = {key: item for key, item in value.items() if key != 'post_host_seconds'}
+    """Validate resource controls; callers separately own checkpoint configuration."""
+    post_host_seconds = None
+    workspace = None
+    if type(value) is dict:
+        value = dict(value)
+        value.pop('checkpoint_evaluation', None)
+        if 'post_host_seconds' in value and rust_player:
+            post_host_seconds = finite_number(value.pop('post_host_seconds'), 0, 1e12, strict_low=True)
+        if 'prejoin_retirement_workspace_bytes' in value:
+            if not rust_player:
+                raise ContractError('operating.prejoin_retirement_workspace_bytes requires Native HPO6')
+            from gf_training.hpo_lineage import prejoin_retirement_workspace_bytes
+
+            workspace = prejoin_retirement_workspace_bytes(value.pop('prejoin_retirement_workspace_bytes'))
     raw = _merge(asdict(HPOOperatingConfig()), value)
     for item in raw.values():
         integer(item, 1, 2**63 - 1)
@@ -583,7 +625,14 @@ def _operating(value: Any, *, rust_player: bool = False) -> HPOOperatingConfig:
             # This capacity belongs only to the unchanged fresh evaluation path.
             raise ContractError("fresh HPO evaluation capacity must cover both participant roles at operating.game_concurrency")
         raise ContractError("both simultaneous participant roles must be admitted")
-    return RustPlayerPublicOperatingConfig(**raw, post_host_seconds=p) if post and rust_player else HPOOperatingConfig(**raw)
+    if workspace is not None:
+        if post_host_seconds is not None:
+            return _PublicPrejoinRetirementOperatingConfig(**raw, post_host_seconds=post_host_seconds,
+                prejoin_retirement_workspace_bytes=workspace)
+        return _PrejoinRetirementOperatingConfig(**raw, prejoin_retirement_workspace_bytes=workspace)
+    if post_host_seconds is not None:
+        return RustPlayerPublicOperatingConfig(**raw, post_host_seconds=post_host_seconds)
+    return HPOOperatingConfig(**raw)
 
 
 def _path(value: Any, origin: Path) -> str:
@@ -714,8 +763,13 @@ def campaign_config(value: Json, *, origin: Path, _pinned_base: LoadedConfig | N
     if checkpoint is not None:
         if rust_player and session <= wall:
             raise ContractError('checkpoint_evaluation requires session_seconds greater than run_wall_seconds')
-        operating_cls = (RustPlayerCheckpointEvaluationOperatingConfig
-            if isinstance(operating, RustPlayerPublicOperatingConfig) else CheckpointEvaluationOperatingConfig)
+        operating_cls: type[CheckpointEvaluationOperatingConfig]
+        if isinstance(operating, _PrejoinRetirementOperatingConfig):
+            operating_cls = (_PublicCheckpointPrejoinRetirementOperatingConfig
+                if isinstance(operating, RustPlayerPublicOperatingConfig) else _CheckpointPrejoinRetirementOperatingConfig)
+        else:
+            operating_cls = (RustPlayerCheckpointEvaluationOperatingConfig
+                if isinstance(operating, RustPlayerPublicOperatingConfig) else CheckpointEvaluationOperatingConfig)
         operating = operating_cls(**asdict(operating), checkpoint_evaluation=checkpoint)
     model = hpo_model_config(_merge(asdict(model), model_fields), layout=CORRECTED_CARD_INSTANCE_LAYOUT)
     if model.model_id != value["model_id"]:
@@ -773,6 +827,20 @@ def campaign_config(value: Json, *, origin: Path, _pinned_base: LoadedConfig | N
             or base.config.server.simulator_revision != base.config.actions.action_contract.simulator_revision
             or base.config.run.split != "train"):
         raise ContractError("HPO requires a matching corrected model3 training experiment base")
+    if isinstance(operating, _PrejoinRetirementOperatingConfig):
+        from gf_training.hpo_lineage import (
+            require_prejoin_retirement_budget,
+            require_prejoin_retirement_profile,
+        )
+
+        assert runtime is not None
+        require_prejoin_retirement_profile(actions=base.config.actions, runtime=runtime,
+            server=base.config.server, model=model,
+            staged=isinstance(getattr(base.config, 'storage', None), StagedGroupPackStorageConfig),
+            encoder=encoder, curriculum=curriculum)
+        require_prejoin_retirement_budget(operating.prejoin_retirement_workspace_bytes,
+            parent_budget_bytes=operating.parent_budget_bytes,
+            source_mib=_projected_source_mib(base.config.preprocessing.memory_budget_mib, operating))
     if checkpoint is not None:
         if not isinstance(base.config.run, RunConfigV2):
             raise ContractError('checkpoint_evaluation requires the original evaluation phase deadlines')
