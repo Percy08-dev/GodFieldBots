@@ -20,6 +20,14 @@ from gf_models.sharded_arrays import (
 )
 from gf_models.structured_sealed import checksum as sealed_checksum
 from gf_models.structured_sealed import parse_sealed_object
+from gf_training._cold_audit import (
+    _COLD_TOTAL_SLOTS,
+    ColdCanonical,
+    ColdRecords,
+    _ColdBatch,
+    _ColdSealedScope,
+    read_cold_record,
+)
 from gf_training.group_pack_pool import PackedArtifactPool
 from gf_training.group_pack_resources import close_resources, retain_cleanup
 from gf_training.group_pack_source import OriginalFile
@@ -133,9 +141,11 @@ def _audit_retirement(control: HostControl, state: Json, prepared: Json,
 def _audit_retirement_data(state: Json, prepared: Json,
                       pool: PackedArtifactPool, loans: list[Any], deadline: float, *, hpo: bool = False,
                       operating: Json | None = None, parent_directory: Path,
-                           record_root: Path, session_finish: str) -> None:
+                           record_root: Path, session_finish: str, records: ColdRecords | None = None) -> None:
     from gf_training.rust_player_supervision import read_control_record
-    close, checksum = read_control_record(Path(prepared['close_ack_path']), record_root)
+    close_path = Path(prepared['close_ack_path'])
+    close, checksum = (records.read(close_path, prepared['close_ack_sha256'], protocol_root=record_root)
+        if records is not None else read_control_record(close_path, record_root))
     if checksum != prepared['close_ack_sha256']:
         raise ContractError('cold close acknowledgement changed')
     invocation = prepared['invocation_id']
@@ -153,7 +163,7 @@ def _audit_retirement_data(state: Json, prepared: Json,
         if close[key] != health[key]:
             raise ContractError('cold close/health retirement digest differs')
         body, _ = _read(root / 'retirement' / f'{name}-{invocation}.json', pool.budget,
-            deadline, close[key], loans=loans)
+            deadline, close[key], loans=loans, cold_once=records is not None)
         if body['schema_version'] != 1 or body['kind'] != kind or body['invocation_id'] != invocation or body['run_id'] != state['run_id']:
             raise ContractError('cold actual retirement record identity differs')
         bodies[name] = body
@@ -164,33 +174,46 @@ def _audit_retirement_data(state: Json, prepared: Json,
             or bodies['cache']['service_retirement_sha256'] != close['service_retirement_sha256']
             or bodies['cache']['consumer_settlement_sha256'] != bodies['service']['consumer_settlement_sha256']):
         raise ContractError('cold actual service/cache retirement DAG differs')
-    registry, _ = _read(root / 'artifact-registry.json', pool.budget, deadline, loans=loans)
+    registry_path = root / 'artifact-registry.json'
+    registry, _ = (records.read(registry_path) if records is not None else
+        _read(registry_path, pool.budget, deadline, loans=loans))
     validate_record_shape(registry, 'registry', hpo=hpo)
     if registry['run_id'] != state['run_id'] or registry['runtime_binding_sha256'] != state['runtime_binding_sha256']:
         raise ContractError('cold actual artifact registry identity differs')
     from gf_training.rust_player_retention import audit_artifact_files_data
     audit_artifact_files_data(state, prepared, registry, pool, loans, deadline, hpo=hpo,
-        operating=operating, parent_directory=parent_directory, record_root=record_root, session_finish=session_finish)
+        operating=operating, parent_directory=parent_directory, record_root=record_root, session_finish=session_finish,
+        records=records)
     explicit = state['effective_config'].get('hpo_spec', {}).get('training_opponents', {}).get('version') == '2'
     for token, entry in registry['service_references'].items():
-        binding, evidence = _read_released_cache_reference(registry, token, root, pool, deadline, loans, explicit=explicit)
+        binding, evidence = _read_released_cache_reference(registry, token, root, pool, deadline, loans,
+            explicit=explicit, records=records)
         if 'resident_wave_path' in evidence:
-            _audit_resident_wave_release(evidence, binding, parent=root, pool=pool, deadline=deadline, loans=loans)
+            _audit_resident_wave_release(evidence, binding, parent=root, pool=pool, deadline=deadline, loans=loans,
+                records=records)
         if binding['invocation_id'] == invocation and bodies['cache']['releases'].get(token) != entry['release_sha256']:
             raise ContractError('cold cache aggregate omits an actual current invocation release')
 
 
 def _read_released_cache_reference(registry: Json, token: str, parent: Path, pool: PackedArtifactPool,
-                                   deadline: float, loans: list[Any], *, explicit: bool) -> tuple[Json, Json]:
+                                   deadline: float, loans: list[Any], *, explicit: bool,
+                                   records: ColdRecords | None = None) -> tuple[Json, Json]:
     from gf_common.rust_player import hex_identity
 
     entry = registry['service_references'].get(token)
     if entry is None or entry['status'] != 'released' or entry['release_sha256'] is None:
         raise ContractError('cold cache reference was not actually published and released')
     directory = parent / 'rust-cache-references' / hex_identity(token, 32)
-    acquisition, _ = _read(directory / 'acquisition.json', pool.budget, deadline, entry['acquisition_sha256'], loans=loans)
-    publication, _ = _read(directory / 'publication.json', pool.budget, deadline, entry['publication_sha256'], loans=loans)
-    release, _ = _read(directory / 'release.json', pool.budget, deadline, entry['release_sha256'], loans=loans)
+    paths = (directory / 'acquisition.json', directory / 'publication.json', directory / 'release.json')
+    key = (token, explicit, entry['acquisition_sha256'], entry['publication_sha256'], entry['release_sha256'])
+    if records is not None:
+        witness = records.cached_witness(key, paths)
+        if witness is not None:
+            return witness
+    acquisition, publication, release = [
+        (records.read(path, checksum) if records is not None else
+         _read(path, pool.budget, deadline, checksum, loans=loans))[0]
+        for path, checksum in zip(paths, key[2:], strict=True)]
     binding = entry['binding']
     evidence = release['evidence']
     released_alias = False
@@ -221,6 +244,11 @@ def _read_released_cache_reference(registry: Json, token: str, parent: Path, poo
                 or any(record[key] != binding[key] for record in (ack, evidence)
                     for key in ('invocation_id', 'service_id', 'cache_identity'))):
             raise ContractError('cold cache publication/release belongs to another actual version or service')
+    if records is not None:
+        del acquisition, publication, release
+        if explicit:
+            del ack
+        records.retain_witness(key, paths, binding, evidence)
     return binding, evidence
 
 
@@ -232,14 +260,16 @@ def _resident_wave_path(parent: Path, wave: Json) -> Path:
 
 
 def _audit_resident_wave_release(evidence: Json, binding: Json, *, parent: Path, pool: PackedArtifactPool,
-                                 deadline: float, loans: list[Any]) -> None:
+                                 deadline: float, loans: list[Any], records: ColdRecords | None = None) -> None:
     from gf_training.rust_player_lineage import checked_resident_wave
 
     path = Path(evidence['resident_wave_path'])
     if path.parent != parent / 'retirement' or not path.name.startswith('resident-wave-'):
         raise ContractError('cache wave release leaves the original retirement namespace')
     mark = len(loans)
-    raw, _ = _read(path, pool.budget, deadline, evidence['consumer_settlement_sha256'], loans=loans)
+    expected = evidence['consumer_settlement_sha256']
+    raw, _ = (records.read(path, expected) if records is not None else
+        _read(path, pool.budget, deadline, expected, loans=loans))
     wave = checked_resident_wave(raw)
     observation = {'checkpoint': binding['inference_sha256'], 'token': binding['token'], 'epoch': binding['generation']}
     if (path != _resident_wave_path(parent, wave) or wave['run_id'] != binding['run_id']
@@ -252,7 +282,7 @@ def _audit_resident_wave_release(evidence: Json, binding: Json, *, parent: Path,
 
 
 def _audit_resident_waves(manifest: Json, *, parent: Path, state: Json, pool: PackedArtifactPool,
-                          deadline: float, loans: list[Any]) -> None:
+                          deadline: float, loans: list[Any], records: ColdRecords | None = None) -> None:
     """Verify the sealed partition against independently held wave and cache receipts."""
     from gf_training.rust_player_lineage import validate_resident_waves
 
@@ -266,14 +296,16 @@ def _audit_resident_waves(manifest: Json, *, parent: Path, state: Json, pool: Pa
             raise ContractError('sealed collection omits its original resident wave witnesses')
         return
     mark = len(loans)
-    _audit_resident_wave_receipts(manifest, waves, parent=parent, state=state, pool=pool, deadline=deadline, loans=loans)
+    _audit_resident_wave_receipts(manifest, waves, parent=parent, state=state, pool=pool, deadline=deadline,
+        loans=loans, records=records)
     for loan in loans[mark:]:
         loan.close()
     del loans[mark:]
 
 
 def _audit_resident_wave_receipts(manifest: Json, waves: list[Json], *, parent: Path, state: Json,
-                                  pool: PackedArtifactPool, deadline: float, loans: list[Any]) -> None:
+                                  pool: PackedArtifactPool, deadline: float, loans: list[Any],
+                                  records: ColdRecords | None = None) -> None:
     import hashlib
 
     usage = manifest['service_usage']
@@ -281,7 +313,9 @@ def _audit_resident_wave_receipts(manifest: Json, waves: list[Json], *, parent: 
             or manifest['runtime_binding_sha256'] != state['runtime_binding_sha256']
             or state['invocations'].get(usage['invocation_id'], {}).get('admission_sha256') != usage['admission_sha256']):
         raise ContractError('resident wave does not bind the actual source invocation')
-    registry, _ = _read(parent / 'artifact-registry.json', pool.budget, deadline, loans=loans)
+    registry_path = parent / 'artifact-registry.json'
+    registry, _ = (records.read(registry_path) if records is not None else
+        _read(registry_path, pool.budget, deadline, loans=loans))
     validate_record_shape(registry, 'registry', hpo=True)
     if any(registry[key] != state[key] for key in ('run_id', 'runtime_binding_sha256')):
         raise ContractError('resident wave cache registry belongs to another original run')
@@ -290,14 +324,20 @@ def _audit_resident_wave_receipts(manifest: Json, waves: list[Json], *, parent: 
     for wave in waves:
         path = _resident_wave_path(parent, wave)
         checksum = hashlib.sha256((canonical(wave) + '\n').encode()).hexdigest()
-        _read(path, pool.budget, deadline, checksum, loans=loans)
+        if records is not None:
+            records.read(path, checksum)
+        else:
+            _read(path, pool.budget, deadline, checksum, loans=loans)
         for label, used in wave['bindings'].items():
             token = used['token']
             if token not in references:
-                binding, evidence = _read_released_cache_reference(registry, token, parent, pool, deadline, loans, explicit=True)
+                binding, evidence = _read_released_cache_reference(registry, token, parent, pool, deadline, loans,
+                    explicit=True, records=records)
                 references[token] = binding, evidence
-                generation, _ = _read(parent / 'generations' / f"{used['epoch']:06}.json", pool.budget,
-                    deadline, binding['generation_sha256'], loans=loans)
+                generation_path = parent / 'generations' / f"{used['epoch']:06}.json"
+                generation_expected = binding['generation_sha256']
+                generation, _ = (records.read(generation_path, generation_expected) if records is not None else
+                    _read(generation_path, pool.budget, deadline, generation_expected, loans=loans))
                 validate_record_shape(generation, 'generation', hpo=True)
                 if (generation['generation'] != used['epoch'] or generation['run_id'] != state['run_id']
                         or generation['inference_sha256'] != used['checkpoint']
@@ -536,8 +576,10 @@ class ColdFinalizedRustParent:
 
 
 def _read(path: Path, budget: Any, deadline: float, expected: str | None = None,
-          *, loans: list[Any], hpo_update: bool = False) -> tuple[Json, str]:
+          *, loans: list[Any], hpo_update: bool = False, cold_once: bool = False) -> tuple[Json, str]:
     """Borrowed JSON within this one admitted helper scope, no data authority."""
+    if cold_once:
+        return read_cold_record(path, budget, deadline, expected, loans=loans, hpo_update=hpo_update)
     compressed_rollout = path.name == COMPRESSED_ROLLOUT_MANIFEST
     if hpo_update or compressed_rollout:
         expected = sealed_checksum(expected)
@@ -780,7 +822,7 @@ def _audit_raw_originals(originals: Any, *, loaded: Any, state: Json, previous: 
 
 def _audit_source_device_plan(update: Json, *, loaded: Any, state: Json, source_invocation: str,
                               record_root: Path, pool: PackedArtifactPool, deadline: float,
-                              loans: list[Any]) -> None:
+                              loans: list[Any], records: ColdRecords | None = None) -> None:
     """Saved source receipts are DATA, not an old live HostAdmission/operation."""
     from dataclasses import replace
 
@@ -798,8 +840,12 @@ def _audit_source_device_plan(update: Json, *, loaded: Any, state: Json, source_
     if any(not path.is_absolute() or not path.is_relative_to(record_root) or '..' in path.parts
             for path in (op_path, admit_path)):
         raise ContractError('source operation/admission leaves original record root')
-    operation, operation_sha = _read(op_path, pool.budget, deadline, entry['operation_sha256'], loans=loans)
-    admission, admission_sha = _read(admit_path, pool.budget, deadline, entry['admission_sha256'], loans=loans)
+    if records is not None:
+        operation, operation_sha = records.read(op_path, entry['operation_sha256'], protocol_root=record_root)
+        admission, admission_sha = records.read(admit_path, entry['admission_sha256'], protocol_root=record_root)
+    else:
+        operation, operation_sha = _read(op_path, pool.budget, deadline, entry['operation_sha256'], loans=loans)
+        admission, admission_sha = _read(admit_path, pool.budget, deadline, entry['admission_sha256'], loans=loans)
     validate_operation(operation)
     validate_local_admission(admission)
     if (operation['schema_version'] != 2 or admission['invocation_id'] != source_invocation
@@ -835,7 +881,8 @@ def _audit_source_device_plan(update: Json, *, loaded: Any, state: Json, source_
 def _audit_update(cold: Any, ownership: Any, pool: PackedArtifactPool,
                   loaded: Any, state: Json, previous: Json, current: Json,
                   update: Json, deadline: float, *, control_loans: list[Any],
-                  inference_files: dict[int, str] | None = None) -> Json:
+                  inference_files: dict[int, str] | None = None, scope: _ColdSealedScope | None = None,
+                  batch: _ColdBatch | None = None) -> Json:
     from gf_common.hpo import validate_update_diagnostics
     from gf_training.rust_player_evaluation import RustCompletedParentAudit
     from gf_training.rust_player_source import (
@@ -871,7 +918,11 @@ def _audit_update(cold: Any, ownership: Any, pool: PackedArtifactPool,
             or proof['player_producer'] != state['identity']['player_runtime']['producer']
             or proof.get('ppo_source') != mode):
         raise ContractError('cold Source/update/generation ownership correspondence differs')
-    if type(cold) is ColdContinuation:
+    if scope is not None:
+        if mode is None or schedule is None or batch is None:
+            raise ContractError('optimized cold audit requires the original sealed v2 Source')
+        record_root = scope.record_root
+    elif type(cold) is ColdContinuation:
         cold.require_pair()
         record_root = cold._control.root
         if mode is None:
@@ -896,7 +947,8 @@ def _audit_update(cold: Any, ownership: Any, pool: PackedArtifactPool,
                 settings=loaded.config.preprocessing, deadline=deadline)
     if mode is not None:
         return _audit_sealed_update(ownership, pool, loaded, state, previous, current, update,
-            deadline, expected=expected, record_root=record_root, control_loans=control_loans, expected_schedule=schedule)
+            deadline, expected=expected, record_root=record_root, control_loans=control_loans,
+            expected_schedule=schedule, scope=scope, batch=batch)
     return _audit_update_data(originals, ownership, pool, loaded, state, previous, current, update,
         deadline, record_root=record_root, control_loans=control_loans, expected_schedule=schedule)
 
@@ -916,7 +968,8 @@ def _audit_ordinary_update_counts(recipe: PPOUpdateConfig, previous: Json, curre
 def _audit_sealed_update(ownership: Any, pool: PackedArtifactPool, loaded: Any, state: Json,
                          previous: Json, current: Json, update: Json, deadline: float, *,
                          expected: Path, record_root: Path, control_loans: list[Any], verify_numeric_hash: bool | None = None,
-                         expected_schedule: list[Json] | None = None) -> Json:
+                         expected_schedule: list[Json] | None = None, scope: _ColdSealedScope | None = None,
+                         batch: _ColdBatch | None = None) -> Json:
     """Normal saved audit for a writer-attested collection and a committed update."""
     from gf_common.hpo import optimizer_delta
     from gf_training.hpo_collection import selection_for_counts
@@ -1002,7 +1055,7 @@ def _audit_sealed_update(ownership: Any, pool: PackedArtifactPool, loaded: Any, 
                 or digest(manifest['capture_authority']) != proof['capture_authority_sha256']):
             raise ContractError('sealed resident wave differs from the original Source retirement witness')
         _audit_resident_waves(manifest, parent=ownership.directory, state=state, pool=pool, deadline=deadline,
-            loans=control_loans)
+            loans=control_loans, records=scope.records if scope is not None else None)
         if canonical(manifest['training_episodes']) != canonical(episodes):
             raise ContractError('sealed v2 manifest learning seats differ from the Source proof')
         for row in manifest['episodes']:
@@ -1010,17 +1063,25 @@ def _audit_sealed_update(ownership: Any, pool: PackedArtifactPool, loaded: Any, 
                 raise ContractError('sealed v2 training game lacks its natural terminal')
             outcomes[row['episode_id']] = row['outcome']
 
-    observed = verify_saved_pack(expected, evidence, run_id=state['run_id'],
-        manifest_sha256=proof['manifest_sha256'], deadline=deadline, budget=pool.budget,
-        audit_manifest=audit_manifest if expected_schedule is not None else None,
-        max_source_file_bytes=loaded.config.preprocessing.max_source_file_mib * 1024**2 if expected_schedule is not None else None)
+    if scope is not None:
+        assert batch is not None and batch.pack is not None
+        observed = batch.pack.audit(scope.canonical, limit=scope.limit, audit_manifest=audit_manifest)
+        batch.pack.finish(state['run_id'])
+        batch.pack.close()
+    else:
+        observed = verify_saved_pack(expected, evidence, run_id=state['run_id'],
+            manifest_sha256=proof['manifest_sha256'], deadline=deadline, budget=pool.budget,
+            audit_manifest=audit_manifest if expected_schedule is not None else None,
+            max_source_file_bytes=loaded.config.preprocessing.max_source_file_mib * 1024**2 if expected_schedule is not None else None)
     mark = len(control_loans)
     _audit_source_device_plan(update, loaded=loaded, state=state, source_invocation=usage['invocation_id'],
-        record_root=record_root, pool=pool, deadline=deadline, loans=control_loans)
+        record_root=record_root, pool=pool, deadline=deadline, loans=control_loans,
+        records=scope.records if scope is not None else None)
     numeric = rollout_manifest_path(ownership.directory / 'numeric' / batch_id, update['numeric_files'])
     if ownership.directory / update['numeric'] != numeric.parent or update['numeric_files'][numeric.name] != update['numeric_sha256']:
         raise ContractError('sealed PPO numeric manifest path or checksum differs')
-    header, _ = _read(numeric, pool.budget, deadline, update['numeric_sha256'], loans=control_loans)
+    header, _ = _read(numeric, pool.budget, deadline, update['numeric_sha256'], loans=control_loans,
+        cold_once=scope is not None)
     native_rollout_schema(header, hpo=hpo, expected_source=proof['ppo_source'])
     if expected_schedule is not None:
         numeric_coordinates = [(row['episode'], row['actor'], len(row['frames']), row['outcome'])
@@ -1245,15 +1306,21 @@ def _audit_empty_originals(originals: Any, *, loaded: Any, state: Json, current:
         raise
 
 
-def _audit_empty(cold: ColdContinuation, ownership: Any, pool: PackedArtifactPool,
-                 loaded: Any, state: Json, current: Json, marker: Json, deadline: float, loans: list[Any]) -> Json | None:
+def _audit_empty(cold: ColdContinuation | None, ownership: Any, pool: PackedArtifactPool,
+                 loaded: Any, state: Json, current: Json, marker: Json, deadline: float, loans: list[Any],
+                 *, scope: _ColdSealedScope | None = None) -> Json | None:
     from gf_training.rust_player_lineage import validate_empty_collection
     from gf_training.rust_player_source import RustColdOriginals
     validate_empty_collection(marker, state=state, config=loaded.config)
-    admission, _, _ = cold.require_pair()
+    if scope is not None:
+        admission = scope.admission
+    else:
+        assert cold is not None
+        admission, _, _ = cold.require_pair()
     mode = source_mode(state['effective_config'])
     originals = None
     if mode is None:
+        assert cold is not None
         originals = RustColdOriginals(cold, ownership, Path(marker['descriptor_path']), marker['descriptor_sha256'],
             pool=pool, settings=loaded.config.preprocessing, deadline=deadline)
     mark = len(loans)
@@ -1263,8 +1330,9 @@ def _audit_empty(cold: ColdContinuation, ownership: Any, pool: PackedArtifactPoo
             raise ContractError('empty batch must not have a numeric payload')
         for generation in current['parent_controls']['snapshot_pool']:
             if generation not in inference_files:
-                row, _ = _read(ownership.directory / 'generations' / f'{generation:06}.json', pool.budget,
-                    deadline, loans=loans)
+                generation_path = ownership.directory / 'generations' / f'{generation:06}.json'
+                row, _ = (scope.records.read(generation_path) if scope is not None else
+                    _read(generation_path, pool.budget, deadline, loans=loans))
                 inference_files[generation] = row['inference_sha256']
                 del row
     except BaseException as error:
@@ -1277,7 +1345,8 @@ def _audit_empty(cold: ColdContinuation, ownership: Any, pool: PackedArtifactPoo
             marker=marker, admission=admission, parent=ownership.directory, inference_files=inference_files, loans=loans)
     else:
         observed = _audit_sealed_empty(pool, loaded, state, current, marker, admission,
-            parent=ownership.directory, inference_files=inference_files, deadline=deadline, loans=loans)
+            parent=ownership.directory, inference_files=inference_files, deadline=deadline, loans=loans,
+            scope=scope)
     inference_files.clear()
     for loan in loans[mark:]:
         loan.close()
@@ -1287,7 +1356,8 @@ def _audit_empty(cold: ColdContinuation, ownership: Any, pool: PackedArtifactPoo
 
 def _audit_sealed_empty(pool: PackedArtifactPool, loaded: Any, state: Json, current: Json,
                         marker: Json, admission: Json, *, parent: Path,
-                        inference_files: dict[int, str], deadline: float, loans: list[Any] | None = None) -> Json:
+                        inference_files: dict[int, str], deadline: float, loans: list[Any] | None = None,
+                        scope: _ColdSealedScope | None = None) -> Json:
     from gf_training.rust_ppo_pack import verify_saved_pack
 
     _audit_empty_schedule(marker, state=state, current=current, loaded=loaded,
@@ -1314,7 +1384,8 @@ def _audit_sealed_empty(pool: PackedArtifactPool, loaded: Any, state: Json, curr
             raise ContractError('sealed v2 empty collection differs from the original manifest')
         if loans is None:
             raise ContractError('v2 sealed empty resident wave audit requires the actual Source account')
-        _audit_resident_waves(manifest, parent=parent, state=state, pool=pool, deadline=deadline, loans=loans)
+        _audit_resident_waves(manifest, parent=parent, state=state, pool=pool, deadline=deadline, loans=loans,
+            records=scope.records if scope is not None else None)
 
     return verify_saved_pack(Path(marker['descriptor_path']), marker['pack_verification'],
         run_id=state['run_id'], manifest_sha256=marker['manifest_sha256'], deadline=deadline, budget=pool.budget,
@@ -1324,7 +1395,8 @@ def _audit_sealed_empty(pool: PackedArtifactPool, loaded: Any, state: Json, curr
 
 def _audit_committed_data(context: Any, ownership: Any, pool: PackedArtifactPool, loaded: Any,
                           state: Json, prepared: Json, deadline: float, *,
-                          control_loans: list[Any]) -> tuple[Json, str, str, list[Json], Json | None]:
+                          control_loans: list[Any], scope: _ColdSealedScope | None = None
+                          ) -> tuple[Json, str, str, list[Json], Json | None]:
     """Shared immutable generation and configured Source audit; grants no Parent."""
     import hashlib
     hpo = getattr(loaded.config, 'hpo_spec', {}).get('schema_version') == 6
@@ -1338,12 +1410,14 @@ def _audit_committed_data(context: Any, ownership: Any, pool: PackedArtifactPool
     previous_loans: list[Any] = []
     current = None
     inference_files: dict[int, str] = {}
+    collection_root = Path(loaded.config.storage.db_root) / state['run_id'] / 'collections'
     chain_digest = hashlib.sha256()
     chain_digest.update(b'[')
     for generation in range(state['updates'] + 1):
         mark = len(control_loans)
-        current, checksum = _read(parent / 'generations' / f'{generation:06}.json', pool.budget,
-            deadline, loans=control_loans)
+        generation_path = parent / 'generations' / f'{generation:06}.json'
+        current, checksum = (scope.records.read(generation_path) if scope is not None else
+            _read(generation_path, pool.budget, deadline, loans=control_loans))
         current_loans = control_loans[mark:]
         validate_record_shape(current, 'generation', hpo=hpo)
         if generation:
@@ -1356,19 +1430,34 @@ def _audit_committed_data(context: Any, ownership: Any, pool: PackedArtifactPool
             integer(current['optimizer_steps'], 0, 0)
             integer(current['accepted_decisions'], 0, 0)
         if generation:
-            path = parent / 'updates' / update_name(generation, compressed=compressed)
-            # The decoded update/proof graph remains funded for its full
-            # raw/numeric audit; return only compact facts afterward.
+            # Return only compact facts after the funded update/proof audit.
             mark = len(control_loans)
-            update, _ = _read(path, pool.budget, deadline, current['update_sha256'], loans=control_loans,
-                hpo_update=hpo)
-            update_loans = control_loans[mark:]
+            batch = None
+            if scope is not None:
+                scope.fill(generation, parent=parent, collection_root=collection_root,
+                    run_id=state['run_id'], count=state['updates'], compressed=compressed)
+                batch = scope.pending[generation]
+                if batch.failure is not None:
+                    raise batch.failure
+                assert batch.update is not None and batch.update_loan is not None
+                update_loan = batch.update_loan
+                update, batch.update = batch.update, None
+                control_loans.extend(batch.loans)
+                batch.loans.clear()
+            else:
+                path = parent / 'updates' / update_name(generation, compressed=compressed)
+                update, _ = _read(path, pool.budget, deadline, current['update_sha256'], loans=control_loans,
+                    hpo_update=hpo)
+                update_loan = control_loans[mark]
             facts = _audit_update(context, ownership, pool, loaded, state,
-                previous, current, update, deadline, control_loans=control_loans, inference_files=inference_files)
+                previous, current, update, deadline, control_loans=control_loans, inference_files=inference_files,
+                scope=scope, batch=batch)
+            if scope is not None:
+                del scope.pending[generation]
             updates.append(facts)
             del update
             from gf_training.structured_rollout import _owned_bytes
-            update_loans[0].resize(_owned_bytes(facts))
+            update_loan.resize(_owned_bytes(facts))
         if hpo and loaded.config.hpo_spec['training_recipe']['version'] == 'hpo-ppo-v2':
             keep = [generation, *current['parent_controls']['snapshot_pool']]
             inference_files[generation] = current['inference_sha256']
@@ -1386,11 +1475,11 @@ def _audit_committed_data(context: Any, ownership: Any, pool: PackedArtifactPool
     if marker is not None:
         if current is None:
             raise ContractError('empty collection requires genuine current saved generation')
-        if type(context) is not ColdContinuation:
+        if scope is None and type(context) is not ColdContinuation:
             raise ContractError('complete imported parent cannot contain an empty collection marker')
-        empty_pack = _audit_empty(context, ownership, pool, loaded, state, current, marker, deadline, control_loans)
+        empty_pack = _audit_empty(context, ownership, pool, loaded, state, current, marker, deadline, control_loans,
+            scope=scope)
     expected_batches = {f'batch-{number:06}' for number in range(state['updates'] + int(marker is not None))}
-    collection_root = Path(loaded.config.storage.db_root) / state['run_id'] / 'collections'
     if collection_root.exists() and {path.name for path in collection_root.iterdir()} != expected_batches:
         raise ContractError('cold unexpected committed/uncommitted collection inventory')
     last_source = marker['manifest_sha256'] if marker is not None else (updates[-1]['manifest_sha256'] if updates else None)
@@ -1399,6 +1488,43 @@ def _audit_committed_data(context: Any, ownership: Any, pool: PackedArtifactPool
             or last_source != prepared['source_manifest_sha256']):
         raise ContractError('cold current committed artifacts/source differs')
     return current, parent_sha, chain_digest.hexdigest(), updates, empty_pack
+
+
+def _uses_cold_sealed_scope(loaded: Any, state: Json) -> bool:
+    spec = getattr(loaded.config, 'hpo_spec', {})
+    return (spec.get('schema_version') == 6 and spec.get('training_recipe', {}).get('version') == 'hpo-ppo-v2'
+        and spec.get('training_opponents', {}).get('version') == '2'
+        and source_mode(state['effective_config']) is not None)
+
+
+def _audit_cold_sealed_data(ownership: Any, pool: PackedArtifactPool, loaded: Any, state: Json,
+                            prepared: Json, deadline: float, *, admission: Json, record_root: Path,
+                            session_finish: str, control_loans: list[Any], slot_cap: int = _COLD_TOTAL_SLOTS
+                            ) -> tuple[Json, str, str, list[Json], Json | None]:
+    """Read-only sealed audit under the caller's held parent lock and frozen pair data."""
+    if not _uses_cold_sealed_scope(loaded, state):
+        raise ContractError('cold sealed audit requires the original Native HPO6 v2 Source')
+    limit = loaded.config.preprocessing.max_source_file_mib * 1024**2
+    with (ColdRecords(pool.budget, deadline, failure_loans=control_loans) as records,
+          ColdCanonical(pool.budget, deadline, slot_cap=slot_cap) as canonical):
+        mark = len(control_loans)
+        _audit_retirement_data(state, prepared, pool, control_loans, deadline, hpo=True,
+            operating=loaded.config.hpo_spec['operating'], parent_directory=ownership.directory,
+            record_root=record_root, session_finish=session_finish, records=records)
+        for loan in control_loans[mark:]:
+            loan.close()
+        del control_loans[mark:]
+        scope = _ColdSealedScope(pool=pool, record_root=record_root, admission=admission,
+            limit=limit, records=records, canonical=canonical, control_loans=control_loans)
+        try:
+            result = _audit_committed_data(None, ownership, pool, loaded, state, prepared, deadline,
+                control_loans=control_loans, scope=scope)
+            records.recheck()
+            records.transfer(ownership.directory / 'generations' / f"{state['updates']:06}.json", control_loans)
+            return result
+        except BaseException as error:
+            scope.abort(error)
+            raise
 
 
 def _audit_saved_data(parent: Path, loaded: Any, state: Json, current: Json, scan: Any, *,
@@ -1461,7 +1587,8 @@ def finalize_cold(control: HostControl, cold: ColdContinuation, *, loaded: Any) 
     try:
         ownership = result._hold_parent(parent)
         state, state_sha = _read(parent / f'state-{admission["invocation_id"]}.json', pool.budget,
-            deadline, prepared['state_sha256'], loans=result._control_loans)
+            deadline, prepared['state_sha256'], loans=result._control_loans,
+            cold_once=hpo and _uses_cold_sealed_scope(loaded, {'effective_config': loaded.effective}))
         validate_run(state, hpo=hpo)
         invocation = state['invocations'][admission['invocation_id']]
         if (state_sha != prepared['state_sha256'] or state['run_id'] != admission['run_id']
@@ -1474,10 +1601,15 @@ def finalize_cold(control: HostControl, cold: ColdContinuation, *, loaded: Any) 
                 or invocation['admission_sha256'] != digest(admission)
                 or state['generation_sha256'] != prepared['generation_sha256']):
             raise ContractError('cold frozen state/current actual operation/Prepared differs')
-        _audit_retirement(control, state, prepared, pool, result._control_loans, deadline, hpo=hpo,
-            operating=loaded.config.hpo_spec['operating'] if hpo else None)
-        current, parent_sha, generations_sha, updates, empty_pack = _audit_committed_data(cold, ownership, pool, loaded,
-            state, prepared, deadline, control_loans=result._control_loans)
+        if _uses_cold_sealed_scope(loaded, state):
+            current, parent_sha, generations_sha, updates, empty_pack = _audit_cold_sealed_data(
+                ownership, pool, loaded, state, prepared, deadline, admission=admission, record_root=control.root,
+                session_finish=control.launch['session_deadlines']['finish_bits'], control_loans=result._control_loans)
+        else:
+            _audit_retirement(control, state, prepared, pool, result._control_loans, deadline, hpo=hpo,
+                operating=loaded.config.hpo_spec['operating'] if hpo else None)
+            current, parent_sha, generations_sha, updates, empty_pack = _audit_committed_data(cold, ownership, pool, loaded,
+                state, prepared, deadline, control_loans=result._control_loans)
         scan = result._open_saved_scan(deadline)
         target = parent / 'artifacts' / f'{state["updates"]:06}'
         artifact = _audit_saved_data(parent, loaded, state, current, scan)
@@ -1501,6 +1633,8 @@ def finalize_cold(control: HostControl, cold: ColdContinuation, *, loaded: Any) 
         if mode is not None:
             audit.update(schema_version=2, kind='rust-player-cold-audit-v2', ppo_source=mode,
                 empty_pack_verification=empty_pack)
+        if _uses_cold_sealed_scope(loaded, state):
+            cold.require_pair()
         audit_path = control.root / f'cold-audit-{admission["invocation_id"]}.json'
         audit_sha = write_control_record(audit_path, audit)
         initial = prepared['kind'] == 'rust-player-initial-pause-prepared-v2'

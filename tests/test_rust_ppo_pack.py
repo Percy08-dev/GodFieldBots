@@ -153,3 +153,96 @@ def test_default_operation_projection_uses_verified_writer_counts(monkeypatch):
         limit=10**7, deadline=10, retained=(), native=True)
     assert data['accepted_decisions'] == 64 and data['natural_games'] == 16
     assert data['pack_verification'] == update['pack_verification']
+
+
+@pytest.mark.parametrize('verify_hashes,streaming', [
+    (False, None), (True, None), (True, 'unsupported'), (True, 'oversized'),
+])
+def test_cold_pack_reuses_connection_for_authenticated_manifest_and_report(
+        tmp_path, monkeypatch, verify_hashes, streaming):
+    import os
+
+    from gf_training._cold_audit import ColdCanonical
+    from gf_training.rust_ppo_pack import _open_cold_pack
+
+    episode = {'episode_id': 'game', 'result': 'draw'}
+    report = canonical_json({'schema_version': 1, 'healthy': True, 'comparison_valid': True,
+        'planned_games': 1, 'recorded_games': 1, 'natural_denominator': 1, 'episodes': [episode]})
+    manifest = canonical_json({'resident_waves': [{}], 'report_sha256': hashlib.sha256(report).hexdigest(),
+        'episodes': [episode]})
+    content = 'x' * 200000 if streaming == 'oversized' else 'source'
+    path, evidence = seal(tmp_path, content, controls={'manifest.json': manifest, 'report.json': report})
+    deadline = time.monotonic() + 10
+    budget = StorageBudget(StorageSettings(), deadline)
+    queries = []
+    databases = []
+    database_bytes = 0
+    origin = path.with_name('collection.sqlite3').stat()
+    pread, connect = os.pread, sqlite3.connect
+
+    def track_pread(fd, size, offset):
+        nonlocal database_bytes
+        raw = pread(fd, size, offset)
+        if os.fstat(fd).st_ino == origin.st_ino:
+            database_bytes += len(raw)
+        return raw
+
+    class Connection(sqlite3.Connection):
+        def deserialize(self, data, /, *, name='main'):
+            if streaming == 'unsupported':
+                raise sqlite3.NotSupportedError('deserialize disabled')
+            return super().deserialize(data, name=name)
+
+    def track_connect(database, *args, **kwargs):
+        databases.append(database)
+        db = connect(database, *args, factory=Connection, **kwargs)
+        db.set_trace_callback(queries.append)
+        return db
+
+    monkeypatch.setattr(os, 'pread', track_pread)
+    monkeypatch.setattr(sqlite3, 'connect', track_connect)
+    audited = []
+    with budget.reserve(budget.limit - 300000 if streaming == 'oversized' else 0):
+        pack = _open_cold_pack(path, evidence, run_id='run', manifest_sha256=hashlib.sha256(manifest).hexdigest(),
+            deadline=deadline, budget=budget, verify_hashes=verify_hashes, image_floor=64 * 1024)
+        try:
+            with ColdCanonical(budget, deadline, slot_cap=2) as canonical:
+                assert pack.prepare(canonical, limit=1024, required=True)
+                assert pack.audit(canonical, limit=1024, audit_manifest=audited.append) == evidence
+                pack.finish('run')
+        finally:
+            pack.close()
+    assert audited[0]['episodes'] == [episode]
+    assert budget.used == 0
+    assert len(databases) == (2 if streaming == 'unsupported' else 1)
+    assert (databases[0] == ':memory:') is (verify_hashes and streaming != 'oversized')
+    assert [q for q in queries if 'FROM controls' in q] == [
+        "SELECT length(data) FROM controls WHERE name='manifest.json'",
+        f"SELECT data FROM controls WHERE name='manifest.json' AND length(data)={len(manifest)}",
+        "SELECT length(data) FROM controls WHERE name='report.json'",
+        f"SELECT data FROM controls WHERE name='report.json' AND length(data)={len(report)}",
+    ]
+    assert database_bytes == evidence['database_bytes'] * int(verify_hashes)
+
+
+def test_prefetched_pack_keeps_a_single_read_snapshot(tmp_path):
+    from gf_training._cold_audit import ColdCanonical
+    from gf_training.rust_ppo_pack import _open_cold_pack
+
+    manifest = canonical_json({'episodes': []})
+    path, evidence = seal(tmp_path, 'source', controls={'manifest.json': manifest})
+    deadline = time.monotonic() + 5
+    budget = StorageBudget(StorageSettings(), deadline)
+    pack = _open_cold_pack(path, evidence, run_id='run', manifest_sha256=hashlib.sha256(manifest).hexdigest(),
+        deadline=deadline, budget=budget, verify_hashes=False)
+    try:
+        with (closing(sqlite3.connect(path.with_name('collection.sqlite3'), timeout=0)) as writer,
+              pytest.raises(sqlite3.OperationalError, match='locked')):
+            writer.execute('BEGIN EXCLUSIVE')
+        with ColdCanonical(budget, deadline, slot_cap=1) as canonical:
+            assert pack.prepare(canonical, limit=1024, required=True)
+            assert pack.audit(canonical, limit=1024, audit_manifest=lambda row: None) == evidence
+            pack.finish('run')
+    finally:
+        pack.close()
+    assert budget.used == 0

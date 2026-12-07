@@ -87,7 +87,7 @@ class OriginalFile(OwnedDescriptor):
         self, path: Path, deadline: float, *, mutable: bool = False, create: bool = False,
         database_expected_sha256: str | None = None, _database_index_only: bool = False,
         expected_sha256: str | None = None,
-        max_bytes: int | None = None,
+        max_bytes: int | None = None, _cold_read_once: bool = False,
     ) -> None:
         super().__init__(-1)
         self.deadline = deadline
@@ -100,7 +100,9 @@ class OriginalFile(OwnedDescriptor):
             expected_sha256 = database_expected_sha256
         if _database_index_only and (mutable or create or path.name != DATABASE or expected_sha256 is not None):
             raise ValueError("unbound database is diagnostic-only")
-        self._database_expected = expected_sha256 is not None or _database_index_only
+        if _cold_read_once and (mutable or create or _database_index_only):
+            raise ValueError("cold bounded read requires an immutable original")
+        self._database_expected = expected_sha256 is not None or _database_index_only or _cold_read_once
         if expected_sha256 is not None:
             if mutable or create or not is_digest(expected_sha256):
                 raise ValueError("invalid expected file checksum mode")
@@ -213,6 +215,19 @@ class OriginalFile(OwnedDescriptor):
         result = b"".join(parts)
         self.recheck()
         return result
+
+
+class ColdOriginalFile(OriginalFile):
+    """Held regular original whose bounded consumer authenticates the one buffer."""
+
+    def __init__(self, path: Path, deadline: float, *, max_bytes: int | None = None) -> None:
+        super().__init__(path, deadline, max_bytes=max_bytes, _cold_read_once=True)
+
+    def read(self, limit: int) -> bytes:
+        remaining(self.deadline)
+        raw = super().read(limit)
+        remaining(self.deadline)
+        return raw
 
 
 class PackedOriginals:

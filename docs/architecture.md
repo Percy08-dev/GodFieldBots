@@ -1423,6 +1423,13 @@ individual registry, latest and run control writes in Native HPO generation
 commit. The parent confirms their writes before publishing the live
 generation. It follows the end-to-end comparison of both execution orders.
 
+[ADR0127](adr/0127-native-hpo-cold-audit-pipeline.md) verifies eligible sealed
+Native HPO6 updates with a shared read scope. The cold owner maintains the
+ordered generation chain, holds the originals and finalizes the audit. A
+bounded executor delegates canonical JSON comparison to the pinned Rust
+extension within the existing Source budget. The audit receipts retain their
+format and original authority.
+
 [ADR0113](adr/0113-model5-v7-default-entry-transition.md) permits the one-time
 Model5 v7 preset entry transition. Version 5 selects the evaluation runtime,
 concurrency and audit workers from version 4 with the base and output paths

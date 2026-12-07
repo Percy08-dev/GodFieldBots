@@ -7,7 +7,7 @@ import stat
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from gf_common.artifacts import json_bound
 from gf_common.domain import ContractError, Json, closed, integer
@@ -18,6 +18,9 @@ from gf_training.group_pack_resources import (
     remaining,
     retain_cleanup,
 )
+
+if TYPE_CHECKING:
+    from gf_training._cold_audit import ColdRecords
 
 _COMMON = {'schema_version', 'kind', 'run_id', 'operation_id', 'invocation_id', 'retirement_id',
     'generation', 'file', 'sha256', 'original_identity', 'runtime_binding_sha256'}
@@ -480,7 +483,7 @@ def _retirement_history(control: Any, state: Json, prepared: Json, intent: Json,
 
 def _retirement_history_data(state: Json, prepared: Json, intent: Json,
                         pool: Any, loans: list[Any], deadline: float, *, hpo: bool, parent_directory: Path,
-                             record_root: Path, session_finish: str) -> None:
+                             record_root: Path, session_finish: str, records: ColdRecords | None = None) -> None:
     from gf_common.rust_player import (
         validate_exit,
         validate_local_admission,
@@ -495,8 +498,13 @@ def _retirement_history_data(state: Json, prepared: Json, intent: Json,
     if entry is None:
         raise ContractError('retirement invocation missing from actual history')
     root = record_root
-    operation, operation_sha = read_control_record(Path(entry['operation_path']), root)
-    admission, admission_sha = read_control_record(Path(entry['admission_path']), root)
+    operation_path, admission_path = Path(entry['operation_path']), Path(entry['admission_path'])
+    if records is not None:
+        operation, operation_sha = records.read(operation_path, entry['operation_sha256'], protocol_root=root)
+        admission, admission_sha = records.read(admission_path, entry['admission_sha256'], protocol_root=root)
+    else:
+        operation, operation_sha = read_control_record(operation_path, root)
+        admission, admission_sha = read_control_record(admission_path, root)
     validate_operation(operation, session_finish=session_finish)
     validate_local_admission(admission)
     if (operation_sha != entry['operation_sha256'] or admission_sha != entry['admission_sha256']
@@ -513,12 +521,22 @@ def _retirement_history_data(state: Json, prepared: Json, intent: Json,
         if prepared['operation_id'] != intent['operation_id'] or prepared['admission_sha256'] != admission_sha:
             raise ContractError('current retirement differs from actual frozen Prepared')
         return
-    prior_state, prior_state_sha = _read(Path(operation['parent_directory']) / f'state-{invocation}.json',
-        pool.budget, deadline, loans=loans)
+    if records is not None and records.validated_history(invocation):
+        return
+    state_path = Path(operation['parent_directory']) / f'state-{invocation}.json'
+    prior_path, exit_path = root / f'prepared-{invocation}.json', root / f'exit-{invocation}.json'
+    completion_path = root / f'completion-{invocation}.json'
+    if records is not None:
+        prior_state, prior_state_sha = records.read(state_path)
+        prior, prior_sha = records.read(prior_path, protocol_root=root)
+        exit_record, exit_sha = records.read(exit_path, protocol_root=root)
+        completion, _ = records.read(completion_path, protocol_root=root)
+    else:
+        prior_state, prior_state_sha = _read(state_path, pool.budget, deadline, loans=loans)
+        prior, prior_sha = read_control_record(prior_path, root)
+        exit_record, exit_sha = read_control_record(exit_path, root)
+        completion, _ = read_control_record(completion_path, root)
     validate_run(prior_state, hpo=hpo)
-    prior, prior_sha = read_control_record(root / f'prepared-{invocation}.json', root)
-    exit_record, exit_sha = read_control_record(root / f'exit-{invocation}.json', root)
-    completion, _ = read_control_record(root / f'completion-{invocation}.json', root)
     validate_completion(completion)
     validate_prepared(prior, admission, operation=operation)
     validate_exit(exit_record, admission)
@@ -543,8 +561,14 @@ def _retirement_history_data(state: Json, prepared: Json, intent: Json,
             or completion['eligible'] != (prior_state['status'] == 'complete' and (
                 not hpo or prior_state['used_decisions'] == prior_state['effective_config']['hpo_spec']['decision_budget']))):
         raise ContractError('retirement historical frozen Prepared/Exit/completion chain differs')
-    audit, _ = _read(Path(completion['audit_path']), pool.budget, deadline, completion['audit_sha256'], loans=loans)
+    audit_path = Path(completion['audit_path'])
+    audit, _ = (records.read(audit_path, completion['audit_sha256']) if records is not None else
+        _read(audit_path, pool.budget, deadline, completion['audit_sha256'], loans=loans))
     _validate_historical_audit(audit, state=prior_state, prepared=prior, completion=completion)
+    if records is not None:
+        del audit, prior_state, prior, exit_record, completion
+        records.retain_validated_history(invocation, ((state_path, False), (prior_path, True),
+            (exit_path, True), (completion_path, True), (audit_path, False)))
 
 
 
@@ -629,7 +653,7 @@ def _protected_bytes(required: dict[int, set[str]], shared: set[int]) -> int:
 
 def _cold_protected_files(parent_directory: Path, state: Json, registry: Json, pool: Any,
                           loans: list[Any], deadline: float, *, hpo: bool,
-                          operating: Json | None) -> dict[int, set[str]]:
+                          operating: Json | None, originals: ColdRecords | None = None) -> dict[int, set[str]]:
     """Fund compact truthful policy DATA, using the existing Source account."""
     import sys
 
@@ -659,13 +683,21 @@ def _cold_protected_files(parent_directory: Path, state: Json, registry: Json, p
     prior_index_size = 0
     mark = len(loans)
     for generation in range(state['updates'] + 1):
-        record, _ = _read(root / 'generations' / f'{generation:06}.json', pool.budget, deadline, loans=loans)
+        path = root / 'generations' / f'{generation:06}.json'
+        if originals is None:
+            record, _ = _read(path, pool.budget, deadline, loans=loans)
+        else:
+            loans.append(pool.budget.reserve(0))
+            record, _ = originals.read(path)
         validate_record_shape(record, 'generation', hpo=hpo)
         summary = {'artifact_files': registry['generations'][str(generation)]['files'],
             'parent_controls': {'snapshot_pool': record['parent_controls']['snapshot_pool']},
             'used_decisions': record['used_decisions'] if hpo else 0}
         records[generation] = summary
         del record
+        if originals is not None:
+            _owned_bytes(summary['parent_controls']['snapshot_pool'], seen)
+            _owned_bytes(summary['used_decisions'], seen)
         size = _owned_bytes(summary, seen)
         if id(generation) not in seen:
             size += sys.getsizeof(generation)
@@ -681,6 +713,10 @@ def _cold_protected_files(parent_directory: Path, state: Json, registry: Json, p
     # registry names twice. No extra whole Source allowance is introduced.
     shared = set()
     _owned_bytes(registry, shared)
+    if originals is not None:
+        for summary in records.values():
+            _owned_bytes(summary['parent_controls']['snapshot_pool'], shared)
+            _owned_bytes(summary['used_decisions'], shared)
     actual = _owned_bytes(records, shared) + _protected_bytes(required, shared)
     funded = sum(loan.size for loan in loans[mark:])
     if actual > funded:
@@ -708,17 +744,18 @@ def audit_artifact_files(control: Any, state: Json, prepared: Json, registry: Js
 def audit_artifact_files_data(state: Json, prepared: Json, registry: Json,
                         pool: Any, loans: list[Any], deadline: float, *, hpo: bool,
                         operating: Json | None = None, parent_directory: Path,
-                             record_root: Path, session_finish: str) -> None:
+                             record_root: Path, session_finish: str, records: ColdRecords | None = None) -> None:
     """Audit retained originals and exact retired history under the caller's owner."""
     if set(registry['generations']) != {str(g) for g in range(state['updates'] + 1)}:
         raise ContractError('artifact registry generation inventory differs')
     protection_mark = len(loans)
     required = _cold_protected_files(parent_directory, state, registry, pool, loans, deadline,
-        hpo=hpo, operating=operating)
+        hpo=hpo, operating=operating, originals=records)
     for generation in range(state['updates'] + 1):
         mark = len(loans)
         _audit_artifact_generation(parent_directory, state, prepared, registry, pool, loans, deadline,
-            generation=generation, required=required, hpo=hpo, record_root=record_root, session_finish=session_finish)
+            generation=generation, required=required, hpo=hpo, record_root=record_root, session_finish=session_finish,
+            records=records)
         # The helper's decoded graphs have reached last use before refunding
         # their SAME charges. Errors keep both frames and loans for the caller.
         for loan in loans[mark:]:
@@ -733,13 +770,15 @@ def audit_artifact_files_data(state: Json, prepared: Json, registry: Json,
 def _audit_artifact_generation(parent_directory: Path, state: Json, prepared: Json, registry: Json,
                                pool: Any, loans: list[Any], deadline: float, *,
                                generation: int, required: dict[int, set[str]], hpo: bool,
-                               record_root: Path, session_finish: str) -> None:
+                               record_root: Path, session_finish: str, records: ColdRecords | None = None) -> None:
     from gf_models.structured_sealed import basename
-    from gf_training.group_pack_source import OriginalFile
+    from gf_training.group_pack_source import ColdOriginalFile, OriginalFile
     from gf_training.rust_player_completion import _read
     from gf_training.rust_player_lineage import validate_record_shape
     root = parent_directory
-    record, _ = _read(root / 'generations' / f'{generation:06}.json', pool.budget, deadline, loans=loans)
+    generation_path = root / 'generations' / f'{generation:06}.json'
+    record, _ = (records.read(generation_path) if records is not None else
+        _read(generation_path, pool.budget, deadline, loans=loans))
     validate_record_shape(record, 'generation', hpo=hpo)
     entry = closed(registry['generations'][str(generation)], {'inference_sha256', 'snapshot_identity', 'files'})
     if (entry['inference_sha256'] != record['inference_sha256'] or entry['snapshot_identity'] != record['snapshot_identity']
@@ -754,6 +793,16 @@ def _audit_artifact_generation(parent_directory: Path, state: Json, prepared: Js
         if row['status'] == 'retained':
             if row['deletion_intent'] is not None or row['deletion_receipt'] is not None:
                 raise ContractError('retained artifact has retirement records')
+            if records is not None and not name.endswith('.pt'):
+                cold_original = ColdOriginalFile(directory / name, deadline)
+                try:
+                    with pool.budget.reserve(2 * 64 * 1024):
+                        if cold_original.hash() != checksum:
+                            raise ContractError('retained artifact checksum differs')
+                    cold_original.check_identity()
+                finally:
+                    cold_original.close()
+                continue
             original = OriginalFile(directory / name, deadline,
                 **({"expected_sha256": checksum} if name.endswith(".pt") else {}))
             try:
@@ -773,8 +822,10 @@ def _audit_artifact_generation(parent_directory: Path, state: Json, prepared: Js
             if path.is_absolute() or '..' in path.parts:
                 raise ContractError('retirement reference outside parent')
         mark = len(loans)
-        intent, intent_sha = _read(root / intent_ref['path'], pool.budget, deadline, intent_ref['sha256'], loans=loans)
-        receipt, _ = _read(root / receipt_ref['path'], pool.budget, deadline, receipt_ref['sha256'], loans=loans)
+        intent, intent_sha = _read(root / intent_ref['path'], pool.budget, deadline, intent_ref['sha256'],
+            loans=loans, cold_once=records is not None)
+        receipt, _ = _read(root / receipt_ref['path'], pool.budget, deadline, receipt_ref['sha256'],
+            loans=loans, cold_once=records is not None)
         validate_retirement_pair(intent, receipt, intent_sha256=intent_sha)
         stem = Path('retirement') / 'artifacts' / intent['retirement_id']
         if (intent_ref['path'] != str(stem / 'intent.json') or receipt_ref['path'] != str(stem / 'receipt.json')
@@ -783,7 +834,8 @@ def _audit_artifact_generation(parent_directory: Path, state: Json, prepared: Js
             raise ContractError('retirement exact record path/generation/runtime differs')
         history_mark = len(loans)
         _retirement_history_data(state, prepared, intent, pool, loans, deadline, hpo=hpo,
-            parent_directory=parent_directory, record_root=record_root, session_finish=session_finish)
+            parent_directory=parent_directory, record_root=record_root, session_finish=session_finish,
+            records=records)
         for loan in loans[history_mark:]:
             loan.close()
         del loans[history_mark:]

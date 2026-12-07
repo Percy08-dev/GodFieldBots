@@ -289,3 +289,51 @@ def test_empty_cleanup_only_partial_owner_keeps_actual_fd_and_pool_hold_until_po
         partial.close()
         pool.close()
     assert pool.budget.used == 0
+
+
+def test_sealed_cold_empty_keeps_synchronous_strict_pack_under_serial_budget(tmp_path, monkeypatch):
+    import hashlib
+    import time
+
+    import gf_native
+
+    from gf_common.group_pack import SOURCE_BASE, canonical_json
+    from gf_training import rust_player_completion as module
+    from gf_training._cold_audit import ColdCanonical, ColdRecords, _ColdSealedScope
+    from gf_training.group_pack_pool import PackedArtifactPool
+    from tests.test_rust_ppo_pack import seal
+
+    marker_data = {'batch_id': 'batch-000000', 'snapshot_identity': 'snapshot', 'schedule': [],
+        'training_episodes': [], 'policy_bindings': {},
+        'service_usage': {'invocation_id': 'invocation', 'config_sha256': 'config', 'run_id': 'run',
+                          'batch_id': 'batch-000000', 'generation': 0}}
+    manifest = canonical_json({key: marker_data[key] for key in ('schedule', 'training_episodes', 'policy_bindings',
+        'service_usage')} | {'schedule_schema_version': 5, 'config': {}, 'linkage': {'batch_id': 'batch-000000'},
+        'details': 'm' * 12000})
+    path, witness = seal(tmp_path, 'd' * 320000, controls={'manifest.json': manifest})
+    marker_data.update(descriptor_path=str(path), pack_verification=witness,
+        manifest_sha256=hashlib.sha256(manifest).hexdigest())
+    loaded = SimpleNamespace(config=SimpleNamespace(hpo_spec={'training_recipe': {'version': 'hpo-ppo-v2'}},
+        preprocessing=SimpleNamespace(max_source_file_mib=1)), effective={})
+    state = {'run_id': 'run', 'config_sha256': 'config'}
+    current = {'snapshot_identity': 'snapshot', 'generation': 0}
+    admission = {'invocation_id': 'invocation'}
+
+    def forbidden(*args):
+        pytest.fail('empty marker dispatched a canonical comparison worker')
+
+    monkeypatch.setattr(module, '_audit_empty_schedule', lambda *args, **kwargs: None)
+    monkeypatch.setattr(gf_native, 'canonical_json', forbidden)
+    monkeypatch.setenv('GFB_VERIFY_HASHES', '1')
+    deadline = time.monotonic() + 10
+    pool = PackedArtifactPool(max_owned_bytes=SOURCE_BASE + 700000, deadline=deadline)
+    loans = []
+    try:
+        with ColdRecords(pool.budget, deadline) as records, ColdCanonical(pool.budget, deadline, slot_cap=2) as canonical:
+            scope = _ColdSealedScope(pool=pool, record_root=tmp_path, admission=admission,
+                limit=1024**2, records=records, canonical=canonical, control_loans=loans)
+            assert module._audit_sealed_empty(pool, loaded, state, current, marker_data, admission,
+                parent=tmp_path, inference_files={}, deadline=deadline, loans=loans, scope=scope) == witness
+        assert not loans
+    finally:
+        pool.close()

@@ -14,6 +14,8 @@
 
 ## 一覧
 
+[0127](0127-native-hpo-cold-audit-pipeline.md) — Native HPO の終了監査で原本を再利用し、JSON 照合を並列化する。
+
 [0126](0126-native-hpo-generation-sync-rollback.md) — 全体時間の再比較を受け、Native HPO の世代確定を個別同期に戻す。
 
 [0125](0125-native-hpo-generation-control-sync.md) — Native HPO の可変3ファイルの同期を世代確定でまとめる。
